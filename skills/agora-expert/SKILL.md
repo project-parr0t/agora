@@ -8,7 +8,7 @@ description: >-
 
 # Agora Expert System (`preset: "expert_system"`)
 
-Use this skill for large multi-department projects structured like a real company: CEO (User) -> Department Clusters (`cluster_lead`) -> Teams (`team_lead`) -> Coding Specialists (`worker`/`implementer`/`specialist`) & Independent Reviewers/Verifiers.
+Use this skill for large multi-department projects structured like a real company: CEO (User) -> Department Clusters (`cluster_lead`) -> Teams (`team_lead`) -> Coding Specialists (`worker`/`implementer`/`specialist`) & Independent Reviewers/Verifiers. For initial setup, prefer a single `agora_session_bootstrap` call (`preset: "expert_system"`) to create all departments, teams, and agents atomically in one turn.
 
 ## Core Rules
 

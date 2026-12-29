@@ -39,8 +39,7 @@ def _resolve_base_url(config: dict[str, Any]) -> str:
     raw = (
         str(config.get("url") or "").strip()
         or os.environ.get("AGORA_OPENCODEX_URL", "").strip()
-        or os.environ.get("OPENCODEX_ASTRA_URL", "").strip()
-        or os.environ.get("TWA_OPENCODEX_URL", "").strip()
+        or os.environ.get("OPENCODEX_URL", "").strip()
         or DEFAULT_OPENCODEX_BASE
     )
     parsed = urlsplit(raw)
@@ -67,8 +66,7 @@ def _resolve_base_url(config: dict[str, Any]) -> str:
 def _api_key() -> str:
     return (
         os.environ.get("AGORA_OPENCODEX_API_KEY", "").strip()
-        or os.environ.get("OPENCODEX_ASTRA_API_KEY", "").strip()
-        or os.environ.get("TWA_OPENCODEX_API_KEY", "").strip()
+        or os.environ.get("OPENCODEX_API_KEY", "").strip()
     )
 
 

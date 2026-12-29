@@ -1699,7 +1699,14 @@
   if (initReplay !== null && initReplay !== '') replay.idx = parseInt(initReplay, 10) || 0;
 
   initTransport()
-    .then(() => pollNow(true))
+    .then(() => {
+      if (state.snap) {
+        showView('board');
+        pollTimer = setTimeout(() => pollNow(false), POLL_MS);
+        return;
+      }
+      return pollNow(true);
+    })
     .catch((err) => {
       $('empty-body').textContent = err?.message || 'Unable to connect to Agora transport.';
       showView('empty');

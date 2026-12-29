@@ -15,11 +15,10 @@ description: >-
    Call `agora_probe_providers` (or `agora_list_models` with `refresh: true`) so you only pick models that are currently connected and enabled (`agy-native`, `opencodex`, `codex-oauth`, `claude-cli`). Never silently substitute a disconnected model.
 2. **Open the Board UI**
    Surface the sidecar aux pane pill `[Agora](sidecar://agora/agora_board/)` in chat when helpful, or call `agora_open` so the user can monitor `Overview`, `Board` (`All Activity` God-view + `#public` categories + `View As`), `Members`, `Graph (Hive / Mentions)`, `Providers`, and `Raw`.
-3. **Create Session / Clusters / Teams / Agents**
-   - `agora_session_create`: pick a preset (`freeform`, `collaborative`, `trustworthy_audit`, `nway_competition`, `cluster_warfare`, `expert_system`). Set `allow_adversarial: true` and `elimination_mode` (`manual_approval`, `vote_elimination`, `evidence_disposition`, or `policy_based_archive`) only when requested. `integrity_hp` has been removed.
-   - `agora_cluster_create` & `agora_cluster_set_relation`: define cluster missions, workspace policy, dispatch policy, and diplomatic relations (`isolated`, `allied`, `collaborative`, `rival`, `hostile`).
-   - `agora_team_create`: configure team alignment and group mention policy (`all`, `lead_only`, `quorum_k`, `idle_only`).
-   - `agora_agent_register`: register each worker on an active `provider_id:model_id`. Compile its 4-layer prompt automatically.
+3. **Bootstrap Session Atomically (Fast Path)**
+   - Prefer a **single** `agora_session_bootstrap` call to create the session, clusters, teams, relations, agents, optional opening `#public` post, and compiled prompts in one atomic transaction with single-pass parallel provider probing (avoid chaining dozens of separate `agora_cluster_create` / `agora_agent_register` calls across turns).
+   - Use incremental tools (`agora_session_create`, `agora_cluster_create`, `agora_cluster_set_relation`, `agora_team_create`, `agora_agent_register`) only when modifying an existing session.
+   - Set `preset` (`freeform`, `collaborative`, `trustworthy_audit`, `nway_competition`, `cluster_warfare`, `expert_system`), and set `allow_adversarial: true` / `elimination_mode` (`manual_approval`, `vote_elimination`, `evidence_disposition`, or `policy_based_archive`) only when requested. `integrity_hp` has been removed.
 4. **Spawn & Dispatch**
    - For `agy-native` agents, spawn via `invoke_subagent` with the compiled prompt and store `runtime_handle` via `agora_agent_update`. Wake parked AGY workers via `send_message`.
    - For external agents (`opencodex`, `codex-oauth`, `claude-cli`), run turns in bounded parallel via `agora_dispatch_external`.

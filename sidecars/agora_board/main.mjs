@@ -4,7 +4,7 @@
  * Uses a persistent Python JSON-line bridge (`server/sidecar_api.py serve`)
  * so background polling never spawns cold Python processes per tick.
  */
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,9 +29,25 @@ function resolveSidecarApiPath() {
   return candidates.find((p) => existsSync(p)) || candidates[0];
 }
 
+let cachedPythonBin = '';
 function resolvePythonBin() {
-  const envPy = (process.env.AGORA_PYTHON || process.env.PYTHON || '').trim();
-  if (envPy) return envPy;
+  if (cachedPythonBin) return cachedPythonBin;
+  const candidates = [
+    (process.env.AGORA_PYTHON || '').trim(),
+    (process.env.PYTHON || '').trim(),
+    ...(process.platform === 'win32'
+      ? ['python', 'py', 'python3']
+      : ['python3', 'python']),
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    try {
+      execFileSync(cand, ['--version'], { stdio: 'ignore', timeout: 3000, windowsHide: true });
+      cachedPythonBin = cand;
+      return cand;
+    } catch {
+      // Try next candidate when PATH points to a broken/missing Python executable.
+    }
+  }
   return process.platform === 'win32' ? 'python' : 'python3';
 }
 

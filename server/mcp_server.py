@@ -10,6 +10,7 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 import traceback
 from typing import Any
 
@@ -74,6 +75,7 @@ from server.hive_db import (  # noqa: E402
     list_hive_backups,
     new_id,
     utc_now,
+    write_transaction,
 )
 from server.permissions import (  # noqa: E402
     DEFAULT_PERMISSIONS,
@@ -592,6 +594,39 @@ class AgoraService:
                         "config": {"type": "object"},
                     },
                     ["provider_id"],
+                ),
+            },
+            {
+                "name": "agora_session_bootstrap",
+                "description": (
+                    "Atomically create a full Agora session (session, clusters, teams, relations, agents, "
+                    "optional opening #public post, and compiled prompts) in a single MCP call with "
+                    "single-pass parallel provider probing and zero partial rows on failure."
+                ),
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "goal": {"type": "string"},
+                        "preset": {"type": "string", "default": "freeform"},
+                        "workspace_root": {"type": "string"},
+                        "max_concurrent_active": {"type": "integer", "default": 6},
+                        "max_mentions_per_post": {"type": "integer", "default": 6},
+                        "allow_adversarial": {"type": "boolean"},
+                        "verification_mode": {"type": "string", "enum": ["findings_gates", "claims_findings"]},
+                        "elimination_mode": {"type": "string", "enum": list(VALID_ELIMINATION_MODES)},
+                        "defense_window_turns": {"type": "integer"},
+                        "vote_quorum_ratio": {"type": "number"},
+                        "read_only": {"type": "boolean"},
+                        "token_budget": {"type": "integer"},
+                        "clusters": {"type": "array", "items": {"type": "object"}},
+                        "relations": {"type": "array", "items": {"type": "object"}},
+                        "agents": {"type": "array", "items": {"type": "object"}},
+                        "opening_post": {"type": ["string", "object"]},
+                        "compile_prompts": {"type": "boolean", "default": True},
+                        "skip_model_check": {"type": "boolean", "default": False},
+                    },
+                    ["title"],
                 ),
             },
             {
@@ -1305,6 +1340,240 @@ class AgoraService:
                 return _tool_result(
                     f"Provider {st['provider_id']}: status={st['status']}, enabled={st['enabled']}, active_models={st['active_model_count']}.",
                     st,
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_session_bootstrap":
+            t0 = time.perf_counter()
+            conn = self._conn()
+            try:
+                sid = str(p.get("session_id") or new_id("sess")).strip()
+                now = utc_now()
+                preset = str(p.get("preset") or "freeform")
+                allow_adv = 1 if p.get("allow_adversarial", preset == "cluster_warfare") else 0
+                elim_mode = normalize_elimination_mode(str(p.get("elimination_mode") or "manual_approval"))
+                ver_mode = str(p.get("verification_mode") or ("claims_findings" if preset == "nway_competition" else "findings_gates"))
+                ws_root_default = str(p.get("workspace_root") or os.getcwd())
+                compile_prompts = bool(p.get("compile_prompts", True))
+                skip_model_check = bool(p.get("skip_model_check", False))
+
+                raw_clusters = p.get("clusters") if isinstance(p.get("clusters"), list) else []
+                raw_relations = p.get("relations") if isinstance(p.get("relations"), list) else []
+                raw_top_agents = p.get("agents") if isinstance(p.get("agents"), list) else []
+
+                # Flatten specs cleanly so we probe each unique provider ONCE before any DB writes.
+                cluster_specs: list[dict[str, Any]] = []
+                team_specs: list[dict[str, Any]] = []
+                agent_specs: list[dict[str, Any]] = []
+                cluster_ref_map: dict[str, str] = {}
+
+                for c_in in raw_clusters:
+                    if not isinstance(c_in, dict):
+                        continue
+                    c_name = str(c_in["name"])
+                    cid = str(c_in.get("cluster_id") or new_id("cls")).strip()
+                    cluster_ref_map[cid] = cid
+                    cluster_ref_map[c_name] = cid
+                    cluster_specs.append({**c_in, "_cid": cid, "_name": c_name})
+                    for t_in in c_in.get("teams") or []:
+                        if not isinstance(t_in, dict):
+                            continue
+                        tid = str(t_in.get("team_id") or new_id("tm")).strip()
+                        team_specs.append({**t_in, "_tid": tid, "_cid": cid})
+                        for m_in in t_in.get("members") or []:
+                            if isinstance(m_in, dict):
+                                agent_specs.append({**m_in, "_cid": cid, "_tid": tid})
+                    for m_in in c_in.get("members") or []:
+                        if isinstance(m_in, dict):
+                            agent_specs.append({**m_in, "_cid": cid, "_tid": m_in.get("team_id") or None})
+                for m_in in raw_top_agents:
+                    if isinstance(m_in, dict):
+                        raw_c = m_in.get("cluster_id")
+                        resolved_c = cluster_ref_map.get(str(raw_c), str(raw_c)) if raw_c else None
+                        agent_specs.append({**m_in, "_cid": resolved_c, "_tid": m_in.get("team_id") or None})
+
+                # Pre-probe & validate EVERY agent model BEFORE opening the write transaction (zero partial rows).
+                probed_map: dict[str, dict[str, Any]] = {}
+                if not skip_model_check and agent_specs:
+                    unique_pids = [str(a["provider_id"]) for a in agent_specs]
+                    probed_map = self.registry._probe_provider_ids_parallel(conn, unique_pids)
+                    for a_spec in agent_specs:
+                        self.registry.assert_model_available(
+                            conn,
+                            str(a_spec["provider_id"]),
+                            str(a_spec["model_id"]),
+                            preprobed=probed_map.get(str(a_spec["provider_id"])),
+                        )
+
+                created_clusters: list[dict[str, Any]] = []
+                created_teams: list[dict[str, Any]] = []
+                created_relations: list[dict[str, Any]] = []
+                created_agents: list[dict[str, Any]] = []
+                opening_post_seq: int | None = None
+
+                with write_transaction(conn):
+                    conn.execute(
+                        """
+                        INSERT INTO sessions
+                            (session_id, title, goal, preset, status, revision, workspace_root,
+                             max_concurrent_active, max_mentions_per_post, allow_adversarial,
+                             verification_mode, elimination_mode, defense_window_turns, vote_quorum_ratio, read_only,
+                             token_budget, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            sid, str(p["title"]), str(p.get("goal") or ""), preset, ws_root_default,
+                            int(p.get("max_concurrent_active") or 6), int(p.get("max_mentions_per_post") or 6),
+                            allow_adv, ver_mode, elim_mode, int(p.get("defense_window_turns") or 2),
+                            float(p.get("vote_quorum_ratio") or 0.66), 1 if p.get("read_only") else 0,
+                            int(p.get("token_budget") or 0), now, now,
+                        ),
+                    )
+                    append_event(conn, sid, "session_created", {"session_id": sid, "title": p["title"], "preset": preset, "bootstrap": True})
+
+                    for cs in cluster_specs:
+                        cid = cs["_cid"]
+                        ws_policy = str(cs.get("workspace_policy") or "inherit")
+                        ws_path = str(cs.get("workspace_path") or "").strip()
+                        if ws_policy == "worktree" and not ws_path:
+                            cand_root = str(cs.get("workspace_root") or ws_root_default or os.getcwd()).strip()
+                            ws_path = create_cluster_worktree(cand_root, self.worktrees_dir, sid, cid)
+                        conn.execute(
+                            """
+                            INSERT INTO clusters
+                                (cluster_id, session_id, name, mission, workspace_policy, workspace_path,
+                                 posture_mode, dispatch_policy, verification_status,
+                                 token_budget, status, permissions_json, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?, 'active', ?, ?, ?)
+                            """,
+                            (
+                                cid, sid, cs["_name"], str(cs.get("mission") or ""), ws_policy, ws_path,
+                                str(cs.get("posture_mode") or "isolated"), str(cs.get("dispatch_policy") or "lead_only"),
+                                int(cs.get("token_budget") or 0), json_dumps(cs.get("permissions") or {}), now, now,
+                            ),
+                        )
+                        append_event(conn, sid, "cluster_created", {"cluster_id": cid, "name": cs["_name"]})
+                        crow = dict(conn.execute("SELECT * FROM clusters WHERE cluster_id = ?", (cid,)).fetchone())
+                        crow.pop("integrity_hp", None)
+                        crow.pop("max_integrity_hp", None)
+                        created_clusters.append(crow)
+
+                    for ts in team_specs:
+                        tid = ts["_tid"]
+                        cid = ts["_cid"]
+                        conn.execute(
+                            """
+                            INSERT INTO teams
+                                (team_id, session_id, cluster_id, name, alignment_json, mention_policy,
+                                 quorum_k, private_room_enabled, status, permissions_json, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                            """,
+                            (
+                                tid, sid, cid, str(ts["name"]), json_dumps(ts.get("alignment") or {}),
+                                str(ts.get("mention_policy") or "all"), int(ts.get("quorum_k") or 2),
+                                1 if ts.get("private_room_enabled", True) else 0,
+                                json_dumps(ts.get("permissions") or {}), now, now,
+                            ),
+                        )
+                        append_event(conn, sid, "team_created", {"team_id": tid, "cluster_id": cid, "name": ts["name"]})
+                        created_teams.append(dict(conn.execute("SELECT * FROM teams WHERE team_id = ?", (tid,)).fetchone()))
+
+                    for rel in raw_relations:
+                        if not isinstance(rel, dict):
+                            continue
+                        src_raw = str(rel.get("source") or rel.get("source_cluster_id") or "")
+                        dst_raw = str(rel.get("target") or rel.get("target_cluster_id") or "")
+                        src = cluster_ref_map.get(src_raw, src_raw)
+                        dst = cluster_ref_map.get(dst_raw, dst_raw)
+                        r_kind = str(rel["relation"])
+                        r_notes = str(rel.get("notes") or "")
+                        pairs = [(src, dst)]
+                        if rel.get("bidirectional", True):
+                            pairs.append((dst, src))
+                        for a, b in pairs:
+                            conn.execute(
+                                """
+                                INSERT INTO cluster_relations (session_id, source_cluster_id, target_cluster_id, relation, notes, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(session_id, source_cluster_id, target_cluster_id)
+                                DO UPDATE SET relation = excluded.relation, notes = excluded.notes, updated_at = excluded.updated_at
+                                """,
+                                (sid, a, b, r_kind, r_notes, now),
+                            )
+                        append_event(conn, sid, "relation_updated", {"source": src, "target": dst, "relation": r_kind})
+                        created_relations.append({"source": src, "target": dst, "relation": r_kind})
+
+                    for a_spec in agent_specs:
+                        aid = str(a_spec.get("agent_id") or new_id("ag")).strip()
+                        pid = str(a_spec["provider_id"])
+                        mid = str(a_spec["model_id"])
+                        role = str(a_spec.get("role") or "worker")
+                        cid = a_spec["_cid"]
+                        tid = a_spec["_tid"]
+                        conn.execute(
+                            """
+                            INSERT INTO agents
+                                (agent_id, session_id, cluster_id, team_id, display_name, role,
+                                 provider_id, model_id, effort, brief, runtime_handle,
+                                 workspace_mode, workspace_path, status, permissions_json, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)
+                            """,
+                            (
+                                aid, sid, cid, tid, str(a_spec["display_name"]), role,
+                                pid, mid, str(a_spec.get("effort") or "medium"), str(a_spec.get("brief") or ""),
+                                str(a_spec.get("runtime_handle") or ""), str(a_spec.get("workspace_mode") or "inherit"),
+                                str(a_spec.get("workspace_path") or ""), json_dumps(a_spec.get("permissions") or {}), now, now,
+                            ),
+                        )
+                        if cid and role == "cluster_lead":
+                            conn.execute("UPDATE clusters SET lead_agent_id = ? WHERE cluster_id = ?", (aid, cid))
+                        if tid and role == "team_lead":
+                            conn.execute("UPDATE teams SET lead_agent_id = ? WHERE team_id = ?", (aid, tid))
+                        append_event(conn, sid, "agent_registered", {"agent_id": aid, "provider_id": pid, "model_id": mid, "cluster_id": cid, "team_id": tid})
+                        entry: dict[str, Any] = {
+                            "agent": dict(conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone())
+                        }
+                        if compile_prompts:
+                            entry["compiled_prompt"] = compile_agent_prompt(
+                                conn, aid, provider_capabilities=probed_map.get(pid, {}).get("capabilities")
+                            )
+                        created_agents.append(entry)
+
+                    op = p.get("opening_post")
+                    if isinstance(op, str) and op.strip():
+                        posted = post_message(conn, session_id=sid, channel="#public", author_agent_id="", author_kind="system", body=op.strip(), post_type="system")
+                        opening_post_seq = posted["seq"]
+                    elif isinstance(op, dict) and str(op.get("body") or "").strip():
+                        posted = post_message(
+                            conn,
+                            session_id=sid,
+                            channel=str(op.get("channel") or "#public"),
+                            author_agent_id="",
+                            author_kind="system",
+                            body=str(op["body"]).strip(),
+                            post_type=str(op.get("post_type") or "system"),
+                        )
+                        opening_post_seq = posted["seq"]
+
+                sdict = dict(conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone())
+                active_models: list[dict[str, Any]] = []
+                for st in probed_map.values():
+                    if st.get("enabled") and st.get("status") == "connected":
+                        active_models.extend([m for m in st.get("models") or [] if m.get("available")])
+                elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+                return _tool_result(
+                    f"Bootstrapped Agora session {sid} ({len(created_clusters)} clusters, {len(created_teams)} teams, {len(created_agents)} agents, {len(created_relations)} relations) in {elapsed_ms} ms.",
+                    {
+                        "session": sdict,
+                        "clusters": created_clusters,
+                        "teams": created_teams,
+                        "relations": created_relations,
+                        "agents": created_agents,
+                        "opening_post_seq": opening_post_seq,
+                        "active_models": active_models,
+                        "elapsed_ms": elapsed_ms,
+                    },
                 )
             finally:
                 conn.close()

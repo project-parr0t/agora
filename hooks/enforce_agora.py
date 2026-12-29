@@ -20,11 +20,48 @@ from typing import Any
 sys.dont_write_bytecode = True
 
 _PLUGIN_ROOT = Path(os.environ.get("PLUGIN_ROOT") or Path(__file__).resolve().parent.parent).resolve()
-if str(_PLUGIN_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PLUGIN_ROOT))
+_DB_HELPERS: dict[str, Any] | None = None
 
-from server.auth_gate import get_active_grant_status, resolve_reset_request  # noqa: E402
-from server.hive_db import connect_db, db_path_for_dir, get_default_data_dir, init_db, set_hive_meta  # noqa: E402
+
+def _load_db_helpers() -> dict[str, Any]:
+    """Lazy-import SQLite helpers so fast-path PreToolUse calls never pay import/DB overhead."""
+    global _DB_HELPERS
+    if _DB_HELPERS is None:
+        if str(_PLUGIN_ROOT) not in sys.path:
+            sys.path.insert(0, str(_PLUGIN_ROOT))
+        from server.auth_gate import get_active_grant_status, resolve_reset_request
+        from server.hive_db import connect_db, db_path_for_dir, get_default_data_dir, get_hive_meta, init_db, set_hive_meta
+
+        _DB_HELPERS = {
+            "get_active_grant_status": get_active_grant_status,
+            "resolve_reset_request": resolve_reset_request,
+            "connect_db": connect_db,
+            "db_path_for_dir": db_path_for_dir,
+            "get_default_data_dir": get_default_data_dir,
+            "get_hive_meta": get_hive_meta,
+            "init_db": init_db,
+            "set_hive_meta": set_hive_meta,
+        }
+    return _DB_HELPERS
+
+
+def _existing_db_path() -> Path | None:
+    env_dir = os.environ.get("PLUGIN_DATA", "").strip()
+    if env_dir:
+        base = Path(env_dir)
+    elif os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base = (Path(local_app) if local_app else Path.home() / "AppData" / "Local") / "agora-plugin"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        base = (Path(xdg) if xdg else Path.home() / ".local" / "share") / "agora-plugin"
+    candidate = base / "agora.sqlite3"
+    try:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate.resolve()
+    except OSError:
+        return None
+    return None
 
 PROTECTED_MARKERS = (
     "agora.sqlite3",
@@ -84,10 +121,11 @@ def _strip_quoted(text: str) -> str:
 
 
 def _get_db_path() -> Path:
-    data_dir = get_default_data_dir()
-    db_path = db_path_for_dir(data_dir)
+    h = _load_db_helpers()
+    data_dir = h["get_default_data_dir"]()
+    db_path = h["db_path_for_dir"](data_dir)
     if not db_path.exists() or db_path.stat().st_size == 0:
-        init_db(db_path)
+        h["init_db"](db_path)
     return db_path
 
 
@@ -95,10 +133,12 @@ def _persist_active_conversation_id(payload: dict[str, Any]) -> None:
     conv = str(payload.get("conversationId") or "").strip()
     if not conv:
         return
+    h = _load_db_helpers()
     db_path = _get_db_path()
-    conn = connect_db(db_path)
+    conn = h["connect_db"](db_path)
     try:
-        set_hive_meta(conn, "active_conversation_id", conv)
+        if h["get_hive_meta"](conn, "active_conversation_id", "") != conv:
+            h["set_hive_meta"](conn, "active_conversation_id", conv)
     finally:
         conn.close()
 
@@ -160,28 +200,33 @@ def _handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
+    invocation_num = int(payload.get("invocationNum") or 0)
+    if invocation_num != 0:
+        return {}
+    db_path = _existing_db_path()
+    if db_path is None:
+        return {}
     conv = str(payload.get("conversationId") or "default")
     user_input = str(payload.get("lastUserInput") or "")
-    invocation_num = int(payload.get("invocationNum") or 0)
-    db_path = _get_db_path()
-    conn = connect_db(db_path)
+    h = _load_db_helpers()
+    conn = h["connect_db"](db_path)
     notices: list[str] = []
     try:
-        status = get_active_grant_status(conn, conv)
+        status = h["get_active_grant_status"](conn, conv)
         pending = [r for r in status.get("pending_requests") or [] if r.get("conversation_id") == conv]
-        if invocation_num == 0 and pending and user_input.strip():
+        if pending and user_input.strip():
             unquoted = _strip_quoted(user_input)
             if not NEGATION_RE.search(unquoted):
                 req_id = str(pending[0]["request_id"])
                 if APPROVE_SESSION_RE.search(unquoted):
-                    resolve_reset_request(conn, req_id, "session", granted_via="headless_chat_verified")
+                    h["resolve_reset_request"](conn, req_id, "session", granted_via="headless_chat_verified")
                     notices.append(f"Verified user grant for Hive reset {req_id}: scope=session (At this session).")
                     pending = []
                 elif APPROVE_ONE_TIME_RE.search(unquoted):
-                    resolve_reset_request(conn, req_id, "one_time", granted_via="headless_chat_verified")
+                    h["resolve_reset_request"](conn, req_id, "one_time", granted_via="headless_chat_verified")
                     notices.append(f"Verified user grant for Hive reset {req_id}: scope=one_time (One time).")
                     pending = []
-        if pending and invocation_num == 0:
+        if pending:
             notices.append(
                 f"Pending Hive Reset request ({pending[0]['request_id']}): awaiting explicit user One time / At this session approval."
             )
@@ -276,10 +321,11 @@ def _handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     if inner_name == "agora_hive_reset" or inner_name.endswith("__agora_hive_reset"):
         if inner_args.get("confirm_request_only"):
             return {"decision": "allow"}
+        h = _load_db_helpers()
         db_path = _get_db_path()
-        conn = connect_db(db_path)
+        conn = h["connect_db"](db_path)
         try:
-            st = get_active_grant_status(conn, conv)
+            st = h["get_active_grant_status"](conn, conv)
         finally:
             conn.close()
         if st["mode"] in ("one_time", "session"):
@@ -311,12 +357,15 @@ def _handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 def _handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("continuationActive"):
         return {"decision": "stop"}
+    db_path = _existing_db_path()
+    if db_path is None:
+        return {"decision": "stop"}
     conv = str(payload.get("conversationId") or "default")
     transcript_path = str(payload.get("transcriptPath") or "")
-    db_path = _get_db_path()
-    conn = connect_db(db_path)
+    h = _load_db_helpers()
+    conn = h["connect_db"](db_path)
     try:
-        st = get_active_grant_status(conn, conv)
+        st = h["get_active_grant_status"](conn, conv)
         pending = [r for r in st.get("pending_requests") or [] if r.get("conversation_id") == conv]
     finally:
         conn.close()
@@ -359,7 +408,8 @@ def main() -> int:
 
     event = str(payload.get("hookEventName") or "")
     try:
-        _persist_active_conversation_id(payload)
+        if event in ("SessionStart", "PreToolUse"):
+            _persist_active_conversation_id(payload)
         if event == "SessionStart":
             out = _handle_session_start(payload)
         elif event == "PreInvocation":

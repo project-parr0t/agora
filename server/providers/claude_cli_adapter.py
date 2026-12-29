@@ -41,7 +41,7 @@ def _reserve_isolated_dir(parent_dir: Path | None = None) -> Path:
 
 
 def _find_claude_bin() -> str | None:
-    override = os.environ.get("AGORA_CLAUDE_BIN", "").strip() or os.environ.get("TWA_CLAUDE_BIN", "").strip()
+    override = os.environ.get("AGORA_CLAUDE_BIN", "").strip()
     if override:
         return shutil.which(override)
     return shutil.which("claude")

@@ -7,7 +7,7 @@ import sqlite3
 import sys
 from typing import Any
 
-from ..hive_db import append_event, json_dumps, json_loads, new_id, utc_now
+from ..hive_db import append_event, json_dumps, json_loads, new_id, utc_now, write_transaction
 from ..permissions import resolve_effective_permissions
 from ..prompt_compiler import compile_agent_prompt
 from .agy_native import AgyNativeAdapter
@@ -129,22 +129,59 @@ class ProviderRegistry:
         append_event(conn, "", "provider_updated", {"provider_id": provider_id, "enabled": new_enabled, "status": status["status"]})
         return status
 
+    def _probe_provider_ids_parallel(self, conn: sqlite3.Connection, provider_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Probe unique provider_ids concurrently without sharing the SQLite connection across threads."""
+        unique_pids: list[str] = []
+        seen: set[str] = set()
+        for pid in provider_ids:
+            if pid not in self._adapters:
+                raise ValueError(f"Unknown provider_id: {pid}")
+            if pid not in seen:
+                seen.add(pid)
+                unique_pids.append(pid)
+        if not unique_pids:
+            return {}
+
+        probe_inputs: list[tuple[str, bool, dict[str, Any]]] = []
+        for pid in unique_pids:
+            enabled, cfg = self.get_provider_row(conn, pid)
+            probe_inputs.append((pid, enabled, cfg))
+
+        def _do_probe(item: tuple[str, bool, dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+            pid, enabled, cfg = item
+            adapter = self._adapters[pid]
+            st: ProviderStatus = adapter.probe(cfg, enabled=enabled)
+            data = st.to_dict()
+            data["config"] = cfg
+            return pid, data
+
+        results: dict[str, dict[str, Any]] = {}
+        if len(probe_inputs) == 1:
+            pid, data = _do_probe(probe_inputs[0])
+            results[pid] = data
+        else:
+            with ThreadPoolExecutor(max_workers=len(probe_inputs)) as pool:
+                futs = [pool.submit(_do_probe, item) for item in probe_inputs]
+                for fut in as_completed(futs):
+                    pid, data = fut.result()
+                    results[pid] = data
+
+        now = utc_now()
+        with write_transaction(conn):
+            for pid in unique_pids:
+                conn.execute(
+                    "UPDATE provider_configs SET last_probe_json = ?, updated_at = ? WHERE provider_id = ?",
+                    (json_dumps(results[pid]), now, pid),
+                )
+        return results
+
     def probe_one(self, conn: sqlite3.Connection, provider_id: str) -> dict[str, Any]:
-        adapter = self._adapters.get(provider_id)
-        if not adapter:
-            raise ValueError(f"Unknown provider_id: {provider_id}")
-        enabled, cfg = self.get_provider_row(conn, provider_id)
-        st: ProviderStatus = adapter.probe(cfg, enabled=enabled)
-        data = st.to_dict()
-        data["config"] = cfg
-        conn.execute(
-            "UPDATE provider_configs SET last_probe_json = ?, updated_at = ? WHERE provider_id = ?",
-            (json_dumps(data), utc_now(), provider_id),
-        )
-        return data
+        return self._probe_provider_ids_parallel(conn, [provider_id])[provider_id]
 
     def probe_all(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
-        results = [self.probe_one(conn, pid) for pid in self._adapters]
+        pids = list(self._adapters.keys())
+        probed = self._probe_provider_ids_parallel(conn, pids)
+        results = [probed[pid] for pid in pids]
         append_event(
             conn,
             "",
@@ -154,7 +191,8 @@ class ProviderRegistry:
         return results
 
     def get_cached_statuses(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
+        cached_map: dict[str, dict[str, Any]] = {}
+        missing_pids: list[str] = []
         for pid in self._adapters:
             row = conn.execute(
                 "SELECT enabled, config_json, last_probe_json FROM provider_configs WHERE provider_id = ?",
@@ -164,10 +202,13 @@ class ProviderRegistry:
             if cached and cached.get("provider_id") == pid:
                 cached["enabled"] = bool(row["enabled"])
                 cached["config"] = json_loads(row["config_json"], {})
-                out.append(cached)
+                cached_map[pid] = cached
             else:
-                out.append(self.probe_one(conn, pid))
-        return out
+                missing_pids.append(pid)
+        if missing_pids:
+            probed = self._probe_provider_ids_parallel(conn, missing_pids)
+            cached_map.update(probed)
+        return [cached_map[pid] for pid in self._adapters]
 
     def list_models(
         self,
@@ -208,11 +249,13 @@ class ProviderRegistry:
         conn: sqlite3.Connection,
         provider_id: str,
         model_id: str,
+        *,
+        preprobed: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Enforce No Silent Fallback: fail fast if provider is not connected/enabled."""
         if provider_id not in self._adapters:
             raise ProviderUnavailableError(f"Unknown provider: {provider_id}")
-        st = self.probe_one(conn, provider_id)
+        st = preprobed if preprobed is not None else self.probe_one(conn, provider_id)
         if not st.get("enabled"):
             raise ProviderUnavailableError(f"Provider '{provider_id}' is disabled by user configuration.")
         if st.get("status") != "connected":
@@ -248,6 +291,22 @@ class ProviderRegistry:
         jobs: list[dict[str, Any]] = []
         results: list[dict[str, Any]] = []
 
+        # Pre-probe unique eligible external providers ONCE in parallel before the loop.
+        eligible_pids: list[str] = []
+        for aid in agent_ids:
+            arow = conn.execute(
+                "SELECT provider_id, status FROM agents WHERE agent_id = ? AND session_id = ?",
+                (aid, session_id),
+            ).fetchone()
+            if (
+                arow
+                and arow["status"] not in ("eliminated", "retired", "killed")
+                and str(arow["provider_id"]) != "agy-native"
+                and str(arow["provider_id"]) in self._adapters
+            ):
+                eligible_pids.append(str(arow["provider_id"]))
+        probed_map = self._probe_provider_ids_parallel(conn, eligible_pids) if eligible_pids else {}
+
         for aid in agent_ids:
             agent = conn.execute(
                 "SELECT * FROM agents WHERE agent_id = ? AND session_id = ?",
@@ -274,7 +333,7 @@ class ProviderRegistry:
                     continue
 
             try:
-                st = self.assert_model_available(conn, pid, str(agent["model_id"]))
+                st = self.assert_model_available(conn, pid, str(agent["model_id"]), preprobed=probed_map.get(pid))
             except ProviderUnavailableError as exc:
                 results.append({"agent_id": aid, "ok": False, "provider_id": pid, "error": str(exc)})
                 continue

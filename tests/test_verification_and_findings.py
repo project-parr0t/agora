@@ -416,6 +416,9 @@ class TestVerificationAndSecurityHardening(unittest.TestCase):
         self.assertTrue(models_match("haiku", "claude-haiku-4-5-20251001"))
         self.assertFalse(models_match("opus", "claude-sonnet-4-6"))
         self.assertFalse(models_match("sonnet", "claude-sonnet-extra-variant"))
+        # Generic vLLM prefix handling
+        self.assertTrue(models_match("vllm/gpt-5", "gpt-5"))
+        self.assertFalse(models_match("vllm/gpt-5", "gpt-5-mini"))
 
     def test_r3_05_replay_intermediate_states_no_bleed(self):
         from server.verification_engine import respond_to_finding
@@ -761,6 +764,133 @@ console.log('R4_FALLBACK_OK');
         missing = Path(self.tmp.name) / "does_not_exist_dir"
         inv = _execute_local_tool("run_shell", {"command": "echo hi"}, missing, {"shell_exec": True})
         self.assertIn("invalid or missing workspace root", inv)
+
+    def test_session_bootstrap_atomic_single_probe_and_rollback(self):
+        from server.providers.base import ModelInfo, ProviderStatus
+
+        probe_calls: list[str] = []
+
+        class _CountingAdapter:
+            provider_id = "agy-native"
+            display_name = "AGY Native"
+
+            def probe(self, config, enabled=True):
+                probe_calls.append("agy-native")
+                return ProviderStatus(
+                    provider_id="agy-native",
+                    display_name="AGY Native",
+                    status="connected",
+                    enabled=enabled,
+                    models=[ModelInfo(provider_id="agy-native", model_id="gemini-helium-high", display_name="Helium")],
+                    capabilities={"can_read_workspace": True, "can_edit_workspace": True},
+                )
+
+        from server.providers.registry import ProviderRegistry
+
+        orig_reg = self.svc.registry
+        self.svc.registry = ProviderRegistry([_CountingAdapter()])
+        try:
+            # 4 clusters, 4 teams, 17 agents (4*4 + 1 neutral arbiter), 6 relations, opening post
+            clusters = []
+            for name in ("Java", "Kotlin", "Rust", "Go"):
+                clusters.append(
+                    {
+                        "name": name,
+                        "mission": f"Defend {name}",
+                        "posture_mode": "rival",
+                        "teams": [
+                            {
+                                "name": f"{name} Team",
+                                "members": [
+                                    {"display_name": f"{name}Lead", "role": "cluster_lead", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+                                    {"display_name": f"{name}A", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+                                    {"display_name": f"{name}B", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+                                    {"display_name": f"{name}C", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+                                ],
+                            }
+                        ],
+                    }
+                )
+            relations = [
+                {"source": "Java", "target": "Kotlin", "relation": "rival"},
+                {"source": "Java", "target": "Rust", "relation": "hostile"},
+                {"source": "Java", "target": "Go", "relation": "rival"},
+                {"source": "Kotlin", "target": "Rust", "relation": "rival"},
+                {"source": "Kotlin", "target": "Go", "relation": "hostile"},
+                {"source": "Rust", "target": "Go", "relation": "hostile"},
+            ]
+            res = self.svc.call_tool(
+                "agora_session_bootstrap",
+                {
+                    "title": "4-Way Bootstrap Bench",
+                    "preset": "nway_competition",
+                    "clusters": clusters,
+                    "relations": relations,
+                    "agents": [{"display_name": "NeutralArbiter", "role": "arbiter", "provider_id": "agy-native", "model_id": "gemini-helium-high"}],
+                    "opening_post": "Arena opened!",
+                },
+            )
+            self.assertFalse(res["isError"], res["content"][0]["text"])
+            sc = res["structuredContent"]
+            self.assertEqual(len(sc["clusters"]), 4)
+            self.assertEqual(len(sc["teams"]), 4)
+            self.assertEqual(len(sc["agents"]), 17)
+            self.assertEqual(len(sc["relations"]), 6)
+            self.assertEqual(sc["opening_post_seq"], 1)
+            self.assertTrue(all("compiled_prompt" in a for a in sc["agents"]))
+            # Must probe unique provider ONCE, NOT 17 times!
+            self.assertEqual(probe_calls, ["agy-native"])
+
+            # Atomic rollback: invalid model on one agent must leave ZERO new session rows.
+            bad = self.svc.call_tool(
+                "agora_session_bootstrap",
+                {
+                    "session_id": "sess_should_not_exist",
+                    "title": "Rollback Test",
+                    "clusters": [{"name": "C1", "members": [{"display_name": "Ok", "provider_id": "agy-native", "model_id": "gemini-helium-high"}]}],
+                    "agents": [{"display_name": "Bad", "provider_id": "agy-native", "model_id": "nonexistent-model"}],
+                },
+            )
+            self.assertTrue(bad["isError"])
+            conn = connect_db(self.svc.db_path)
+            try:
+                cnt = conn.execute("SELECT COUNT(*) AS c FROM sessions WHERE session_id = 'sess_should_not_exist'").fetchone()["c"]
+                self.assertEqual(cnt, 0)
+            finally:
+                conn.close()
+        finally:
+            self.svc.registry = orig_reg
+
+    def test_probe_all_runs_in_parallel(self):
+        import time
+        from server.providers.base import ProviderStatus
+        from server.providers.registry import ProviderRegistry
+
+        class _SlowAdapter:
+            def __init__(self, pid):
+                self.provider_id = pid
+                self.display_name = pid
+
+            def probe(self, config, enabled=True):
+                time.sleep(0.12)
+                return ProviderStatus(provider_id=self.provider_id, display_name=self.display_name, status="connected", enabled=enabled)
+
+        adapters = [_SlowAdapter(f"p{i}") for i in range(4)]
+        reg = ProviderRegistry(adapters)
+        conn = connect_db(self.svc.db_path)
+        try:
+            for a in adapters:
+                conn.execute(
+                    "INSERT OR IGNORE INTO provider_configs (provider_id, enabled, config_json, last_probe_json, updated_at) VALUES (?, 1, '{}', '{}', '2026-01-01T00:00:00Z')",
+                    (a.provider_id,),
+                )
+            t0 = time.perf_counter()
+            out = reg.probe_all(conn)
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(len(out), 4)
+            self.assertLess(elapsed, 0.35, f"Expected parallel probe_all < 0.35s, got {elapsed:.3f}s")
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

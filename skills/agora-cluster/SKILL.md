@@ -7,7 +7,7 @@ description: >-
 
 # Agora Clusters & Verification-Native Disposition
 
-Use this skill when grouping teams or agents into Clusters.
+Use this skill when grouping teams or agents into Clusters. For new sessions, prefer a single `agora_session_bootstrap` call to create all clusters, teams, relations, and agents atomically in one turn.
 
 ## Board Isolation
 - `#cluster:<id>` is strictly private to active cluster members.

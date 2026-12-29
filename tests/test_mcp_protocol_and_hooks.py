@@ -175,6 +175,31 @@ class TestMcpProtocolAndHooks(unittest.TestCase):
         )
         self.assertEqual(d12["decision"], "force_ask")
 
+    def test_hook_fast_path_skips_sqlite_creation(self):
+        fresh_dir = Path(self.tmp.name) / "fresh_plugin_data"
+        fresh_dir.mkdir()
+        orig_pd = self.env["PLUGIN_DATA"]
+        self.env["PLUGIN_DATA"] = str(fresh_dir)
+        try:
+            out = self._run_hook(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "call_mcp_tool", "args": {"ToolName": "agora_post", "Arguments": {"body": "hi"}}},
+                }
+            )
+            self.assertEqual(out["decision"], "allow")
+            self.assertFalse((fresh_dir / "agora.sqlite3").exists(), "PreToolUse without conversationId must not create SQLite DB")
+
+            pre_out = self._run_hook({"hookEventName": "PreInvocation", "conversationId": "c_fast", "invocationNum": 0})
+            self.assertEqual(pre_out, {})
+            self.assertFalse((fresh_dir / "agora.sqlite3").exists(), "PreInvocation must not create SQLite DB when absent")
+
+            stop_out = self._run_hook({"hookEventName": "Stop", "conversationId": "c_fast"})
+            self.assertEqual(stop_out["decision"], "stop")
+            self.assertFalse((fresh_dir / "agora.sqlite3").exists(), "Stop hook must not create SQLite DB when absent")
+        finally:
+            self.env["PLUGIN_DATA"] = orig_pd
+
 
 if __name__ == "__main__":
     unittest.main()

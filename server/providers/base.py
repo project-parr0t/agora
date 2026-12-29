@@ -39,6 +39,8 @@ def models_match(requested: str, reported: str) -> bool:
         return False
     if req == rep:
         return True
+    if req.startswith("vllm/") and req[5:] == rep:
+        return True
     alias_re = _CLAUDE_ALIAS_RE_MAP.get(req)
     if alias_re is not None:
         return bool(alias_re.fullmatch(rep))
