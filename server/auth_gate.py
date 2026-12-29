@@ -21,6 +21,14 @@ sys.dont_write_bytecode = True
 
 VALID_GRANT_SCOPES = ("one_time", "session", "deny")
 RESET_CLEAR_TABLES = (
+    "reviews",
+    "artifacts",
+    "task_leases",
+    "work_dependencies",
+    "decisions",
+    "work_items",
+    "budget_allocations",
+    "role_assignments",
     "elimination_votes",
     "findings",
     "quality_gates",

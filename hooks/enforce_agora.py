@@ -253,7 +253,7 @@ def _handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 "reason": "AGORA ANTI-TAMPERING: Shell mutation against Agora DB/hooks/backups/grants is forbidden.",
             }
 
-    # 3. Block LLM access to app-only MCP tools + enforce Hive Reset grant gate.
+    # 3. Block LLM access to app-only MCP tools + enforce CEO/Hive Reset gates.
     try:
         inner_name, inner_args = _resolve_mcp_tool(tool_name, args)
     except ValueError as exc:
@@ -265,6 +265,12 @@ def _handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "decision": "deny",
             "reason": f"AGORA ACCESS CONTROL: '{inner_name}' is UI app-only and cannot be called by a model.",
+        }
+
+    if inner_name == "agora_expert_decision_resolve" or inner_name.endswith("__agora_expert_decision_resolve"):
+        return {
+            "decision": "force_ask",
+            "reason": "CEO decision resolution requires explicit user confirmation (approve in Agora UI or confirm this call).",
         }
 
     if inner_name == "agora_hive_reset" or inner_name.endswith("__agora_hive_reset"):

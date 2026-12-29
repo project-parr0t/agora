@@ -28,6 +28,7 @@ description: >-
    - Cross-board mentions inside private rooms are rejected (`CROSS_BOARD_MENTION_BLOCKED`).
    - Submit Findings via `agora_finding_submit`, respond/patch via `agora_finding_respond`, rule via `agora_finding_adjudicate`, track gates via `agora_quality_gate_set`, and manage hypotheses via `agora_claim_submit` / `agora_claim_review`.
    - Poll fair wakeups via `agora_poll_wakeups` and adjust permissions dynamically via `agora_manage_permissions`.
+   - For `expert_system` sessions, read `agora-expert` skill and manage work DAGs, leases, artifacts, reviews, budgets, and exception-only CEO decisions via `agora_expert_*` tools.
 6. **Close, Clear, or Reset**
    - `agora_session_close`: freezes the board read-only, retires workers, kills AGY subagents, and revokes session-scoped Hive reset grants.
    - `agora_session_clear`: clears `board_only`, `board_and_memory`, or `full_session` after taking a backup snapshot.

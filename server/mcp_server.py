@@ -28,6 +28,22 @@ from server.auth_gate import (  # noqa: E402
     resolve_reset_request,
     revoke_session_grants,
 )
+from server.expert_system import (  # noqa: E402
+    VALID_BUDGET_SCOPES,
+    VALID_DECISION_RESOLUTIONS,
+    VALID_REVIEW_VERDICTS,
+    add_work_dependency,
+    assign_role,
+    claim_work_lease,
+    compute_expert_dispatch_plan,
+    create_work_item,
+    escalate_decision,
+    release_work_lease,
+    resolve_decision,
+    set_budget_allocation,
+    submit_artifact,
+    submit_review,
+)
 from server.verification_engine import (  # noqa: E402
     VALID_CLAIM_STATUSES,
     VALID_ELIMINATION_MODES,
@@ -265,6 +281,15 @@ class AgoraService:
             quality_gates: list[dict[str, Any]] = []
             claims: list[dict[str, Any]] = []
             votes: list[dict[str, Any]] = []
+            role_assignments: list[dict[str, Any]] = []
+            work_items: list[dict[str, Any]] = []
+            work_dependencies: list[dict[str, Any]] = []
+            task_leases: list[dict[str, Any]] = []
+            artifacts: list[dict[str, Any]] = []
+            reviews: list[dict[str, Any]] = []
+            decisions: list[dict[str, Any]] = []
+            budget_allocations: list[dict[str, Any]] = []
+            expert_plan: dict[str, Any] = {}
             events: list[dict[str, Any]] = []
             wakeup_plan: dict[str, Any] = {}
             perm_audit: list[dict[str, Any]] = []
@@ -366,6 +391,76 @@ class AgoraService:
                             (active_sid,),
                         ).fetchall()
                     ]
+                    role_assignments = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM role_assignments WHERE session_id = ? ORDER BY agent_id",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    work_items = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM work_items WHERE session_id = ? ORDER BY priority ASC, created_at ASC",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    work_dependencies = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM work_dependencies WHERE session_id = ?",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    task_leases = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM task_leases WHERE session_id = ? ORDER BY leased_at DESC LIMIT 200",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    artifacts = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM artifacts WHERE session_id = ? ORDER BY created_at DESC LIMIT 200",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    reviews = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM reviews WHERE session_id = ? ORDER BY created_at DESC LIMIT 200",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    pending_decisions = [
+                        {**dict(r), "options": json_loads(r["options_json"], [])}
+                        for r in conn.execute(
+                            "SELECT * FROM decisions WHERE session_id = ? AND status = 'pending_ceo' "
+                            "ORDER BY created_at DESC, decision_id ASC",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    resolved_decisions = [
+                        {**dict(r), "options": json_loads(r["options_json"], [])}
+                        for r in conn.execute(
+                            "SELECT * FROM decisions WHERE session_id = ? AND status != 'pending_ceo' "
+                            "ORDER BY COALESCE(resolved_at, created_at) DESC, decision_id ASC LIMIT 100",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    decisions = pending_decisions + resolved_decisions
+                    for d_item in decisions:
+                        d_item.pop("options_json", None)
+                    budget_allocations = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM budget_allocations WHERE session_id = ?",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    if work_items or decisions or str(srow["preset"] or "").lower() == "expert_system":
+                        expert_plan = compute_expert_dispatch_plan(conn, active_sid)
                     raw_events = conn.execute(
                         "SELECT * FROM events WHERE (session_id = ? OR session_id = '') AND event_seq > ? ORDER BY event_seq ASC LIMIT 500",
                         (active_sid, int(since_event_seq or 0)),
@@ -436,6 +531,15 @@ class AgoraService:
                 "quality_gates": quality_gates,
                 "claims": claims,
                 "votes": votes,
+                "role_assignments": role_assignments,
+                "work_items": work_items,
+                "work_dependencies": work_dependencies,
+                "task_leases": task_leases,
+                "artifacts": artifacts,
+                "reviews": reviews,
+                "decisions": decisions,
+                "budget_allocations": budget_allocations,
+                "expert_plan": expert_plan,
                 "events": events,
                 "wakeup_plan": wakeup_plan,
                 "permission_audit": perm_audit,
@@ -890,6 +994,137 @@ class AgoraService:
                 "description": "Verify N-way panel connectivity, surviving factions, and elimination end state.",
                 "inputSchema": _schema({"session_id": {"type": "string"}}, ["session_id"]),
             },
+            # ---- Expert System Tools ----
+            {
+                "name": "agora_expert_assign_role",
+                "description": "Assign a corporate role (and optional player-coach coding flag) to an agent in an expert_system session.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "agent_id": {"type": "string"},
+                        "role": {"type": "string"},
+                        "department_cluster_id": {"type": "string"},
+                        "team_id": {"type": "string"},
+                        "is_player_coach": {"type": "boolean", "default": False},
+                        "title": {"type": "string"},
+                    },
+                    ["session_id", "agent_id", "role"],
+                ),
+            },
+            {
+                "name": "agora_expert_work_create",
+                "description": "Create a work item in the session DAG (with cycle-checked depends_on links).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "cluster_id": {"type": "string"},
+                        "team_id": {"type": "string"},
+                        "owner_agent_id": {"type": "string"},
+                        "description": {"type": "string"},
+                        "acceptance_criteria": {"type": "string"},
+                        "priority": {"type": "integer", "default": 2},
+                        "depends_on": {"type": "array", "items": {"type": "string"}},
+                        "requires_ceo": {"type": "boolean", "default": False},
+                        "estimated_tokens": {"type": "integer", "default": 0},
+                    },
+                    ["session_id", "title"],
+                ),
+            },
+            {
+                "name": "agora_expert_work_lease",
+                "description": "Claim or release an atomic lease on a ready work item (enforces unfinished dependencies & lease conflict).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "work_id": {"type": "string"},
+                        "agent_id": {"type": "string"},
+                        "action": {"type": "string", "enum": ["claim", "release"], "default": "claim"},
+                        "ttl_sec": {"type": "integer", "default": 1800},
+                    },
+                    ["session_id", "work_id"],
+                ),
+            },
+            {
+                "name": "agora_expert_artifact_submit",
+                "description": "Submit a deliverable artifact linked to a work item and transition it to in_review.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "work_id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "author_agent_id": {"type": "string"},
+                        "artifact_kind": {"type": "string", "default": "deliverable"},
+                        "ref_path": {"type": "string"},
+                        "revision": {"type": "string", "default": "r1"},
+                        "summary": {"type": "string"},
+                    },
+                    ["session_id", "work_id", "title"],
+                ),
+            },
+            {
+                "name": "agora_expert_review_submit",
+                "description": "Submit an independent review on a work item/artifact (no self-approval; approved promotes unblocked downstream items).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "work_id": {"type": "string"},
+                        "reviewer_agent_id": {"type": "string"},
+                        "verdict": {"type": "string", "enum": list(VALID_REVIEW_VERDICTS)},
+                        "artifact_id": {"type": "string"},
+                        "notes": {"type": "string"},
+                    },
+                    ["session_id", "work_id", "reviewer_agent_id", "verdict"],
+                ),
+            },
+            {
+                "name": "agora_expert_decision_escalate",
+                "description": "Escalate an exception-only policy/budget/scope decision to the CEO (user).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "work_id": {"type": "string"},
+                        "cluster_id": {"type": "string"},
+                        "raised_by_agent_id": {"type": "string"},
+                        "options": {"type": "array", "items": {"type": "string"}},
+                    },
+                    ["session_id", "title", "summary"],
+                ),
+            },
+            {
+                "name": "agora_expert_decision_resolve",
+                "description": "Resolve a pending CEO escalation (approved or rejected) and update linked work item status.",
+                "inputSchema": _schema(
+                    {
+                        "decision_id": {"type": "string"},
+                        "resolution": {"type": "string", "enum": list(VALID_DECISION_RESOLUTIONS)},
+                        "resolved_by": {"type": "string", "default": "ceo_user"},
+                        "rationale": {"type": "string"},
+                    },
+                    ["decision_id", "resolution"],
+                ),
+            },
+            {
+                "name": "agora_expert_budget_set",
+                "description": "Set token_limit and max_concurrency budget allocation for a session, cluster, or team.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "scope_kind": {"type": "string", "enum": list(VALID_BUDGET_SCOPES)},
+                        "scope_id": {"type": "string"},
+                        "token_limit": {"type": "integer", "default": 0},
+                        "max_concurrency": {"type": "integer", "default": 0},
+                    },
+                    ["session_id", "scope_kind", "scope_id"],
+                ),
+            },
+            {
+                "name": "agora_expert_dispatch_plan",
+                "description": "Compute deterministic on-demand dispatch plan (ready/blocked items, leases, CEO decisions, recommendations).",
+                "inputSchema": _schema({"session_id": {"type": "string"}}, ["session_id"]),
+            },
             {
                 "name": "agora_hive_reset",
                 "description": "Reset the entire Hive. ALWAYS requires an explicit user grant (One time or At this session). Without a valid grant, creates a pending approval ticket instead.",
@@ -1226,12 +1461,23 @@ class AgoraService:
                         (now, sid),
                     )
                 if scope == "full_session":
-                    conn.execute("DELETE FROM findings WHERE session_id = ?", (sid,))
-                    conn.execute("DELETE FROM quality_gates WHERE session_id = ?", (sid,))
-                    conn.execute("DELETE FROM claims WHERE session_id = ?", (sid,))
-                    conn.execute("DELETE FROM attacks WHERE session_id = ?", (sid,))
-                    conn.execute("DELETE FROM elimination_votes WHERE session_id = ?", (sid,))
-                    conn.execute("DELETE FROM provider_runs WHERE session_id = ?", (sid,))
+                    for tbl in (
+                        "reviews",
+                        "artifacts",
+                        "task_leases",
+                        "work_dependencies",
+                        "decisions",
+                        "work_items",
+                        "budget_allocations",
+                        "role_assignments",
+                        "findings",
+                        "quality_gates",
+                        "claims",
+                        "attacks",
+                        "elimination_votes",
+                        "provider_runs",
+                    ):
+                        conn.execute(f"DELETE FROM {tbl} WHERE session_id = ?", (sid,))
                     conn.execute("UPDATE clusters SET status = 'active', verification_status = 'unverified', updated_at = ? WHERE session_id = ?", (now, sid))
                     conn.execute("UPDATE teams SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
                     conn.execute("UPDATE agents SET status = 'idle', tokens_used = 0, updated_at = ? WHERE session_id = ?", (now, sid))
@@ -1769,6 +2015,154 @@ class AgoraService:
             finally:
                 conn.close()
 
+        # ---- Expert System handlers ----
+        if name == "agora_expert_assign_role":
+            conn = self._conn()
+            try:
+                res = assign_role(
+                    conn,
+                    str(p["session_id"]),
+                    str(p["agent_id"]),
+                    str(p["role"]),
+                    department_cluster_id=p.get("department_cluster_id"),
+                    team_id=p.get("team_id"),
+                    is_player_coach=bool(p.get("is_player_coach", False)),
+                    title=str(p.get("title") or ""),
+                )
+                return _tool_result(f"Assigned role '{res['role']}' to {res['agent_id']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_expert_work_create":
+            conn = self._conn()
+            try:
+                res = create_work_item(
+                    conn,
+                    str(p["session_id"]),
+                    str(p["title"]),
+                    cluster_id=p.get("cluster_id"),
+                    team_id=p.get("team_id"),
+                    owner_agent_id=str(p.get("owner_agent_id") or ""),
+                    description=str(p.get("description") or ""),
+                    acceptance_criteria=str(p.get("acceptance_criteria") or ""),
+                    priority=int(p.get("priority") or 2),
+                    depends_on=[str(x) for x in (p.get("depends_on") or [])],
+                    requires_ceo=bool(p.get("requires_ceo", False)),
+                    estimated_tokens=int(p.get("estimated_tokens") or 0),
+                )
+                return _tool_result(f"Work item {res['work_id']} created ({res['status']}).", res)
+            finally:
+                conn.close()
+
+        if name == "agora_expert_work_lease":
+            conn = self._conn()
+            try:
+                act = str(p.get("action") or "claim").strip().lower()
+                if act == "release":
+                    res = release_work_lease(conn, str(p["session_id"]), str(p["work_id"]), str(p.get("agent_id") or ""))
+                    return _tool_result(f"Released lease(s) on {res['work_id']} ({res['released_count']}).", res)
+                res = claim_work_lease(
+                    conn,
+                    str(p["session_id"]),
+                    str(p["work_id"]),
+                    str(p["agent_id"]),
+                    ttl_sec=int(p.get("ttl_sec") or 1800),
+                )
+                return _tool_result(f"Lease {res['lease_id']} claimed by {res['agent_id']} for {res['work_id']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_expert_artifact_submit":
+            conn = self._conn()
+            try:
+                res = submit_artifact(
+                    conn,
+                    str(p["session_id"]),
+                    str(p["work_id"]),
+                    str(p["title"]),
+                    author_agent_id=str(p.get("author_agent_id") or ""),
+                    artifact_kind=str(p.get("artifact_kind") or "deliverable"),
+                    ref_path=str(p.get("ref_path") or ""),
+                    revision=str(p.get("revision") or "r1"),
+                    summary=str(p.get("summary") or ""),
+                )
+                return _tool_result(f"Artifact {res['artifact_id']} submitted for {res['work_id']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_expert_review_submit":
+            conn = self._conn()
+            try:
+                res = submit_review(
+                    conn,
+                    str(p["session_id"]),
+                    str(p["work_id"]),
+                    str(p["reviewer_agent_id"]),
+                    str(p["verdict"]),
+                    artifact_id=p.get("artifact_id"),
+                    notes=str(p.get("notes") or ""),
+                )
+                return _tool_result(f"Review {res['review_id']} ({res['verdict']}) recorded for {res['work_id']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_expert_decision_escalate":
+            conn = self._conn()
+            try:
+                res = escalate_decision(
+                    conn,
+                    str(p["session_id"]),
+                    str(p["title"]),
+                    str(p["summary"]),
+                    work_id=p.get("work_id"),
+                    cluster_id=p.get("cluster_id"),
+                    raised_by_agent_id=str(p.get("raised_by_agent_id") or ""),
+                    options=[str(o) for o in (p.get("options") or ["Approve", "Reject"])],
+                )
+                return _tool_result(f"CEO decision {res['decision_id']} escalated.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_expert_decision_resolve":
+            conn = self._conn()
+            try:
+                res = resolve_decision(
+                    conn,
+                    str(p["decision_id"]),
+                    str(p["resolution"]),
+                    resolved_by=str(p.get("resolved_by") or "ceo_user"),
+                    rationale=str(p.get("rationale") or ""),
+                )
+                return _tool_result(f"CEO decision {res['decision_id']} resolved: {res['resolution']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_expert_budget_set":
+            conn = self._conn()
+            try:
+                res = set_budget_allocation(
+                    conn,
+                    str(p["session_id"]),
+                    str(p["scope_kind"]),
+                    str(p["scope_id"]),
+                    token_limit=int(p.get("token_limit") or 0),
+                    max_concurrency=int(p.get("max_concurrency") or 0),
+                )
+                return _tool_result(f"Budget updated for {res['scope_kind']}:{res['scope_id']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_expert_dispatch_plan":
+            conn = self._conn()
+            try:
+                res = compute_expert_dispatch_plan(conn, str(p["session_id"]))
+                return _tool_result(
+                    f"Expert dispatch plan: ready={res['summary']['ready']}, blocked={res['summary']['blocked']}, pending_ceo={res['summary']['pending_ceo_decisions']}.",
+                    res,
+                )
+            finally:
+                conn.close()
+
         if name == "agora_reset_status":
             conn = self._conn()
             try:
@@ -1869,6 +2263,7 @@ class AgoraService:
                 "manage_permissions": "agora_manage_permissions",
                 "set_relation": "agora_cluster_set_relation",
                 "vote_eliminate": "agora_vote_eliminate",
+                "resolve_decision": "agora_expert_decision_resolve",
             }
             if act not in mapping:
                 raise ValueError(f"Unsupported entity action: {act}")

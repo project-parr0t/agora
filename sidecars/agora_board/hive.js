@@ -30,6 +30,9 @@
     retiredOpen: false,
     selectedAgentId: null,
     inspectorTab: 'transcript', // 'transcript' | 'permissions' | 'prompt'
+    promptExpandAll: false,
+    transcriptFilter: 'all', // 'all' | 'posts' | 'runs' | 'errors'
+    transcriptLimit: 10,
     customKey: '',
     customVal: 'true',
   };
@@ -641,6 +644,22 @@
         );
       }
     }
+    // 1b. Expert System CEO Escalation Banners (exception-only decisions)
+    for (const dec of snap.decisions || []) {
+      if (dec.status !== 'pending_ceo') continue;
+      alertsHtml.push(
+        `<section class="o2-stall" data-testid="agora-ceo-banner">` +
+        `<div class="o2-sttop"><span class="o2-stdot" aria-hidden="true"></span><b>CEO Decision Required: ${esc(dec.title)}</b>` +
+        (dec.work_id ? `<span class="o2-pill mono">${esc(dec.work_id)}</span>` : '') +
+        (dec.cluster_id ? `<span class="o2-pill">${esc(dec.cluster_id)}</span>` : '') +
+        `</div>` +
+        `<p class="o2-sttxt">${esc(dec.summary || '')}</p>` +
+        `<div class="o2-stacts">` +
+        `<button type="button" class="o2-btn warn" data-act="resolve-decision" data-did="${esc(dec.decision_id)}" data-res="approved">Approve</button>` +
+        `<button type="button" class="o2-btn danger" data-act="resolve-decision" data-did="${esc(dec.decision_id)}" data-res="rejected">Reject</button>` +
+        `</div></section>`,
+      );
+    }
     for (const al of snap.wakeup_plan?.alerts || []) {
       alertsHtml.push(
         `<section class="o2-stall">` +
@@ -867,7 +886,36 @@
       <div class="o2-crew">${allTile}${crewTiles}</div>
     </section>`;
 
-    el.innerHTML = `<div class="pane embedded"><div class="o2">${alertsHtml.join('')}${goalHtml}${runHtml}${findingsHtml}${progHtml}${threadsSection}${teamHtml}</div></div>`;
+    let dagHtml = '';
+    const workItems = snap.work_items || [];
+    if (workItems.length) {
+      const wsSum = snap.expert_plan?.summary || {
+        total: workItems.length,
+        ready: workItems.filter((w) => w.status === 'ready').length,
+        in_progress: workItems.filter((w) => w.status === 'in_progress').length,
+        in_review: workItems.filter((w) => w.status === 'in_review').length,
+        needs_ceo: workItems.filter((w) => w.status === 'needs_ceo').length,
+        blocked: workItems.filter((w) => ['queued', 'blocked'].includes(w.status)).length,
+        done: workItems.filter((w) => w.status === 'done').length,
+      };
+      const wRows = workItems.slice(0, 5).map((w) => {
+        const cls = w.status === 'done' ? 'ok' : w.status === 'needs_ceo' ? 'bad' : ['in_progress', 'in_review'].includes(w.status) ? 'warn' : '';
+        return `<li class="o2-runrow"><span class="o2-ti ${w.status === 'done' ? 'done' : w.status === 'in_progress' ? 'running' : 'blocked'}">${w.status === 'done' ? '✓' : ''}</span>` +
+          `<div class="o2-runmain"><div class="o2-runtop"><b class="o2-runt">${esc(w.title)}</b><span class="o2-pill ${cls}">${esc(w.status)}</span></div>` +
+          `<p class="o2-runnote">${esc(w.work_id)}${w.cluster_id ? ` · ${esc(w.cluster_id)}` : ''}${w.owner_agent_id ? ` · @${esc(w.owner_agent_id)}` : ''}</p></div></li>`;
+      }).join('');
+      dagHtml = `<section class="o2-run" data-testid="agora-work-dag-card">` +
+        `<div class="o2-runh"><span class="o2-rundot" style="background:var(--o2-ok)" aria-hidden="true"></span><b>Work DAG</b><em>${wsSum.done}/${wsSum.total} done</em></div>` +
+        `<div class="o2-dag-bar">` +
+        `<span class="o2-pill">${wsSum.ready} ready</span>` +
+        `<span class="o2-pill warn">${wsSum.in_progress} active</span>` +
+        `<span class="o2-pill">${wsSum.in_review} review</span>` +
+        (wsSum.needs_ceo ? `<span class="o2-pill bad">${wsSum.needs_ceo} ceo</span>` : '') +
+        `<span class="o2-pill">${wsSum.blocked} blocked</span>` +
+        `</div><ul class="o2-runlist">${wRows}</ul></section>`;
+    }
+
+    el.innerHTML = `<div class="pane embedded"><div class="o2">${alertsHtml.join('')}${goalHtml}${runHtml}${findingsHtml}${dagHtml}${progHtml}${threadsSection}${teamHtml}</div></div>`;
     paintSprites(el);
     snapBees(el);
 
@@ -916,6 +964,10 @@
         hooks.onAnnihilate?.(btn.dataset.cid, btn.dataset.disp || 'archive');
         return;
       }
+      if (act === 'resolve-decision') {
+        hooks.onResolveDecision?.(btn.dataset.did || '', btn.dataset.res || 'approved');
+        return;
+      }
       if (act === 'vote-elim') { hooks.onVoteCluster?.(btn.dataset.cid, btn.dataset.vote); return; }
       if (act === 'toggle-prog') { uiState.progOpen = !uiState.progOpen; renderOverview(snap, el, hooks); return; }
       if (act === 'toggle-cluster') {
@@ -938,39 +990,170 @@
     };
   }
 
-  /* ================= Members Tab + Member Inspector ================= */
+  /* ================= Members Tab + Upgraded Member Inspector ================= */
+  const NON_CODING_ROLES_UI = new Set([
+    'reviewer', 'verifier', 'arbiter', 'researcher', 'monitor', 'coordinator', 'cluster_lead', 'team_lead',
+  ]);
+  const ROLE_TITLE_MAP = {
+    coordinator: 'Coordinator',
+    cluster_lead: 'Cluster Lead',
+    team_lead: 'Team Lead',
+    worker: 'Worker',
+    implementer: 'Implementer',
+    specialist: 'Specialist',
+    reviewer: 'Reviewer',
+    verifier: 'Verifier',
+    arbiter: 'Arbiter',
+    researcher: 'Researcher',
+    monitor: 'Monitor',
+  };
+  const roleLabel = (r) => ROLE_TITLE_MAP[String(r || '').toLowerCase()] || String(r || 'Worker');
+
+  function _activeLeaseForAgent(snap, agentId) {
+    const nowIso = new Date().toISOString();
+    return (snap.task_leases || []).find(
+      (l) => l.agent_id === agentId && l.status === 'active' && (!l.expires_at || l.expires_at > nowIso),
+    ) || null;
+  }
+
+  function _roleAssignmentFor(snap, agentId) {
+    return (snap.role_assignments || []).find((r) => r.agent_id === agentId) || null;
+  }
+
+  function _isPlayerCoach(snap, agent) {
+    const ra = _roleAssignmentFor(snap, agent?.agent_id);
+    return Boolean(ra && ra.is_player_coach);
+  }
+
+  function _shortHash(h) {
+    const s = String(h || '');
+    return s.length > 14 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s;
+  }
+
+  function _timeLeft(isoTs) {
+    if (!isoTs) return '';
+    const ms = Date.parse(isoTs) - Date.now();
+    if (!Number.isFinite(ms)) return '';
+    if (ms <= 0) return 'expired';
+    const sec = Math.floor(ms / 1000);
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')} left`;
+  }
+
+  function _permSummary(snap, agent) {
+    const hasEff = Boolean(agent && agent.effective_permissions && typeof agent.effective_permissions === 'object');
+    const eff = hasEff ? agent.effective_permissions : (snap.default_permissions || {});
+    const source = agent?._virtual
+      ? 'Virtual coordinator defaults'
+      : hasEff
+        ? 'Agent effective permissions'
+        : 'Session default policy (effective unavailable)';
+    const canWrite = Boolean(eff.workspace_write);
+    return { eff, hasEff, source, canWrite };
+  }
+
   function renderInspector(snap, agent, hooks) {
     if (!agent) return '';
-    const runs = (snap.provider_runs || []).filter((r) => r.agent_id === agent.agent_id);
-    const posts = (snap.posts || []).filter((p) => p.author_agent_id === agent.agent_id).slice(-20).reverse();
-    const eff = agent.effective_permissions || snap.default_permissions || {};
+    const allRuns = (snap.provider_runs || []).filter((r) => r.agent_id === agent.agent_id);
+    const allPosts = (snap.posts || []).filter((p) => p.author_agent_id === agent.agent_id).slice().reverse();
+    const { eff, source, canWrite } = _permSummary(snap, agent);
     const custom = eff.custom && typeof eff.custom === 'object' ? eff.custom : {};
     const layers = agent.prompt_layers || {};
     const tab = uiState.inspectorTab;
+    const isCoord = isCoordAgent(agent);
+    const dead = isDeadStatus(agent.status);
+    const cluster = agent.cluster_id ? (snap.clusters || []).find((c) => c.cluster_id === agent.cluster_id) : null;
+    const team = agent.team_id ? (snap.teams || []).find((t) => t.team_id === agent.team_id) : null;
+    const pathTxt = [cluster?.name, team?.name].filter(Boolean).join(' / ') || 'Organization';
+    const coach = _isPlayerCoach(snap, agent);
+    const lease = _activeLeaseForAgent(snap, agent.agent_id);
+    const leaseWork = lease ? (snap.work_items || []).find((w) => w.work_id === lease.work_id) : null;
+    const totalTok = allRuns.reduce((s, r) => s + (Number(r.input_tokens) || 0) + (Number(r.output_tokens) || 0), 0) || (Number(agent.tokens_used) || 0);
+    const failedRuns = allRuns.filter((r) => r.status && r.status !== 'ok').length;
+    const stLbl = dead ? agent.status : agent.status === 'working' ? 'Working' : agent.status === 'waiting' ? 'Waiting' : 'Idle';
+    const stCls = dead ? 'eliminated' : agent.status === 'working' ? 'working' : agent.status === 'waiting' ? 'wait' : '';
+
+    const accessChips = [];
+    if (coach) accessChips.push('<span class="o2-pill info">Lead + IC</span>');
+    accessChips.push(`<span class="o2-pill ${canWrite ? 'ok' : ''}">${canWrite ? 'Write' : 'Read-only'}</span>`);
+
+    const leaseHtml = lease
+      ? `<div class="ag-lease-box">` +
+          `<div class="ag-subh" style="margin:0 0 3px">Active Lease</div>` +
+          `<div class="ag-lease-title">${esc(leaseWork?.title || lease.work_id)}</div>` +
+          `<div class="ag-lease-meta"><span>${esc(lease.work_id)} · ${esc(lease.lease_id)}</span><span class="o2-mts">${esc(_timeLeft(lease.expires_at))}</span></div>` +
+        `</div>`
+      : `<div class="ag-lease-empty">No active lease · ${esc(stLbl)}</div>`;
+
+    const profileHtml = `<aside class="ag-profile">` +
+      `<div class="ag-prof-top">` +
+        `<span class="ag-prof-av" style="${hexBG(agent.agent_id, isCoord)}" aria-hidden="true">${spriteTag(agent.agent_id, beeArtState(agent.status, false), isCoord)}</span>` +
+        `<div class="ag-prof-id">` +
+          `<b>@${esc(agent.display_name || agent.agent_id)}</b>` +
+          `<span>${esc(roleLabel(agent.role))}</span>` +
+          `<span class="ag-prof-path">${esc(pathTxt)}</span>` +
+        `</div>` +
+        `<span class="hv-rs ${stCls}">${esc(stLbl)}</span>` +
+      `</div>` +
+      `<div class="ag-prof-chips">${accessChips.join('')}</div>` +
+      `<div class="ag-prof-prov"><span class="o2-mts">${esc(agent.provider_id)}</span><span class="ag-model-name">${esc(agent.model_id)}</span></div>` +
+      leaseHtml +
+      `<div class="ag-prof-stats">` +
+        `<div><b>${allRuns.length}</b><span>Runs</span></div>` +
+        `<div><b>${fmtTokens(totalTok)}</b><span>Tokens</span></div>` +
+        `<div><b class="${failedRuns ? 'bad' : ''}">${failedRuns}</b><span>Failed</span></div>` +
+      `</div>` +
+    `</aside>`;
 
     let body = '';
     if (tab === 'transcript') {
-      const runsHtml = runs.length
-        ? runs.map((r) =>
-          `<div class="ag-receipt-row" data-testid="agora-receipt-row">` +
-          `<div class="ag-receipt-top"><span><b>${esc(r.provider_id)}:${esc(r.model_id)}</b> · <span class="o2-pill ${r.status === 'ok' ? 'ok' : 'bad'}">${esc(r.status)}</span></span>` +
-          `<span class="o2-mts">${Number(r.elapsed_ms) || 0}ms · ${fmtTokens((r.input_tokens || 0) + (r.output_tokens || 0))} tok</span></div>` +
-          `<div class="ag-receipt-hash" title="${esc(r.receipt_sha256 || '')}">SHA-256: ${esc(r.receipt_sha256 || '(none)')}</div>` +
-          (r.error ? `<div class="o2-mstat bad">${esc(r.error)}</div>` : '') +
-          `</div>`).join('')
-        : `<p class="hv-re">No external provider runs recorded for this member.</p>`;
-
-      const postsHtml = posts.length
-        ? posts.map((p) =>
-          `<div class="ag-receipt-row">` +
-          `<div class="ag-receipt-top"><button type="button" class="ref seq-ref" data-jump-seq="${p.seq}">#${p.seq}</button>` +
-          `<span class="o2-pill mono">${esc(p.channel)}</span><span class="spacer"></span><span class="o2-mts">${esc(String(p.created_at || '').slice(11, 19))}</span></div>` +
-          `<div style="font-size:12px;color:var(--o2-fg2);overflow-wrap:anywhere">${esc(String(p.body || '').slice(0, 220))}</div></div>`,
-        ).join('')
-        : `<p class="hv-re">No board posts yet.</p>`;
-
-      body = `<div><div class="ag-subh">Provider Runs &amp; Receipts (${runs.length})</div><div style="display:flex;flex-direction:column;gap:6px">${runsHtml}</div></div>` +
-        `<div><div class="ag-subh">Recent Posts (${posts.length})</div><div style="display:flex;flex-direction:column;gap:6px">${postsHtml}</div></div>`;
+      const f = uiState.transcriptFilter || 'all';
+      const items = [];
+      if (f === 'all' || f === 'runs' || f === 'errors') {
+        for (const r of allRuns) {
+          if (f === 'errors' && r.status === 'ok') continue;
+          items.push({ kind: 'run', ts: r.created_at || '', data: r });
+        }
+      }
+      if (f === 'all' || f === 'posts') {
+        for (const p of allPosts) items.push({ kind: 'post', ts: p.created_at || '', data: p });
+      }
+      items.sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+      const lim = uiState.transcriptLimit || 10;
+      const shown = items.slice(0, lim);
+      const rowsHtml = shown.length
+        ? shown.map((it) => {
+          if (it.kind === 'run') {
+            const r = it.data;
+            const sh = _shortHash(r.receipt_sha256);
+            return `<div class="ag-receipt-row" data-testid="agora-receipt-row">` +
+              `<div class="ag-receipt-top"><span><b>${esc(r.provider_id)}:${esc(r.model_id)}</b> · <span class="o2-pill ${r.status === 'ok' ? 'ok' : 'bad'}">${esc(r.status)}</span></span>` +
+              `<span class="o2-mts">${Number(r.elapsed_ms) || 0}ms · ${fmtTokens((r.input_tokens || 0) + (r.output_tokens || 0))} tok</span></div>` +
+              (r.receipt_sha256
+                ? `<div class="ag-hash-row"><span class="ag-receipt-hash" title="${esc(r.receipt_sha256)}">SHA-256 ${esc(sh)}</span>` +
+                  `<button type="button" class="o2-btn ghost sm" data-copy-text="${esc(r.receipt_sha256)}">Copy</button></div>` +
+                  `<details class="ag-hash-det"><summary>Details</summary><div class="ag-receipt-hash full">${esc(r.receipt_sha256)}</div>` +
+                  `<div class="o2-mts">in ${Number(r.input_tokens) || 0} · out ${Number(r.output_tokens) || 0} · ${Number(r.elapsed_ms) || 0}ms</div></details>`
+                : '') +
+              (r.error ? `<div class="o2-mstat bad" style="white-space:normal;overflow-wrap:anywhere">${esc(r.error)}</div>` : '') +
+              `</div>`;
+          }
+          const p = it.data;
+          return `<div class="ag-receipt-row">` +
+            `<div class="ag-receipt-top"><button type="button" class="ref seq-ref" data-jump-seq="${p.seq}">#${p.seq}</button>` +
+            `<span class="o2-pill mono">${esc(p.channel)}</span><span class="spacer"></span><span class="o2-mts">${esc(String(p.created_at || '').slice(11, 19))}</span></div>` +
+            `<div class="ag-post-snip">${esc(String(p.body || '').slice(0, 220))}</div></div>`;
+        }).join('')
+        : `<p class="hv-re">No matching entries.</p>`;
+      const moreBtn = items.length > lim
+        ? `<button type="button" class="o2-btn" data-act="tr-more">Load ${Math.min(10, items.length - lim)} more (${items.length - lim} remaining)</button>`
+        : '';
+      const subBar = `<div class="ag-chip-bar" role="group" aria-label="Transcript filter">` +
+        [['all', 'All'], ['posts', `Posts ${allPosts.length}`], ['runs', `Runs ${allRuns.length}`], ['errors', `Errors ${failedRuns}`]]
+          .map(([k, lbl]) => `<button type="button" class="hv-ltog${f === k ? ' on' : ''}" data-tr-filter="${k}" aria-pressed="${f === k}">${lbl}</button>`)
+          .join('') + `</div>`;
+      body = `${subBar}<div class="ag-ins-list">${rowsHtml}</div>${moreBtn}`;
     } else if (tab === 'permissions') {
       const toggles = BUILTIN_PERMS.map((k) => {
         const on = Boolean(eff[k]);
@@ -980,47 +1163,57 @@
       const customEntries = Object.entries(custom);
       const customHtml = customEntries.length
         ? customEntries.map(([k, v]) =>
-          `<span class="o2-pill mono">${esc(k)}=${esc(String(v))} <button type="button" class="o2-btn ghost" style="height:16px;padding:0 3px" data-perm-del="${esc(k)}" title="Delete custom permission">×</button></span>`,
+          `<span class="o2-pill mono">${esc(k)}=${esc(String(v))}` +
+          (agent._virtual ? '' : ` <button type="button" class="o2-btn ghost" style="height:16px;padding:0 3px" data-perm-del="${esc(k)}" title="Delete custom permission">×</button>`) +
+          `</span>`,
         ).join('')
-        : '<span style="font-size:12px;color:var(--o2-muted)">None</span>';
-      const immHtml = (snap.immutable_denied_targets || []).map((t) => `<span class="o2-pill mono">${esc(t)}</span>`).join('');
-      body = `<div><div class="ag-subh">Effective Permissions (Coordinator Controls)</div><div class="ag-perm-grid">${toggles}</div></div>` +
-        `<div><div class="ag-subh">Custom Permissions</div><div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px">${customHtml}</div>` +
+        : '<span class="o2-mts">None</span>';
+      const immHtml = (snap.immutable_denied_targets || []).map((t) => `<span class="o2-pill mono">🔒 ${esc(t)}</span>`).join('');
+      body = `<div class="ag-receipt-row"><div class="ag-receipt-top"><b>${canWrite ? 'Write enabled' : 'Read-only'}</b><span class="o2-mts">${esc(source)}</span></div></div>` +
+        `<div><div class="ag-subh">Capabilities</div><div class="ag-perm-grid">${toggles}</div></div>` +
+        `<div><div class="ag-subh">Custom Permissions</div><div class="ag-wrap-row">${customHtml}</div>` +
         (agent._virtual ? '' :
           `<div class="ag-inline-form"><input type="text" class="ag-input" id="ag-cperm-k" placeholder="custom_key" value="${esc(uiState.customKey)}">` +
           `<input type="text" class="ag-input sm" id="ag-cperm-v" placeholder="true" value="${esc(uiState.customVal)}">` +
           `<button type="button" class="o2-btn" data-act="perm-add">+ Add</button></div>`) + `</div>` +
-        `<div><div class="ag-subh">Immutable Safety Floor (Locked)</div><div style="display:flex;flex-wrap:wrap;gap:5px">${immHtml}</div></div>`;
+        `<div><div class="ag-subh">Immutable Safety Floor (Locked)</div><div class="ag-wrap-row">${immHtml}</div></div>`;
     } else {
       const sha = agent.prompt_sha256 || '';
       const layerKeys = ['L0', 'L1', 'L2', 'L3'];
-      const layersHtml = layerKeys.map((k) => {
+      const deepestIdx = layerKeys.reduce((acc, k, idx) => (layers[k] ? idx : acc), -1);
+      const expAll = Boolean(uiState.promptExpandAll);
+      const layersHtml = layerKeys.map((k, idx) => {
         const txt = layers[k] || '';
-        return `<details class="ag-layer" open><summary><span>${esc(LAYER_LABELS[k] || k)}</span><span class="o2-mts">${txt.length} chars</span></summary>` +
+        const isOpen = expAll || idx === deepestIdx;
+        return `<details class="ag-layer"${isOpen ? ' open' : ''}><summary><span>${esc(LAYER_LABELS[k] || k)}</span><span class="o2-mts">${txt ? `${txt.length} chars` : 'Not compiled'}</span></summary>` +
           `<pre>${esc(txt || '(not compiled)')}</pre></details>`;
       }).join('');
       body = `<div class="ag-receipt-row"><div class="ag-receipt-top"><span>Topology: <b>${esc(agent.topology_kind || 'solo')}</b></span>` +
-        `<span class="o2-mts">SHA-256: ${esc(sha ? sha.slice(0, 16) + '…' : 'n/a')}</span></div></div>` + layersHtml;
+        `<span class="o2-mts">SHA-256 ${esc(sha ? _shortHash(sha) : 'n/a')}</span>` +
+        (sha ? `<button type="button" class="o2-btn ghost sm" data-copy-text="${esc(sha)}">Copy</button>` : '') +
+        `<button type="button" class="o2-btn ghost sm" data-act="prompt-toggle-all">${expAll ? 'Collapse' : 'Expand all'}</button></div></div>${layersHtml}`;
     }
 
-    return `<section class="hv-card ag-inspector" data-testid="agora-member-inspector">
+    return `<section class="hv-card ag-inspector" data-hv-member-inspector data-testid="agora-member-inspector">
       <div class="hv-ch">
-        <div class="hv-cht">
-          <b>@${esc(agent.display_name || agent.agent_id)}</b>
-          <span>${esc(agent.role)} · ${esc(agent.provider_id)}:${esc(agent.model_id)} · ${esc(agent.status)}</span>
-        </div>
+        <div class="hv-cht"><span class="o2-mts">Member Inspector · ${esc(pathTxt)}</span></div>
         <button type="button" class="icon-btn" data-act="close-ins" title="Close inspector" aria-label="Close inspector">
           <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
         </button>
       </div>
-      <div class="ag-ins-bar">
-        <div class="segmented" role="tablist" aria-label="Inspector sections">
-          <button type="button" class="${tab === 'transcript' ? 'on' : ''}" data-ins-tab="transcript" aria-pressed="${tab === 'transcript'}">Transcript &amp; Receipts</button>
-          <button type="button" class="${tab === 'permissions' ? 'on' : ''}" data-ins-tab="permissions" aria-pressed="${tab === 'permissions'}">Permissions</button>
-          <button type="button" class="${tab === 'prompt' ? 'on' : ''}" data-ins-tab="prompt" aria-pressed="${tab === 'prompt'}">Prompt (L0–L3)</button>
+      <div class="ag-ins-layout">
+        ${profileHtml}
+        <div class="ag-ins-content">
+          <div class="ag-ins-bar">
+            <div class="hv-inspect-tabs cols-3" role="tablist" aria-label="Inspector sections">
+              <button type="button" role="tab" class="${tab === 'transcript' ? 'on' : ''}" data-ins-tab="transcript" aria-selected="${tab === 'transcript'}">Transcript</button>
+              <button type="button" role="tab" class="${tab === 'permissions' ? 'on' : ''}" data-ins-tab="permissions" aria-selected="${tab === 'permissions'}">Permissions</button>
+              <button type="button" role="tab" class="${tab === 'prompt' ? 'on' : ''}" data-ins-tab="prompt" aria-selected="${tab === 'prompt'}">Prompt</button>
+            </div>
+          </div>
+          <div class="ag-ins-body" role="tabpanel">${body}</div>
         </div>
       </div>
-      <div class="ag-ins-body">${body}</div>
     </section>`;
   }
 
@@ -1170,7 +1363,7 @@
       const jump = e.target.closest('[data-jump-seq]');
       if (jump) { hooks.onJumpSeq?.(Number(jump.dataset.jumpSeq)); return; }
       const del = e.target.closest('[data-perm-del]');
-      if (del && selectedAgent) {
+      if (del && selectedAgent && !selectedAgent._virtual) {
         hooks.onManagePermission?.({
           session_id: snap.active_session_id,
           target_kind: 'agent',
@@ -1182,9 +1375,21 @@
         });
         return;
       }
+      const copyBtn = e.target.closest('[data-copy-text]');
+      if (copyBtn) {
+        navigator.clipboard?.writeText?.(copyBtn.dataset.copyText || '').catch(() => {});
+        const orig = copyBtn.textContent;
+        copyBtn.textContent = 'Copied';
+        setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = orig; }, 1200);
+        return;
+      }
+      const trf = e.target.closest('[data-tr-filter]');
+      if (trf) { uiState.transcriptFilter = trf.dataset.trFilter; uiState.transcriptLimit = 10; renderMembers(snap, el, hooks); return; }
       const actEl = e.target.closest('[data-act]');
       if (actEl) {
         const act = actEl.dataset.act;
+        if (act === 'tr-more') { uiState.transcriptLimit = (uiState.transcriptLimit || 10) + 10; renderMembers(snap, el, hooks); return; }
+        if (act === 'prompt-toggle-all') { uiState.promptExpandAll = !uiState.promptExpandAll; renderMembers(snap, el, hooks); return; }
         if (act === 'toggle-retired') { uiState.retiredOpen = !uiState.retiredOpen; renderMembers(snap, el, hooks); return; }
         if (act === 'close-ins') { uiState.selectedAgentId = null; renderMembers(snap, el, hooks); return; }
         if (act === 'perm-add' && selectedAgent && uiState.customKey.trim()) {
@@ -1212,15 +1417,57 @@
     };
   }
 
-  /* ================= Honeycomb Hive Map (Graph tab) ================= */
-  const HV = { host: null, root: null, key: '', sessionId: null, beam: null, ro: null, args: null, zoom: 1, zmax: 1, focus: null, geo: null, lastZoom: 1, dragged: false, sel: null, cellIds: [], cardHtml: null };
-  const HV_RING = [[0, -1], [1, -1], [1, 0], [0, 1], [-1, 1], [-1, 0]];
+  /* ================= Tactical Honeycomb Archipelago Engine (P5 / Option A) ================= */
+  const HV = {
+    host: null,
+    root: null,
+    key: '',
+    sessionId: null,
+    beam: null,
+    ro: null,
+    args: null,
+    zoom: 1,
+    zmax: 1,
+    level: 'L0', // 'L0' (World) | 'L1' (Cluster) | 'L2' (Team)
+    focusClusterId: null,
+    focusTeamId: null,
+    selClusterId: null,
+    selTeamId: null,
+    showRelations: false,
+    showDeps: false,
+    showMentions: false,
+    layoutCache: new Map(), // key -> deterministic honeycomb coordinates
+    cardHtml: null,
+    dragged: false,
+    inspect: {
+      scopeKey: '',
+      tab: 'overview', // 'overview' | 'members' | 'work' | 'signals'
+      memberQuery: '',
+      memberFilter: 'all', // 'all' | 'working' | 'waiting' | 'idle'
+      signalFilter: 'open', // 'open' | 'defense' | 'retest' | 'closed'
+      closedScopeKey: '',
+      reviewOpen: false,
+    },
+  };
+
+  const SQRT3 = Math.sqrt(3);
+  // Pointy-top edge k connects vertex k -> (k+1)%6 clockwise; neighbor HEX_DIRS[k] shares edge k.
+  const HEX_DIRS = [[1, -1], [1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1]];
+  const HIVE_7 = [[0, 0], [1, -1], [1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1]];
+  const HIVE_HUSK_4 = [[0, 0], [1, -1], [-1, 0], [0, 1]];
   const HV_FEW = { 1: [0], 2: [5, 1], 3: [0, 2, 4], 4: [5, 1, 4, 2], 5: [5, 0, 1, 4, 2] };
 
   function hiveSlots(n) {
     if (n < 1) return [];
-    if (n < 6) return HV_FEW[n].map((k) => HV_RING[k]);
-    const out = [], D = [[1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1], [1, -1]];
+    if (n === 1) return [[0, 0]];
+    if (n <= 7) {
+      const out = [[0, 0]];
+      const ring = n <= 6 ? HV_FEW[n - 1].map((k) => HEX_DIRS[k]) : HEX_DIRS;
+      for (let i = 0; out.length < n && i < ring.length; i++) out.push(ring[i]);
+      return out;
+    }
+    const out = [[0, 0]];
+    const D = [[1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1], [1, -1]];
     for (let k = 1; out.length < n; k++) {
       let q = 0, r = -k;
       D.forEach(([dq, dr]) => { for (let j = 0; j < k; j++) { out.push([q, r]); q += dq; r += dr; } });
@@ -1228,313 +1475,1606 @@
     return out.slice(0, n);
   }
 
+  function _pointyHexVerts(cx, cy, r) {
+    const pts = [];
+    for (let k = 0; k < 6; k++) {
+      const a = ((60 * k - 90) * Math.PI) / 180;
+      pts.push({ x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) });
+    }
+    return pts;
+  }
+
+  function _vertsToPath(verts, close = true) {
+    let d = '';
+    for (let i = 0; i < verts.length; i++) {
+      d += (i ? 'L' : 'M') + verts[i].x.toFixed(1) + ' ' + verts[i].y.toFixed(1);
+    }
+    return close ? d + 'Z' : d;
+  }
+
+  function _hexPath(cx, cy, r, a0 = -90) {
+    let d = '';
+    for (let k = 0; k < 6; k++) {
+      const a = ((a0 + 60 * k) * Math.PI) / 180;
+      d += (k ? 'L' : 'M') + (cx + r * Math.cos(a)).toFixed(1) + ' ' + (cy + r * Math.sin(a)).toFixed(1);
+    }
+    return d + 'Z';
+  }
+
+  function _axialToPx(q, r, R) {
+    return { x: SQRT3 * R * (q + r / 2), y: 1.5 * R * r };
+  }
+
+  function _ptKey(p) {
+    return `${Math.round(p.x * 5)},${Math.round(p.y * 5)}`;
+  }
+
+  function buildHiveGeometry(cx, cy, R, template = HIVE_7) {
+    const occ = new Set(template.map(([q, r]) => `${q},${r}`));
+    const cells = [];
+    const exposedEdges = [];
+    const outMap = new Map();
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+
+    template.forEach(([q, r], idx) => {
+      const off = _axialToPx(q, r, R);
+      const x = cx + off.x;
+      const y = cy + off.y;
+      const verts = _pointyHexVerts(x, y, R);
+      for (const v of verts) {
+        if (v.x < minX) minX = v.x;
+        if (v.x > maxX) maxX = v.x;
+        if (v.y < minY) minY = v.y;
+        if (v.y > maxY) maxY = v.y;
+      }
+      cells.push({ q, r, idx, x, y, verts, path: _vertsToPath(verts, true) });
+      for (let k = 0; k < 6; k++) {
+        const [dq, dr] = HEX_DIRS[k];
+        if (!occ.has(`${q + dq},${r + dr}`)) {
+          const p1 = verts[k];
+          const p2 = verts[(k + 1) % 6];
+          const na = ((60 * k - 60) * Math.PI) / 180;
+          const edge = {
+            x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y,
+            mx: (p1.x + p2.x) / 2, my: (p1.y + p2.y) / 2,
+            nx: Math.cos(na), ny: Math.sin(na),
+            k1: _ptKey(p1), k2: _ptKey(p2),
+          };
+          exposedEdges.push(edge);
+          if (!outMap.has(edge.k1)) outMap.set(edge.k1, []);
+          outMap.get(edge.k1).push(edge);
+        }
+      }
+    });
+
+    // Chain exposed directed edges into closed hull loop(s) (strictly clockwise).
+    const used = new Set();
+    let hullPath = '';
+    for (const startEdge of exposedEdges) {
+      if (used.has(startEdge)) continue;
+      let cur = startEdge;
+      hullPath += `M${cur.x1.toFixed(1)} ${cur.y1.toFixed(1)}`;
+      let guard = 0;
+      while (cur && !used.has(cur) && guard++ < 256) {
+        used.add(cur);
+        hullPath += `L${cur.x2.toFixed(1)} ${cur.y2.toFixed(1)}`;
+        const nextList = outMap.get(cur.k2) || [];
+        cur = nextList.find((e) => !used.has(e)) || null;
+      }
+      hullPath += 'Z';
+    }
+
+    // Fragmented perimeter for annihilated husk.
+    let brokenHullPath = '';
+    exposedEdges.forEach((e, i) => {
+      if (i % 3 === 1) return;
+      brokenHullPath += `M${e.x1.toFixed(1)} ${e.y1.toFixed(1)}L${e.x2.toFixed(1)} ${e.y2.toFixed(1)}`;
+    });
+
+    return {
+      cx, cy, R, cells, exposedEdges, hullPath, brokenHullPath,
+      bounds: { x: minX, y: minY, w: maxX - minX, h: maxY - minY, minX, maxX, minY, maxY },
+    };
+  }
+
+  function _pickPortEdge(geom, tx, ty, pad = 4) {
+    const dx = tx - geom.cx;
+    const dy = ty - geom.cy;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len;
+    const uy = dy / len;
+    let best = null;
+    let bestScore = -Infinity;
+    for (const e of geom.exposedEdges) {
+      // Score blends outward normal alignment with proximity along direction vector.
+      const nd = e.nx * ux + e.ny * uy;
+      const pd = ((e.mx - geom.cx) * ux + (e.my - geom.cy) * uy) / (geom.R * 2.5);
+      const score = nd * 1.4 + pd * 0.6;
+      if (score > bestScore) { bestScore = score; best = e; }
+    }
+    if (!best) return { x: geom.cx + ux * geom.R * 2, y: geom.cy + uy * geom.R * 2, nx: ux, ny: uy };
+    return { x: best.mx + best.nx * pad, y: best.my + best.ny * pad, nx: best.nx, ny: best.ny };
+  }
+
+  function _buildHexShield(geom, fromX, fromY, pad = 6) {
+    const dx = fromX - geom.cx;
+    const dy = fromY - geom.cy;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len;
+    const uy = dy / len;
+    const facing = geom.exposedEdges.filter((e) => e.nx * ux + e.ny * uy > 0.36);
+    if (!facing.length) return { path: '', bbox: null };
+    let d = '';
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const e of facing) {
+      const x1 = e.x1 + e.nx * pad;
+      const y1 = e.y1 + e.ny * pad;
+      const x2 = e.x2 + e.nx * pad;
+      const y2 = e.y2 + e.ny * pad;
+      d += `M${x1.toFixed(1)} ${y1.toFixed(1)}L${x2.toFixed(1)} ${y2.toFixed(1)}`;
+      minX = Math.min(minX, x1, x2); maxX = Math.max(maxX, x1, x2);
+      minY = Math.min(minY, y1, y2); maxY = Math.max(maxY, y1, y2);
+    }
+    return { path: d, bbox: { x: minX - 3, y: minY - 3, w: maxX - minX + 6, h: maxY - minY + 6 } };
+  }
+
+  function _hexTargetBrackets(geom, pad = 7) {
+    const { minX, maxX, minY, maxY } = geom.bounds;
+    const cy = geom.cy;
+    const dy = (maxY - minY) * 0.28;
+    const lx = minX - pad;
+    const rx = maxX + pad;
+    const arm = Math.max(7, Math.round(geom.R * 0.36));
+    // Two angled 120-degree hex chevron brackets framing left and right flanks.
+    return (
+      `<path class="hv-bracket" d="` +
+      `M${(lx + arm * 0.7).toFixed(1)} ${(cy - dy).toFixed(1)}L${lx.toFixed(1)} ${(cy - dy + arm * 0.7).toFixed(1)}L${lx.toFixed(1)} ${(cy + dy - arm * 0.7).toFixed(1)}L${(lx + arm * 0.7).toFixed(1)} ${(cy + dy).toFixed(1)} ` +
+      `M${(rx - arm * 0.7).toFixed(1)} ${(cy - dy).toFixed(1)}L${rx.toFixed(1)} ${(cy - dy + arm * 0.7).toFixed(1)}L${rx.toFixed(1)} ${(cy + dy - arm * 0.7).toFixed(1)}L${(rx - arm * 0.7).toFixed(1)} ${(cy + dy).toFixed(1)}` +
+      `"/>`
+    );
+  }
+
+  function _rectsOverlap(a, b, pad = 2) {
+    return (
+      a.x - pad < b.x + b.w &&
+      a.x + a.w + pad > b.x &&
+      a.y - pad < b.y + b.h &&
+      a.y + a.h + pad > b.y
+    );
+  }
+
+  function _clipText(t, max) {
+    const s = String(t || '');
+    return s.length > max ? s.slice(0, Math.max(1, max - 1)).trimEnd() + '…' : s;
+  }
+
+  function computeWorldLayout(sessionId, islandIds, width) {
+    const orderedIds = islandIds.slice().sort();
+    const n = orderedIds.length;
+    const cols = n <= 1 ? 1 : n <= 4 ? 2 : (width < 520 ? 3 : (n <= 9 ? 3 : 4));
+    const sortedKey = `${sessionId || ''}|${orderedIds.join(',')}|c${cols}|${Math.round(width / 20) * 20}`;
+    if (HV.layoutCache.has(sortedKey)) return HV.layoutCache.get(sortedKey);
+
+    const items = {};
+    let R, hiveW, hiveH, height, rows;
+
+    if (n <= 4) {
+      // Tactical Warfare / Small Scale: compact honeycomb clusters + wide battle channels + outer captions.
+      rows = n <= 2 ? 1 : 2;
+      const compact = width < 520;
+      const effW = compact ? width : Math.min(width, 820);
+      const offsetX = Math.round((width - effW) / 2);
+      R = compact ? 22 : (effW >= 660 ? 30 : 25);
+      hiveW = 3 * SQRT3 * R;
+      hiveH = 5 * R;
+      const topCapSpace = 48;
+      const botCapSpace = 48;
+      const vChannel = compact ? 88 : 104;
+      const cyTop = topCapSpace + hiveH / 2;
+      const cyBot = cyTop + hiveH + vChannel;
+      const cxLeft = offsetX + Math.round(effW * (compact ? 0.22 : 0.24));
+      const cxRight = offsetX + Math.round(effW * (compact ? 0.78 : 0.76));
+      const cxMid = offsetX + Math.round(effW / 2);
+
+      const slots = n === 1
+        ? [{ cx: cxMid, cy: cyTop, cap: 'bottom' }]
+        : n === 2
+          ? [{ cx: cxLeft, cy: cyTop, cap: 'top' }, { cx: cxRight, cy: cyTop, cap: 'top' }]
+          : n === 3
+            ? [{ cx: cxLeft, cy: cyTop, cap: 'top' }, { cx: cxRight, cy: cyTop, cap: 'top' }, { cx: cxMid, cy: cyBot, cap: 'bottom' }]
+            : [
+              { cx: cxLeft, cy: cyTop, cap: 'top' },
+              { cx: cxRight, cy: cyTop, cap: 'top' },
+              { cx: cxLeft, cy: cyBot, cap: 'bottom' },
+              { cx: cxRight, cy: cyBot, cap: 'bottom' },
+            ];
+
+      orderedIds.forEach((id, i) => {
+        const s = slots[i];
+        items[id] = {
+          id,
+          cx: s.cx,
+          cy: s.cy,
+          x: Math.round(s.cx - hiveW / 2),
+          y: Math.round(s.cy - hiveH / 2),
+          w: Math.round(hiveW),
+          h: Math.round(hiveH),
+          r: R,
+          captionPos: s.cap,
+        };
+      });
+      height = Math.round(n <= 2 ? (cyTop + hiveH / 2 + botCapSpace) : (cyBot + hiveH / 2 + botCapSpace));
+    } else {
+      // Expert / Large Scale: separated staggered honeycomb archipelagos.
+      rows = Math.ceil(n / cols);
+      const compact = width < 520;
+      R = compact ? 16 : (cols >= 4 ? 18 : 22);
+      hiveW = 3 * SQRT3 * R;
+      hiveH = 5 * R;
+      const sidePad = compact ? 10 : 18;
+      const colPitch = Math.max(hiveW + 18, (width - sidePad * 2) / cols);
+      const maxStagger = Math.max(0, Math.floor((colPitch - hiveW) * 0.28));
+      const staggerX = Math.min(compact ? 10 : 22, maxStagger);
+      const rowPitch = hiveH + (compact ? 56 : 60);
+      const topPad = 14;
+
+      orderedIds.forEach((id, i) => {
+        const r = Math.floor(i / cols);
+        const c = i % cols;
+        const inRow = Math.min(cols, n - r * cols);
+        const rowSpan = inRow * colPitch;
+        const baseStart = (width - rowSpan) / 2 + colPitch / 2;
+        const shift = (r % 2 === 1 && rows > 1 && inRow === cols) ? staggerX : 0;
+        const rawCx = baseStart + c * colPitch + shift;
+        const cx = Math.round(Math.max(sidePad + hiveW / 2, Math.min(width - sidePad - hiveW / 2, rawCx)));
+        const cy = Math.round(topPad + hiveH / 2 + r * rowPitch);
+        items[id] = {
+          id,
+          cx,
+          cy,
+          x: Math.round(cx - hiveW / 2),
+          y: Math.round(cy - hiveH / 2),
+          w: Math.round(hiveW),
+          h: Math.round(hiveH),
+          r: R,
+          captionPos: 'bottom',
+        };
+      });
+      height = Math.round(topPad + (rows - 1) * rowPitch + hiveH + 54);
+    }
+
+    const layout = { width, height, cols, rows, cellR: R, hiveW: Math.round(hiveW), hiveH: Math.round(hiveH), items };
+    if (HV.layoutCache.size > 64) HV.layoutCache.clear();
+    HV.layoutCache.set(sortedKey, layout);
+    return layout;
+  }
+
+  function _arrowHead(fx, fy, x, y, cls) {
+    const l = Math.hypot(x - fx, y - fy) || 1;
+    const tx = (x - fx) / l;
+    const ty = (y - fy) / l;
+    const bx = x - tx * 8;
+    const by = y - ty * 8;
+    return `<path class="hv-ah${cls ? ' ' + cls : ''}" d="M${x.toFixed(1)} ${y.toFixed(1)}L${(bx - ty * 3.8).toFixed(1)} ${(by + tx * 3.8).toFixed(1)}L${(bx + ty * 3.8).toFixed(1)} ${(by - tx * 3.8).toFixed(1)}Z"/>`;
+  }
+
+  function _buildIslandsModel(snap, rs) {
+    const workers = (snap.agents || []).filter((a) => !isCoordAgent(a));
+    const teams = snap.teams || [];
+    const workItems = snap.work_items || [];
+    const homed = new Set();
+    const islands = [];
+
+    for (const c of snap.clusters || []) {
+      const cst = rs.clusters.get(c.cluster_id) || { status: 'active', verificationStatus: 'unverified', openFindings: 0, openCritical: 0, passedGates: 0, totalGates: 0 };
+      const cWorkers = workers.filter((a) => a.cluster_id === c.cluster_id);
+      cWorkers.forEach((a) => homed.add(a.agent_id));
+      const cTeams = teams.filter((t) => t.cluster_id === c.cluster_id);
+      const cWork = workItems.filter((w) => w.cluster_id === c.cluster_id);
+      const aliveCount = cWorkers.filter((a) => rs.agents.get(a.agent_id)?.alive !== false).length;
+      const doneWork = cWork.filter((w) => w.status === 'done').length;
+      const subLabel = cst.status === 'annihilated'
+        ? '× ANNIHILATED'
+        : cst.status === 'pending_disposition'
+          ? '◷ PENDING DISP'
+          : cst.openCritical > 0
+            ? `◆ ${cst.openCritical} crit`
+            : cst.verificationStatus === 'retesting'
+              ? '↻ retesting'
+              : cWork.length > 0
+                ? `${cst.verificationStatus === 'verified' ? '✓ ' : ''}${doneWork}/${cWork.length} work`
+                : cst.totalGates > 0
+                  ? `${cst.passedGates}/${cst.totalGates} gates`
+                  : cst.verificationStatus === 'verified'
+                    ? '✓ verified'
+                    : cst.verificationStatus !== 'unverified'
+                      ? cst.verificationStatus
+                      : `${aliveCount}/${cWorkers.length} live`;
+
+      islands.push({
+        id: c.cluster_id,
+        kind: 'cluster',
+        name: c.name,
+        mission: c.mission || `${c.posture_mode || 'isolated'} · ${cst.verificationStatus}`,
+        status: cst.status,
+        verificationStatus: cst.verificationStatus,
+        openCritical: cst.openCritical,
+        openFindings: cst.openFindings,
+        teams: cTeams,
+        bees: cWorkers.map((a) => a.agent_id),
+        workItems: cWork,
+        subLabel,
+      });
+    }
+
+    for (const t of teams.filter((x) => !x.cluster_id)) {
+      const tWorkers = workers.filter((a) => a.team_id === t.team_id && !homed.has(a.agent_id));
+      tWorkers.forEach((a) => homed.add(a.agent_id));
+      const aliveCount = tWorkers.filter((a) => rs.agents.get(a.agent_id)?.alive !== false).length;
+      islands.push({
+        id: `team:${t.team_id}`,
+        kind: 'team',
+        name: (t.private_room_enabled ? '🔒 ' : '') + t.name,
+        mission: `Team · ${t.mention_policy}`,
+        status: t.status || 'active',
+        verificationStatus: 'unverified',
+        openCritical: 0,
+        openFindings: 0,
+        teams: [t],
+        bees: tWorkers.map((a) => a.agent_id),
+        workItems: workItems.filter((w) => w.team_id === t.team_id),
+        subLabel: `${aliveCount}/${tWorkers.length} live`,
+      });
+    }
+
+    const rest = workers.filter((a) => !homed.has(a.agent_id));
+    if (rest.length || islands.length === 0) {
+      const aliveCount = rest.filter((a) => rs.agents.get(a.agent_id)?.alive !== false).length;
+      islands.push({
+        id: '_flat',
+        kind: 'flat',
+        name: islands.length ? 'Unassigned' : 'Swarm',
+        mission: 'Flat swarm workers',
+        status: 'active',
+        verificationStatus: 'unverified',
+        openCritical: 0,
+        openFindings: 0,
+        teams: [],
+        bees: rest.map((a) => a.agent_id),
+        workItems: [],
+        subLabel: `${aliveCount}/${rest.length} live`,
+      });
+    }
+    return islands;
+  }
+
+  /* ================= Royal Hive Org Chart & Operational Inspect Engine ================= */
+  const REVIEW_ROLES_UI = new Set(['reviewer', 'verifier', 'arbiter']);
+  const EXEC_CROWN_SVG =
+    `<svg class="hex" viewBox="0 0 56 50" aria-hidden="true">` +
+    `<path d="M28 2L52 14V36L28 48L4 36V14Z" fill="color-mix(in srgb,var(--o2-fg) 6%,var(--o2-card))" stroke="var(--o2-fg)" stroke-width="1.6"/>` +
+    `<path d="M28 6L48 16V34L28 44L8 34V16Z" fill="none" stroke="color-mix(in srgb,var(--o2-fg) 35%,transparent)" stroke-width="1"/>` +
+    `<path d="M19 30L21 20L28 25L35 20L37 30Z" fill="none" stroke="var(--o2-fg)" stroke-width="1.6" stroke-linejoin="round"/></svg>`;
+  const _hexEmbSvg = (dbl = false, shield = false) =>
+    `<svg class="hex" viewBox="0 0 40 36" aria-hidden="true">` +
+    `<path d="M20 2L37 10V26L20 34L3 26V10Z" fill="var(--sw-field)" stroke="${dbl ? 'var(--o2-fg)' : 'color-mix(in srgb,var(--o2-fg) 34%,var(--o2-border))'}" stroke-width="${dbl ? '1.6' : '1.2'}"/>` +
+    (dbl ? `<path d="M20 5.5L33.5 11.8V24.2L20 30.5L6.5 24.2V11.8Z" fill="none" stroke="color-mix(in srgb,var(--o2-fg) 28%,transparent)" stroke-width="0.9"/>` : '') +
+    (shield ? `<path d="M31 24l4-2 4 2v3.5c0 2.6-1.8 4.4-4 5.2-2.2-.8-4-2.6-4-5.2z" fill="var(--o2-card)" stroke="var(--o2-info)" stroke-width="1.1"/>` : '') +
+    `</svg>`;
+  const _miniHoneycomb = (count) => {
+    const n = Math.max(0, Math.min(6, Number(count) || 0));
+    if (!n) return '';
+    return `<span class="org-mini-hc" aria-hidden="true">${'⬡'.repeat(n)}</span>`;
+  };
+
+  function _resolveRoleRank(agent, snap) {
+    const r = String(agent?.role || 'worker').toLowerCase();
+    const coach = _isPlayerCoach(snap, agent);
+    if (r === 'cluster_lead') return coach ? 'Dept. Lead + IC' : 'Dept. Lead';
+    if (r === 'team_lead') return coach ? 'Team Lead + IC' : 'Team Lead';
+    return roleLabel(r);
+  }
+
+  function _buildOrgModel(snap, rs) {
+    const agents = snap.agents || [];
+    const coord = findCoordinator(snap);
+    const agentById = new Map(agents.map((a) => [a.agent_id, a]));
+    agentById.set(coord.agent_id, coord);
+    const workers = agents.filter((a) => !isCoordAgent(a));
+    const teams = snap.teams || [];
+    const workItems = snap.work_items || [];
+    const deps = snap.work_dependencies || [];
+    const gates = snap.quality_gates || [];
+    const rawPending = (snap.decisions || []).filter((d) => d.status === 'pending_ceo');
+    const seenDec = new Set();
+    const pendingDecisions = rawPending.filter((d) => {
+      if (seenDec.has(d.decision_id)) return false;
+      seenDec.add(d.decision_id);
+      return true;
+    });
+    const workById = new Map(workItems.map((w) => [w.work_id, w]));
+
+    const sortedClusters = (snap.clusters || []).slice().sort((a, b) => String(a.cluster_id).localeCompare(String(b.cluster_id)));
+    const departments = sortedClusters.map((c) => {
+      const cst = rs.clusters.get(c.cluster_id) || { status: 'active', verificationStatus: 'unverified', openFindings: 0, openCritical: 0, passedGates: 0, totalGates: 0 };
+      const cMembers = workers.filter((a) => a.cluster_id === c.cluster_id);
+      const cTeams = teams.filter((t) => t.cluster_id === c.cluster_id);
+      const cWork = workItems.filter((w) => w.cluster_id === c.cluster_id);
+      const cGates = gates.filter((g) => g.cluster_id === c.cluster_id);
+      const cDecs = pendingDecisions.filter((d) => d.cluster_id === c.cluster_id);
+      const lead = (c.lead_agent_id && agentById.get(c.lead_agent_id))
+        || cMembers.find((a) => String(a.role).toLowerCase() === 'cluster_lead')
+        || null;
+      const reviewers = cMembers.filter((a) => REVIEW_ROLES_UI.has(String(a.role).toLowerCase()));
+      const depsIn = new Set();
+      const depsOut = new Set();
+      for (const d of deps) {
+        const wUp = workById.get(d.depends_on_work_id);
+        const wDn = workById.get(d.work_id);
+        if (!wUp || !wDn || !wUp.cluster_id || !wDn.cluster_id || wUp.cluster_id === wDn.cluster_id) continue;
+        if (wDn.cluster_id === c.cluster_id) depsIn.add(wUp.cluster_id);
+        if (wUp.cluster_id === c.cluster_id) depsOut.add(wDn.cluster_id);
+      }
+      return {
+        cluster: c,
+        id: c.cluster_id,
+        name: c.name,
+        status: cst.status,
+        verificationStatus: cst.verificationStatus,
+        lead,
+        teams: cTeams,
+        members: cMembers,
+        reviewers,
+        workDone: cWork.filter((w) => w.status === 'done').length,
+        workTotal: cWork.length,
+        gatesPassed: cGates.filter((g) => g.status === 'passed').length,
+        gatesTotal: cGates.length,
+        pendingCount: cDecs.length,
+        pendingDecisions: cDecs,
+        depsIn: [...depsIn],
+        depsOut: [...depsOut],
+      };
+    });
+
+    const seenRev = new Set();
+    const independentReviewers = workers.filter((a) => {
+      if (!REVIEW_ROLES_UI.has(String(a.role).toLowerCase())) return false;
+      if (seenRev.has(a.agent_id)) return false;
+      seenRev.add(a.agent_id);
+      return true;
+    });
+
+    return { ceo: { pendingDecisions }, coordinator: coord, departments, independentReviewers, totalMembers: workers.length, agentById };
+  }
+
+  function resolveInspectScope(snap, rs, islands, islandById) {
+    const isTeamL2 = HV.level === 'L2' && Boolean(HV.focusClusterId) && Boolean(HV.focusTeamId);
+    const focusIsl = HV.focusClusterId ? islandById.get(HV.focusClusterId) : null;
+    const targetIsl = isTeamL2 ? focusIsl : ((HV.selClusterId && islandById.get(HV.selClusterId)) || focusIsl || null);
+    if (!targetIsl) return null;
+
+    const allAgents = snap.agents || [];
+    const agentById = new Map(allAgents.map((a) => [a.agent_id, a]));
+    const allWork = snap.work_items || [];
+    const allGates = snap.quality_gates || [];
+    const allFindings = snap.findings || [];
+    const allLeases = snap.task_leases || [];
+    const allArtifacts = snap.artifacts || [];
+    const allDecisions = (snap.decisions || []).filter((d) => d.status === 'pending_ceo');
+    const allPosts = snap.posts || [];
+    const allBudgets = snap.budget_allocations || [];
+    const nowIso = new Date().toISOString();
+
+    let scopeKind = 'cluster';
+    let scopeId = targetIsl.id;
+    let scopeKey = `c:${targetIsl.id}`;
+    let clusterId = targetIsl.kind === 'cluster' ? targetIsl.id : null;
+    let teamId = targetIsl.kind === 'team' ? targetIsl.id.replace(/^team:/, '') : null;
+    let name = targetIsl.name;
+    let parentPath = '';
+    let mission = targetIsl.mission || '';
+    let memberIds = targetIsl.bees.slice();
+    let workItems = targetIsl.workItems ? targetIsl.workItems.slice() : [];
+    let channel = clusterId ? `#cluster:${clusterId}` : (teamId ? `#team:${teamId}` : '#public');
+
+    if (isTeamL2 && focusIsl) {
+      const tm = focusIsl.teams.find((t) => t.team_id === HV.focusTeamId);
+      scopeKind = 'team';
+      teamId = HV.focusTeamId;
+      scopeId = teamId;
+      scopeKey = `t:${focusIsl.id}:${teamId}`;
+      clusterId = focusIsl.kind === 'cluster' ? focusIsl.id : null;
+      parentPath = focusIsl.name;
+      name = tm ? tm.name : (teamId === '_default' ? `${focusIsl.name} Members` : teamId);
+      mission = tm ? `Mention policy: ${tm.mention_policy || 'all'}` : focusIsl.mission;
+      memberIds = teamId === '_default'
+        ? focusIsl.bees.slice()
+        : focusIsl.bees.filter((aid) => agentById.get(aid)?.team_id === teamId);
+      workItems = teamId === '_default'
+        ? allWork.filter((w) => w.cluster_id === clusterId)
+        : allWork.filter((w) => w.team_id === teamId);
+      channel = (tm && tm.private_room_enabled && teamId !== '_default') ? `#team:${teamId}` : (clusterId ? `#cluster:${clusterId}` : '#public');
+    }
+
+    const memberSet = new Set(memberIds);
+    const workSet = new Set(workItems.map((w) => w.work_id));
+    const gates = clusterId ? allGates.filter((g) => g.cluster_id === clusterId) : [];
+    const findings = clusterId
+      ? allFindings.filter((f) => f.target_cluster_id === clusterId || f.reporter_cluster_id === clusterId)
+      : [];
+    const openFindings = findings.filter((f) => ['open', 'challenged', 'patch_submitted', 'retesting', 'confirmed'].includes(f.status));
+    const activeLeases = allLeases.filter((l) => l.status === 'active' && (!l.expires_at || l.expires_at > nowIso) && (workSet.has(l.work_id) || memberSet.has(l.agent_id)));
+    const artifacts = allArtifacts.filter((a) => workSet.has(a.work_id));
+    const decisions = allDecisions.filter((d) => (clusterId && d.cluster_id === clusterId) || (d.work_id && workSet.has(d.work_id)));
+    const activity = allPosts.filter((p) => p.channel === channel || memberSet.has(p.author_agent_id)).slice(-12).reverse();
+
+    const alive = memberIds.filter((aid) => rs.agents.get(aid)?.alive !== false).length;
+    const budgetRow = (scopeKind === 'team' && teamId !== '_default'
+      ? allBudgets.find((b) => b.scope_kind === 'team' && b.scope_id === teamId)
+      : null) || (clusterId ? allBudgets.find((b) => b.scope_kind === 'cluster' && b.scope_id === clusterId) : null);
+    const clusterObj = clusterId ? (snap.clusters || []).find((c) => c.cluster_id === clusterId) : null;
+    const tokensUsed = scopeKind === 'team'
+      ? memberIds.reduce((s, aid) => s + (Number(agentById.get(aid)?.tokens_used) || 0), 0)
+      : (Number(clusterObj?.tokens_used) || memberIds.reduce((s, aid) => s + (Number(agentById.get(aid)?.tokens_used) || 0), 0));
+    const tokenLimit = budgetRow && Number(budgetRow.token_limit) > 0 ? Number(budgetRow.token_limit) : null;
+
+    return {
+      kind: scopeKind,
+      id: scopeId,
+      scopeKey,
+      clusterId,
+      teamId,
+      name,
+      parentPath,
+      mission,
+      status: targetIsl.status,
+      verificationStatus: targetIsl.verificationStatus,
+      subLabel: scopeKind === 'team'
+        ? `${workItems.filter((w) => w.status === 'done').length}/${workItems.length} work`
+        : targetIsl.subLabel,
+      channel,
+      memberIds,
+      workItems,
+      gates,
+      findings,
+      openFindings,
+      activeLeases,
+      artifacts,
+      decisions,
+      activity,
+      metrics: {
+        alive,
+        totalMembers: memberIds.length,
+        workDone: workItems.filter((w) => w.status === 'done').length,
+        workTotal: workItems.length,
+        workActive: workItems.filter((w) => w.status === 'in_progress').length,
+        gatesPassed: gates.filter((g) => g.status === 'passed').length,
+        gatesFailed: gates.filter((g) => g.status === 'failed').length,
+        gatesTotal: gates.length,
+        openFindings: openFindings.length,
+        pendingDecisions: decisions.length,
+        tokensUsed,
+        tokenLimit,
+      },
+      agentById,
+      hasTeams: targetIsl.teams?.length > 0,
+    };
+  }
+
+  function _renderKpiStrip(scope) {
+    const m = scope.metrics;
+    const workTxt = m.workTotal > 0 ? `${m.workDone}/${m.workTotal}` : '—';
+    const gateTxt = m.gatesTotal > 0 ? `${m.gatesPassed}/${m.gatesTotal}` : '—';
+    const gateCls = m.gatesFailed > 0 ? 'bad' : (m.gatesTotal > 0 && m.gatesPassed === m.gatesTotal ? 'ok' : '');
+    const fndCls = m.openFindings > 0 ? 'warn' : '';
+    const budTxt = m.tokenLimit != null ? `${Math.round((m.tokensUsed / m.tokenLimit) * 100)}%` : fmtTokens(m.tokensUsed);
+    return (
+      `<div class="hv-kpi"><span>Alive</span><b>${m.alive}/${m.totalMembers}</b></div>` +
+      `<div class="hv-kpi"><span>Work</span><b>${esc(workTxt)}</b></div>` +
+      `<div class="hv-kpi"><span>Gates</span><b class="${gateCls}">${esc(gateTxt)}</b></div>` +
+      `<div class="hv-kpi"><span>Findings</span><b class="${fndCls}">${m.openFindings} open</b></div>` +
+      `<div class="hv-kpi"><span>${m.tokenLimit != null ? 'Budget' : 'Tokens'}</span><b>${esc(budTxt)}</b></div>`
+    );
+  }
+
+  function _drawOrgLines(orgHost) {
+    const stage = orgHost?.querySelector('.org-stage');
+    const svg = orgHost?.querySelector('.org-lines');
+    if (!stage || !svg) return;
+    const sr = stage.getBoundingClientRect();
+    if (sr.width < 10) return;
+    const box = (el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        left: r.left - sr.left,
+        right: r.right - sr.left,
+        top: r.top - sr.top,
+        bottom: r.bottom - sr.top,
+        cx: r.left - sr.left + r.width / 2,
+        cy: r.top - sr.top + r.height / 2,
+      };
+    };
+    const compact = orgHost.classList.contains('is-compact');
+    const parts = [];
+    const ceoEl = stage.querySelector('[data-org-role="ceo"]');
+    const rootEl = stage.querySelector('[data-org-role="root"]');
+    if (ceoEl && rootEl) {
+      const a = box(ceoEl), b = box(rootEl);
+      if (compact) {
+        const rx = Math.max(8, a.left + 16);
+        parts.push(`<path d="M${rx.toFixed(1)} ${a.bottom.toFixed(1)} V${b.top.toFixed(1)}"/>`);
+      } else {
+        parts.push(`<path d="M${a.cx.toFixed(1)} ${a.bottom.toFixed(1)} V${b.top.toFixed(1)}"/>`);
+      }
+    }
+    if (rootEl) {
+      const rb = box(rootEl);
+      const childEls = [...stage.querySelectorAll('[data-org-child="1"]')];
+      if (childEls.length) {
+        if (compact) {
+          const boxes = childEls.map(box);
+          const railX = Math.max(6, boxes[0].left - 14);
+          const joinY = rb.bottom + 8;
+          const lastCy = boxes[boxes.length - 1].cy;
+          parts.push(`<path d="M${(rb.left + 16).toFixed(1)} ${rb.bottom.toFixed(1)} V${joinY.toFixed(1)} H${railX.toFixed(1)} V${lastCy.toFixed(1)}"/>`);
+          for (const cb of boxes) {
+            parts.push(`<path d="M${railX.toFixed(1)} ${cb.cy.toFixed(1)} H${cb.left.toFixed(1)}"/>`);
+            parts.push(`<circle cx="${railX.toFixed(1)}" cy="${cb.cy.toFixed(1)}" r="2"/>`);
+          }
+        } else {
+          const pairs = [...stage.querySelectorAll('.org-pair')];
+          if (pairs.length) {
+            const spineX = sr.width / 2;
+            let lastY = rb.bottom;
+            const branches = [];
+            for (const pair of pairs) {
+              const pNodes = [...pair.querySelectorAll(':scope > [data-org-child="1"]')];
+              if (!pNodes.length) continue;
+              const pBoxes = pNodes.map(box);
+              const cyRow = pBoxes[0].cy;
+              lastY = Math.max(lastY, cyRow);
+              for (const cb of pBoxes) {
+                const portX = cb.cx < spineX ? cb.right : cb.left;
+                branches.push(`<path d="M${spineX.toFixed(1)} ${cb.cy.toFixed(1)} H${portX.toFixed(1)}"/>`);
+              }
+              branches.push(`<circle cx="${spineX.toFixed(1)}" cy="${cyRow.toFixed(1)}" r="2.2"/>`);
+            }
+            parts.push(`<path d="M${rb.cx.toFixed(1)} ${rb.bottom.toFixed(1)} H${spineX.toFixed(1)} V${lastY.toFixed(1)}"/>`);
+            parts.push(...branches);
+          } else {
+            // Classic 1..3 child top-down split
+            const boxes = childEls.map(box);
+            const midY = rb.bottom + 14;
+            parts.push(`<path d="M${rb.cx.toFixed(1)} ${rb.bottom.toFixed(1)} V${midY.toFixed(1)}"/>`);
+            if (boxes.length > 1) {
+              parts.push(`<path d="M${boxes[0].cx.toFixed(1)} ${midY.toFixed(1)} H${boxes[boxes.length - 1].cx.toFixed(1)}"/>`);
+            }
+            for (const cb of boxes) {
+              parts.push(`<path d="M${cb.cx.toFixed(1)} ${midY.toFixed(1)} V${cb.top.toFixed(1)}"/>`);
+            }
+          }
+        }
+      }
+    }
+    svg.setAttribute('viewBox', `0 0 ${sr.width.toFixed(0)} ${sr.height.toFixed(0)}`);
+    svg.innerHTML = parts.join('');
+  }
+
+  function _pairNodesHtml(nodesHtml) {
+    const out = [];
+    for (let i = 0; i < nodesHtml.length; i += 2) {
+      out.push(`<div class="org-pair">${nodesHtml[i]}${nodesHtml[i + 1] || ''}</div>`);
+    }
+    return `<div class="org-grid">${out.join('')}</div>`;
+  }
+
+  function _renderOrgChart(orgHost, snap, rs, W, focusIsland) {
+    const model = _buildOrgModel(snap, rs);
+    const compact = W < 620;
+    orgHost.classList.toggle('is-compact', compact);
+    const pendingTotal = model.ceo.pendingDecisions.length;
+    const isL0 = HV.level === 'L0';
+    const isL1 = HV.level === 'L1' && focusIsland;
+    const isL2 = HV.level === 'L2' && focusIsland && HV.focusTeamId;
+    const leaseByAgent = new Map();
+    const nowIso = new Date().toISOString();
+    const workById = new Map((snap.work_items || []).map((w) => [w.work_id, w]));
+    for (const l of snap.task_leases || []) {
+      if (l.status === 'active' && (!l.expires_at || l.expires_at > nowIso)) {
+        leaseByAgent.set(l.agent_id, l);
+      }
+    }
+
+    let html = '';
+    if (isL0) {
+      const ceoNode =
+        `<button type="button" class="org-node exec ceo" data-org-role="ceo" data-org-ceo="1">` +
+          `<span class="org-emb lg">${EXEC_CROWN_SVG}</span>` +
+          `<div class="org-body"><span class="org-title">CEO · YOU</span><span class="org-meta">Approvals &amp; escalations</span></div>` +
+          `<div class="org-badges">${pendingTotal > 0 ? `<span class="o2-pill warn">↑${pendingTotal}</span>` : ''}<span class="org-chev">›</span></div>` +
+        `</button>`;
+      const coord = model.coordinator;
+      const coordNode =
+        `<button type="button" class="org-node exec" data-org-role="root" data-org-member="${esc(coord.agent_id)}">` +
+          `<span class="org-emb lg">${_hexEmbSvg(true, false)}${spriteTag(coord.agent_id, beeArtState(coord.status, false), true)}</span>` +
+          `<div class="org-body"><span class="org-title">${esc(coord.display_name || 'Coordinator')}</span><span class="org-meta">${model.departments.length} departments · ${model.totalMembers} members</span></div>` +
+          `<div class="org-badges"><span class="org-chev">›</span></div>` +
+        `</button>`;
+
+      const deptNodes = model.departments.map((d) => {
+        const selCls = d.id === HV.selClusterId ? ' sel' : '';
+        const deadCls = d.status === 'annihilated' ? ' dead' : '';
+        const leadTxt = d.lead ? `@${d.lead.display_name || d.lead.agent_id} · ${_resolveRoleRank(d.lead, snap)}` : 'Lead not assigned';
+        const leadAv = d.lead
+          ? spriteTag(d.lead.agent_id, beeArtState(rs.agents.get(d.lead.agent_id)?.status || d.lead.status, false), false)
+          : `<span class="o2-mts">—</span>`;
+        const wChip = d.workTotal > 0 ? ` · ${d.workDone}/${d.workTotal} work` : '';
+        const depsHtml = HV.showDeps && (d.depsIn.length || d.depsOut.length)
+          ? `<div class="org-deps-strip">${d.depsIn.length ? `<span class="o2-pill">← ${d.depsIn.length} up</span>` : ''}${d.depsOut.length ? `<span class="o2-pill">${d.depsOut.length} down →</span>` : ''}</div>`
+          : '';
+        return (
+          `<button type="button" class="org-node${selCls}${deadCls}" data-org-child="1" data-org-dept="${esc(d.id)}">` +
+            `<span class="org-emb">${_hexEmbSvg(false, false)}${leadAv}</span>` +
+            `<div class="org-body">` +
+              `<span class="org-title">${esc(d.name)}</span>` +
+              `<span class="org-meta">${esc(leadTxt)}</span>` +
+              `<span class="org-sub">${_miniHoneycomb(d.teams.length)}<span>${d.members.length} member${d.members.length === 1 ? '' : 's'}${esc(wChip)}</span></span>` +
+              depsHtml +
+            `</div>` +
+            `<div class="org-badges">` +
+              (d.pendingCount > 0 ? `<span class="o2-pill warn">↑${d.pendingCount}</span>` : '') +
+              (d.verificationStatus === 'verified' ? `<span class="o2-pill ok">✓</span>` : '') +
+              `<span class="org-chev">›</span>` +
+            `</div>` +
+          `</button>`
+        );
+      });
+
+      const deptLayout = (!compact && (deptNodes.length === 2 || deptNodes.length === 3))
+        ? `<div class="org-split" style="grid-template-columns:repeat(${deptNodes.length},minmax(0,1fr))">${deptNodes.join('')}</div>`
+        : _pairNodesHtml(deptNodes);
+
+      const qaHtml = model.independentReviewers.length
+        ? `<div class="org-assurance"><div class="org-sec-lbl">Independent Assurance · ${model.independentReviewers.length}</div>` +
+          `<div class="org-qa-row">${model.independentReviewers.map((rv) => {
+            const { canWrite } = _permSummary(snap, rv);
+            return `<button type="button" class="org-node compact" data-org-member="${esc(rv.agent_id)}">` +
+              `<span class="org-emb sm">${_hexEmbSvg(false, true)}${spriteTag(rv.agent_id, beeArtState(rs.agents.get(rv.agent_id)?.status || rv.status, false), false)}</span>` +
+              `<div class="org-body"><span class="org-title">◇ @${esc(rv.display_name || rv.agent_id)}</span><span class="org-meta">${esc(roleLabel(rv.role))} · ${canWrite ? 'Write' : 'Read-only'}</span></div>` +
+              `<span class="org-chev">›</span></button>`;
+          }).join('')}</div></div>`
+        : '';
+
+      html = `<div class="org-stage"><svg class="org-lines" aria-hidden="true"></svg><div class="org-content">` +
+        `<div class="org-top">${ceoNode}${coordNode}</div>` +
+        `<div class="org-sec-lbl">Departments · ${model.departments.length}</div>` +
+        deptLayout + qaHtml + `</div></div>`;
+    } else if (isL1) {
+      const dept = model.departments.find((d) => d.id === focusIsland.id);
+      const lead = dept?.lead || null;
+      const rootNode = lead
+        ? `<button type="button" class="org-node exec" data-org-role="root" data-org-member="${esc(lead.agent_id)}">` +
+            `<span class="org-emb lg">${_hexEmbSvg(true, false)}${spriteTag(lead.agent_id, beeArtState(rs.agents.get(lead.agent_id)?.status || lead.status, false), false)}</span>` +
+            `<div class="org-body"><span class="org-title">${esc(focusIsland.name)}</span><span class="org-meta">@${esc(lead.display_name || lead.agent_id)} · ${esc(_resolveRoleRank(lead, snap))}</span></div>` +
+            `<span class="org-chev">›</span></button>`
+        : `<button type="button" class="org-node exec" data-org-role="root" data-isl="${esc(focusIsland.id)}">` +
+            `<span class="org-emb lg">${_hexEmbSvg(true, false)}</span>` +
+            `<div class="org-body"><span class="org-title">${esc(focusIsland.name)}</span><span class="org-meta">Lead not assigned · ${focusIsland.bees.length} members</span></div>` +
+            `<span class="org-chev">›</span></button>`;
+
+      const teamsList = focusIsland.teams.length ? focusIsland.teams : [{ team_id: '_default', name: 'Direct Reports' }];
+      const teamNodes = teamsList.map((tm) => {
+        const tMembers = tm.team_id === '_default'
+          ? focusIsland.bees.map((id) => model.agentById.get(id)).filter(Boolean)
+          : focusIsland.bees.map((id) => model.agentById.get(id)).filter((a) => a && a.team_id === tm.team_id);
+        const tLead = (tm.lead_agent_id && model.agentById.get(tm.lead_agent_id))
+          || tMembers.find((a) => String(a.role).toLowerCase() === 'team_lead')
+          || null;
+        const leadAv = tLead
+          ? spriteTag(tLead.agent_id, beeArtState(rs.agents.get(tLead.agent_id)?.status || tLead.status, false), false)
+          : (tMembers[0] ? spriteTag(tMembers[0].agent_id, beeArtState(rs.agents.get(tMembers[0].agent_id)?.status || tMembers[0].status, false), false) : '');
+        const subTxt = tLead ? `@${tLead.display_name || tLead.agent_id} · ${_resolveRoleRank(tLead, snap)}` : 'Team lead not assigned';
+        return `<button type="button" class="org-node" data-org-child="1" data-org-team="${esc(tm.team_id)}" data-org-dept="${esc(focusIsland.id)}">` +
+          `<span class="org-emb">${_hexEmbSvg(false, false)}${leadAv}</span>` +
+          `<div class="org-body"><span class="org-title">${esc(tm.name)}</span><span class="org-meta">${esc(subTxt)}</span>` +
+          `<span class="org-sub">${tMembers.length} member${tMembers.length === 1 ? '' : 's'}</span></div>` +
+          `<span class="org-chev">›</span></button>`;
+      });
+
+      const depChips = [];
+      if (dept) {
+        const cById = new Map((snap.clusters || []).map((c) => [c.cluster_id, c]));
+        for (const id of dept.depsIn) depChips.push(`<button type="button" class="hv-ltog" data-port="${esc(id)}">← ${esc(cById.get(id)?.name || id)}</button>`);
+        for (const id of dept.depsOut) depChips.push(`<button type="button" class="hv-ltog" data-port="${esc(id)}">${esc(cById.get(id)?.name || id)} →</button>`);
+      }
+      const qaHtml = dept && dept.reviewers.length
+        ? `<div class="org-assurance"><div class="org-sec-lbl">Independent Review · ${dept.reviewers.length}</div>` +
+          `<div class="org-qa-row">${dept.reviewers.map((rv) => {
+            const { canWrite } = _permSummary(snap, rv);
+            return `<button type="button" class="org-node compact" data-org-member="${esc(rv.agent_id)}">` +
+              `<span class="org-emb sm">${_hexEmbSvg(false, true)}${spriteTag(rv.agent_id, beeArtState(rs.agents.get(rv.agent_id)?.status || rv.status, false), false)}</span>` +
+              `<div class="org-body"><span class="org-title">◇ @${esc(rv.display_name || rv.agent_id)}</span><span class="org-meta">${esc(roleLabel(rv.role))} · ${canWrite ? 'Write' : 'Read-only'}</span></div>` +
+              `<span class="org-chev">›</span></button>`;
+          }).join('')}</div></div>`
+        : '';
+
+      const teamLayout = (!compact && teamNodes.length >= 1 && teamNodes.length <= 3)
+        ? `<div class="org-split" style="grid-template-columns:repeat(${teamNodes.length},minmax(0,320px));justify-content:center">${teamNodes.join('')}</div>`
+        : _pairNodesHtml(teamNodes);
+      html = `<div class="org-stage"><svg class="org-lines" aria-hidden="true"></svg><div class="org-content">` +
+        `<div class="org-top">${rootNode}</div>` +
+        `<div class="org-sec-lbl">Teams · ${teamsList.length}</div>` +
+        teamLayout + qaHtml +
+        (depChips.length ? `<div class="hv-focus-conns"><span class="o2-mts">Dependencies:</span>${depChips.join('')}</div>` : '') +
+        `</div></div>`;
+    } else if (isL2) {
+      const tm = focusIsland.teams.find((t) => t.team_id === HV.focusTeamId);
+      const tMembers = HV.focusTeamId === '_default'
+        ? focusIsland.bees.map((id) => model.agentById.get(id)).filter(Boolean)
+        : focusIsland.bees.map((id) => model.agentById.get(id)).filter((a) => a && a.team_id === HV.focusTeamId);
+      const tLead = (tm?.lead_agent_id && model.agentById.get(tm.lead_agent_id))
+        || tMembers.find((a) => String(a.role).toLowerCase() === 'team_lead')
+        || null;
+      // Player-coach appears ONCE as root node, never duplicated in child rows.
+      const childMembers = tLead ? tMembers.filter((a) => a.agent_id !== tLead.agent_id) : tMembers;
+      const rootNode = tLead
+        ? `<button type="button" class="org-node exec" data-org-role="root" data-org-member="${esc(tLead.agent_id)}">` +
+            `<span class="org-emb lg">${_hexEmbSvg(true, false)}${spriteTag(tLead.agent_id, beeArtState(rs.agents.get(tLead.agent_id)?.status || tLead.status, false), false)}</span>` +
+            `<div class="org-body"><span class="org-title">@${esc(tLead.display_name || tLead.agent_id)}</span><span class="org-meta">${esc(_resolveRoleRank(tLead, snap))} · ${childMembers.length} direct</span></div>` +
+            `<span class="org-chev">›</span></button>`
+        : `<div class="org-node exec" data-org-role="root">` +
+            `<span class="org-emb lg">${_hexEmbSvg(true, false)}</span>` +
+            `<div class="org-body"><span class="org-title">${esc(tm?.name || 'Team')}</span><span class="org-meta">No lead assigned · ${tMembers.length} members</span></div>` +
+            `<span></span></div>`;
+
+      const memNodes = childMembers.map((m) => {
+        const mst = rs.agents.get(m.agent_id)?.status || m.status || 'idle';
+        const ls = leaseByAgent.get(m.agent_id);
+        const wTitle = ls ? (workById.get(ls.work_id)?.title || ls.work_id) : '';
+        const { canWrite } = _permSummary(snap, m);
+        const isRev = REVIEW_ROLES_UI.has(String(m.role).toLowerCase());
+        return `<button type="button" class="org-node compact" data-org-child="1" data-org-member="${esc(m.agent_id)}">` +
+          `<span class="org-emb sm">${_hexEmbSvg(false, isRev)}${spriteTag(m.agent_id, beeArtState(mst, false), false)}</span>` +
+          `<div class="org-body"><span class="org-title">@${esc(m.display_name || m.agent_id)}</span>` +
+          `<span class="org-meta">${esc(_resolveRoleRank(m, snap))} · ${canWrite ? 'Write' : 'Read-only'}${wTitle ? ` · ${esc(_clipText(wTitle, 22))}` : ''}</span></div>` +
+          `<span class="hv-rs ${mst === 'working' ? 'working' : mst === 'waiting' ? 'wait' : ''}">${esc(mst)}</span></button>`;
+      });
+
+      html = `<div class="org-stage"><svg class="org-lines" aria-hidden="true"></svg><div class="org-content">` +
+        `<div class="org-top">${rootNode}</div>` +
+        `<div class="org-sec-lbl">Members · ${childMembers.length}</div>` +
+        _pairNodesHtml(memNodes) + `</div></div>`;
+    }
+
+    orgHost.innerHTML = html;
+    paintSprites(orgHost);
+    _drawOrgLines(orgHost);
+  }
+
+  function _renderInspectDrawer(card, scope, snap, rs) {
+    if (!scope || HV.inspect.closedScopeKey === scope.scopeKey) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    if (HV.inspect.scopeKey !== scope.scopeKey) {
+      HV.inspect.scopeKey = scope.scopeKey;
+      HV.inspect.reviewOpen = false;
+    }
+    const tab = HV.inspect.tab || 'overview';
+    const m = scope.metrics;
+    const isReplaying = Boolean(rs.replaying);
+
+    const actions = [];
+    if (scope.channel) actions.push(`<button type="button" class="o2-btn" data-d-open-ch="${esc(scope.channel)}">Open channel</button>`);
+    if (HV.level === 'L0' && scope.kind === 'cluster') actions.push(`<button type="button" class="o2-btn" data-zoom-cluster="${esc(scope.id)}">Zoom L1</button>`);
+    if (HV.level === 'L2' && scope.clusterId) actions.push(`<button type="button" class="o2-btn" data-crumb="L1">← Back</button>`);
+    if (m.pendingDecisions > 0) actions.push(`<button type="button" class="o2-btn warn" data-d-act="toggle-review">Review decision · ${m.pendingDecisions}</button>`);
+
+    const reviewCard = (HV.inspect.reviewOpen && scope.decisions.length)
+      ? scope.decisions.slice(0, 3).map((d) =>
+        `<div class="hv-dec-card"><div class="hv-kv-row" style="background:transparent;padding:0"><b>${esc(d.title)}</b><span class="o2-pill warn">pending_ceo</span></div>` +
+        `<div class="ag-post-snip">${esc(d.summary || '')}</div>` +
+        `<div class="hv-drawer-acts">` +
+          `<button type="button" class="o2-btn warn sm" data-d-resolve="${esc(d.decision_id)}" data-res="approved" ${isReplaying ? 'disabled' : ''}>Approve</button>` +
+          `<button type="button" class="o2-btn danger sm" data-d-resolve="${esc(d.decision_id)}" data-res="rejected" ${isReplaying ? 'disabled' : ''}>Reject</button>` +
+          (isReplaying ? '<span class="o2-mts">Read-only during replay</span>' : '') +
+        `</div></div>`).join('')
+      : '';
+
+    const workById = new Map((snap.work_items || []).map((w) => [w.work_id, w]));
+    const depMap = new Map();
+    for (const d of snap.work_dependencies || []) {
+      if (!depMap.has(d.work_id)) depMap.set(d.work_id, []);
+      depMap.get(d.work_id).push(d.depends_on_work_id);
+    }
+    const leaseByAgent = new Map();
+    const leaseByWork = new Map();
+    for (const l of scope.activeLeases) { leaseByAgent.set(l.agent_id, l); leaseByWork.set(l.work_id, l); }
+
+    let body = '';
+    if (tab === 'overview') {
+      const attn = [];
+      for (const g of scope.gates.filter((x) => x.status === 'failed').slice(0, 2)) {
+        attn.push(`<div class="hv-kv-row"><span>! Gate failed: <b>${esc(g.gate_name)}</b></span><span class="o2-pill bad">failed</span></div>`);
+      }
+      for (const f of scope.openFindings.slice(0, 2)) {
+        attn.push(`<div class="hv-kv-row"><span>◆ ${esc(f.title || f.category)}</span><span class="o2-pill ${f.severity === 'critical' ? 'bad' : 'warn'}">${esc(f.severity)}</span></div>`);
+      }
+      const workRows = scope.workItems.slice(0, 3).map((w) => {
+        const ls = leaseByWork.get(w.work_id);
+        return `<div class="hv-kv-row"><span>${w.status === 'done' ? '✓' : w.status === 'in_progress' ? '●' : '○'} <b>${esc(w.title)}</b>${ls ? ` · @${esc(scope.agentById.get(ls.agent_id)?.display_name || ls.agent_id)}` : ''}</span><span class="o2-pill">${esc(w.status)}</span></div>`;
+      }).join('');
+      const actRows = scope.activity.slice(0, 3).map((p) =>
+        `<div class="hv-kv-row"><span><button type="button" class="ref seq-ref" data-jump-seq="${p.seq}">#${p.seq}</button> ${esc(_clipText(String(p.body || '').replace(/\s+/g, ' '), 56))}</span><span class="o2-mts">${esc(String(p.created_at || '').slice(11, 16))}</span></div>`
+      ).join('');
+      const leftCol = `<div class="hv-sec">` +
+        (attn.length ? `<div class="ag-subh">Needs Attention</div>${attn.join('')}` : '') +
+        `<div class="ag-subh">Work Summary (${m.workDone}/${m.workTotal})</div>` +
+        (workRows || `<span class="o2-mts">${m.openFindings === 0 && m.pendingDecisions === 0 ? 'No pending decisions or open findings.' : 'No work items.'}</span>`) +
+        `</div>`;
+      const rightCol = `<div class="hv-sec">` +
+        `<div class="ag-subh">Delivery &amp; Resources</div>` +
+        `<div class="hv-kv-row"><span>Quality gates</span><span class="o2-mts">${m.gatesTotal ? `${m.gatesPassed}/${m.gatesTotal} passed` : 'Not configured'}</span></div>` +
+        `<div class="hv-kv-row"><span>Active leases</span><span class="o2-mts">${scope.activeLeases.length}</span></div>` +
+        `<div class="hv-kv-row"><span>Artifacts</span><span class="o2-mts">${scope.artifacts.length}</span></div>` +
+        `<div class="hv-kv-row"><span>Tokens</span><span class="o2-mts">${fmtTokens(m.tokensUsed)}${m.tokenLimit ? ` / ${fmtTokens(m.tokenLimit)}` : ''}</span></div>` +
+        `</div>`;
+      body = `<div class="hv-inspect-grid">${leftCol}${rightCol}</div>` +
+        (actRows ? `<div class="hv-sec"><div class="ag-subh">Recent Activity</div>${actRows}</div>` : '');
+    } else if (tab === 'members') {
+      const q = (HV.inspect.memberQuery || '').trim().toLowerCase();
+      const mf = HV.inspect.memberFilter || 'all';
+      const members = scope.memberIds.map((aid) => scope.agentById.get(aid) || { agent_id: aid, display_name: aid, role: 'worker', status: 'idle' });
+      const stOf = (a) => rs.agents.get(a.agent_id)?.status || a.status || 'idle';
+      const counts = {
+        all: members.length,
+        working: members.filter((a) => stOf(a) === 'working').length,
+        waiting: members.filter((a) => stOf(a) === 'waiting').length,
+        idle: members.filter((a) => !['working', 'waiting'].includes(stOf(a))).length,
+      };
+      const filtered = members.filter((a) => {
+        const st = stOf(a);
+        if (mf === 'working' && st !== 'working') return false;
+        if (mf === 'waiting' && st !== 'waiting') return false;
+        if (mf === 'idle' && ['working', 'waiting'].includes(st)) return false;
+        if (!q) return true;
+        const ls = leaseByAgent.get(a.agent_id);
+        const wTitle = ls ? (workById.get(ls.work_id)?.title || '') : '';
+        return `${a.display_name} ${a.agent_id} ${a.role} ${wTitle}`.toLowerCase().includes(q);
+      });
+      const groups = [
+        ['Cluster Lead', filtered.filter((a) => a.role === 'cluster_lead')],
+        ['Team Lead', filtered.filter((a) => a.role === 'team_lead')],
+        ['Reviewers', filtered.filter((a) => REVIEW_ROLES_UI.has(String(a.role).toLowerCase()))],
+        ['Workers', filtered.filter((a) => !['cluster_lead', 'team_lead'].includes(a.role) && !REVIEW_ROLES_UI.has(String(a.role).toLowerCase()))],
+      ].filter(([, list]) => list.length);
+      const listHtml = groups.length
+        ? groups.map(([title, list]) =>
+          `<div><div class="ag-subh">${esc(title)} · ${list.length}</div>` +
+          list.map((a) => {
+            const st = stOf(a);
+            const ls = leaseByAgent.get(a.agent_id);
+            const wTitle = ls ? (workById.get(ls.work_id)?.title || ls.work_id) : '';
+            const coach = _isPlayerCoach(snap, a);
+            const stCls = isDeadStatus(st) ? 'eliminated' : st === 'working' ? 'working' : st === 'waiting' ? 'wait' : '';
+            return `<button type="button" class="hv-mrow" data-n="${esc(a.agent_id)}">` +
+              `<img src="${beeImg(a.agent_id, false)}" alt="" width="22" height="18">` +
+              `<span class="hv-mrow-main"><b>@${esc(a.display_name || a.agent_id)}${coach ? ' · Lead+IC' : ''}</b>` +
+              `<span>${esc(wTitle || (st === 'waiting' ? 'Waiting' : roleLabel(a.role)))}</span></span>` +
+              `<span class="hv-rs ${stCls}">${esc(st)}</span></button>`;
+          }).join('') + `</div>`).join('')
+        : '<p class="hv-re">No members match filter.</p>';
+      body = `<div class="o2-mtop" style="margin-bottom:0">` +
+        `<input type="search" class="ag-input" id="hv-drawer-msearch" placeholder="Search name, role, work…" value="${esc(HV.inspect.memberQuery)}">` +
+        `<div class="ag-chip-bar">${[['all', `All ${counts.all}`], ['working', `Working ${counts.working}`], ['waiting', `Waiting ${counts.waiting}`], ['idle', `Idle ${counts.idle}`]]
+          .map(([k, lbl]) => `<button type="button" class="hv-ltog${mf === k ? ' on' : ''}" data-dmf="${k}">${lbl}</button>`).join('')}</div></div>` +
+        `<div class="${members.length > 6 ? 'hv-mscroll' : ''}">${listHtml}</div>`;
+    } else if (tab === 'work') {
+      const workRows = scope.workItems.length
+        ? scope.workItems.map((w) => {
+          const ups = depMap.get(w.work_id) || [];
+          const ls = leaseByWork.get(w.work_id);
+          const sym = w.status === 'done' ? '✓' : w.status === 'in_progress' ? '●' : w.status === 'blocked' ? '!' : '○';
+          return `<div class="hv-dep-row${ups.length ? ' indented' : ''}">` +
+            `<div class="hv-kv-row" style="padding:0;background:transparent"><span>${sym} <b>${esc(w.title)}</b></span><span class="o2-pill">${esc(w.status)}</span></div>` +
+            `<span class="o2-mts">${esc(w.work_id)}${ls ? ` · @${esc(scope.agentById.get(ls.agent_id)?.display_name || ls.agent_id)} (${esc(_timeLeft(ls.expires_at))})` : ''}${ups.length ? ` · requires ${esc(ups.join(', '))}` : ''}</span></div>`;
+        }).join('')
+        : '<span class="o2-mts">No work items in this scope.</span>';
+      const gateRows = scope.gates.length
+        ? scope.gates.map((g) => `<div class="hv-kv-row"><span>${g.status === 'passed' ? '✓' : g.status === 'failed' ? '!' : '○'} ${esc(g.gate_name)}</span><span class="o2-pill ${g.status === 'passed' ? 'ok' : g.status === 'failed' ? 'bad' : ''}">${esc(g.status)}</span></div>`).join('')
+        : '<span class="o2-mts">Quality gates not configured.</span>';
+      const artRows = scope.artifacts.length
+        ? scope.artifacts.slice(0, 6).map((a) => `<div class="hv-kv-row"><span><b>${esc(a.title)}</b> · ${esc(a.revision)}</span><span class="o2-mts">${esc(a.ref_path || a.artifact_id)}</span></div>`).join('')
+        : '';
+      body = `<div class="hv-sec"><div class="ag-subh">Work DAG · ${m.workDone}/${m.workTotal}</div>${workRows}</div>` +
+        `<div class="hv-sec"><div class="ag-subh">Quality Gates</div>${gateRows}</div>` +
+        (artRows ? `<div class="hv-sec"><div class="ag-subh">Artifacts · ${scope.artifacts.length}</div>${artRows}</div>` : '') +
+        `<div class="hv-sec"><div class="ag-subh">Tokens &amp; Budget</div><div class="hv-kv-row"><span>Used</span><b>${fmtTokens(m.tokensUsed)}${m.tokenLimit ? ` / ${fmtTokens(m.tokenLimit)}` : ''}</b></div></div>`;
+    } else {
+      const sf = HV.inspect.signalFilter || 'open';
+      const fList = scope.findings.filter((f) => {
+        if (sf === 'open') return ['open', 'confirmed'].includes(f.status);
+        if (sf === 'defense') return f.status === 'challenged';
+        if (sf === 'retest') return ['patch_submitted', 'retesting'].includes(f.status);
+        return ['resolved', 'dismissed'].includes(f.status);
+      });
+      const fRows = fList.length
+        ? fList.slice(0, 8).map((f) => `<div class="hv-kv-row"><span><b>${esc(f.title || f.category)}</b> · ${esc(f.reporter_cluster_id || '')} → ${esc(f.target_cluster_id)}${f.post_seq ? ` <button type="button" class="ref seq-ref" data-jump-seq="${f.post_seq}">#${f.post_seq}</button>` : ''}</span><span class="o2-pill ${f.severity === 'critical' ? 'bad' : 'warn'}">${esc(f.status)}</span></div>`).join('')
+        : '<span class="o2-mts">No findings in this filter.</span>';
+      const actRows = scope.activity.slice(0, 6).map((p) =>
+        `<div class="hv-kv-row"><span><button type="button" class="ref seq-ref" data-jump-seq="${p.seq}">#${p.seq}</button> ${esc(_clipText(String(p.body || '').replace(/\s+/g, ' '), 72))}</span><span class="o2-mts">${esc(String(p.created_at || '').slice(11, 16))}</span></div>`
+      ).join('');
+      body = `<div class="ag-chip-bar">${[['open', 'Open'], ['defense', 'Defense'], ['retest', 'Retest'], ['closed', 'Closed']]
+        .map(([k, lbl]) => `<button type="button" class="hv-ltog${sf === k ? ' on' : ''}" data-dsf="${k}">${lbl}</button>`).join('')}</div>` +
+        `<div class="hv-sec"><div class="ag-subh">Findings</div>${fRows}</div>` +
+        `<div class="hv-sec"><div class="ag-subh">Recent Activity</div>${actRows || '<span class="o2-mts">No posts yet.</span>'}</div>`;
+    }
+
+    const activeSearch = document.activeElement?.id === 'hv-drawer-msearch';
+    const selStart = activeSearch ? document.activeElement.selectionStart : null;
+    const cardHtml =
+      `<div class="hv-drawer-head">` +
+        `<span class="org-emb sm">${_hexEmbSvg(scope.kind === 'cluster', false)}</span>` +
+        `<div class="hv-cht"><b>${esc(scope.name)}</b><span>${esc(scope.parentPath ? `${scope.parentPath} · ` : '')}${esc(scope.mission)}</span></div>` +
+        `<span class="o2-pill">${esc(scope.subLabel)}</span>` +
+        `<button type="button" class="icon-btn" data-hvx title="Close" aria-label="Close"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>` +
+      `</div>` +
+      `<div class="hv-drawer-acts">${actions.join('')}</div>` +
+      reviewCard +
+      `<div class="hv-inspect-tabs" role="tablist" aria-label="Inspect sections">` +
+        `<button type="button" role="tab" class="${tab === 'overview' ? 'on' : ''}" data-dtab="overview" aria-selected="${tab === 'overview'}">Overview</button>` +
+        `<button type="button" role="tab" class="${tab === 'members' ? 'on' : ''}" data-dtab="members" aria-selected="${tab === 'members'}">Members · ${m.totalMembers}</button>` +
+        `<button type="button" role="tab" class="${tab === 'work' ? 'on' : ''}" data-dtab="work" aria-selected="${tab === 'work'}">Work &amp; Gates</button>` +
+        `<button type="button" role="tab" class="${tab === 'signals' ? 'on' : ''}" data-dtab="signals" aria-selected="${tab === 'signals'}">${HV.root?.clientWidth < 520 ? 'Signals' : 'Findings'}</button>` +
+      `</div>` +
+      `<div class="hv-inspect-body" role="tabpanel">${body}</div>`;
+
+    if (HV.cardHtml !== cardHtml) {
+      HV.cardHtml = cardHtml;
+      card.innerHTML = cardHtml;
+      if (activeSearch) {
+        const inp = card.querySelector('#hv-drawer-msearch');
+        if (inp) { inp.focus(); if (selStart != null) inp.setSelectionRange(selStart, selStart); }
+      }
+    }
+  }
+
+  function computeL2HexCells(count, cellR, perRow, centerCx, gridTop) {
+    const n = Math.max(0, Number(count) || 0);
+    const pr = Math.max(1, Number(perRow) || 1);
+    const cellW = SQRT3 * cellR;
+    const rowStep = 1.5 * cellR;
+    if (n === 0) {
+      return { cellW, rowStep, rows: 1, cells: [], minX: centerCx - cellW / 2, maxX: centerCx + cellW / 2, gridH: 2 * cellR };
+    }
+    const rows = Math.ceil(n / pr);
+    const maxInRow = Math.min(pr, n);
+    // R3-P2-03: exact +cellW/2 half-cell stagger on odd rows (including incomplete last rows).
+    const totalGridW = (maxInRow - 1) * cellW + (rows > 1 ? cellW / 2 : 0);
+    const baseStartX = centerCx - totalGridW / 2;
+    const cells = [];
+    let minX = Infinity, maxX = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const ri = Math.floor(i / pr);
+      const bi = i % pr;
+      const rowShift = (ri % 2 === 1 && rows > 1) ? cellW / 2 : 0;
+      const x = baseStartX + bi * cellW + rowShift;
+      const y = gridTop + cellR + ri * rowStep;
+      minX = Math.min(minX, x - cellW / 2);
+      maxX = Math.max(maxX, x + cellW / 2);
+      cells.push({ index: i, row: ri, col: bi, x, y });
+    }
+    return { cellW, rowStep, rows, cells, minX, maxX, gridH: (rows - 1) * rowStep + 2 * cellR };
+  }
+
   function hiveDraw() {
     const { root, args } = HV;
     if (!root || !args || !args.snap) return;
-    const { snap, replayIdx, posts, hooks } = args;
-    const stage = root.querySelector('.hv-stage'), svg = root.querySelector('.hv-svg');
-    const layer = root.querySelector('.hv-bees'), sum = root.querySelector('.hv-sum'), view = root.querySelector('.hv-view');
+    const { snap, replayIdx, posts } = args;
+    const viewEl = root.querySelector('.hv-view');
+    const orgHost = root.querySelector('.hv-org');
+    const kpiBar = root.querySelector('.hv-kpis');
+    const focusConnsEl = root.querySelector('.hv-focus-conns');
+    const keyEl = root.querySelector('.hv-key');
+    const stage = root.querySelector('.hv-stage');
+    const svg = root.querySelector('.hv-svg');
+    const layer = root.querySelector('.hv-bees');
+    const sum = root.querySelector('.hv-sum');
+    const coordBar = root.querySelector('.hv-coordbar');
     const W = Math.floor(root.querySelector('.hv').clientWidth);
     if (W < 40) return;
 
+    const isExpert = String(snap.session?.preset || '').toLowerCase() === 'expert_system';
     const rs = computeReplayState(snap, replayIdx, posts);
-    const key = `${snap.etag || ''}|${snap.active_session_id || ''}|${replayIdx ?? 'live'}|${W}|${HV.zoom}|${HV.sel || ''}`;
+    const islands = _buildIslandsModel(snap, rs);
+    const islandById = new Map(islands.map((x) => [x.id, x]));
+    if (HV.level !== 'L0' && !islandById.has(HV.focusClusterId)) {
+      HV.level = 'L0';
+      HV.focusClusterId = null;
+      HV.focusTeamId = null;
+    }
+
+    const key = [
+      snap.etag || '',
+      snap.active_session_id || '',
+      snap.session?.preset || '',
+      replayIdx ?? 'live',
+      W,
+      HV.level,
+      HV.focusClusterId || '',
+      HV.focusTeamId || '',
+      HV.selClusterId || '',
+      HV.showRelations ? 1 : 0,
+      HV.showDeps ? 1 : 0,
+      HV.showMentions ? 1 : 0,
+      HV.inspect.tab,
+      HV.inspect.memberFilter,
+      HV.inspect.memberQuery,
+      HV.inspect.signalFilter,
+      HV.inspect.reviewOpen ? 1 : 0,
+      HV.inspect.closedScopeKey,
+    ].join('|');
     if (key === HV.key) return;
     HV.key = key;
 
     const coord = findCoordinator(snap);
-    const workers = (snap.agents || []).filter((a) => !isCoordAgent(a));
     const agentById = new Map((snap.agents || []).map((a) => [a.agent_id, a]));
     agentById.set(coord.agent_id, coord);
-
-    // Build cells from Clusters + Standalone Teams + Flat workers
-    const cells = [];
-    const homed = new Set();
-    for (const c of snap.clusters || []) {
-      const cst = rs.clusters.get(c.cluster_id) || { status: 'active', verificationStatus: 'unverified', openFindings: 0, openCritical: 0, passedGates: 0, totalGates: 0 };
-      const bees = workers.filter((a) => a.cluster_id === c.cluster_id).map((a) => a.agent_id);
-      bees.forEach((id) => homed.add(id));
-      const aliveBees = bees.filter((id) => rs.agents.get(id)?.alive !== false).length;
-      const vs = cst.verificationStatus || 'unverified';
-      const subLabel = cst.status === 'annihilated'
-        ? 'ANNIHILATED'
-        : cst.status === 'pending_disposition'
-          ? 'PENDING'
-          : cst.openCritical > 0
-            ? `◆ ${cst.openCritical} crit`
-            : cst.totalGates > 0
-              ? `${cst.passedGates}/${cst.totalGates} gates`
-              : vs !== 'unverified'
-                ? vs
-                : `${aliveBees}/${bees.length} live`;
-      cells.push({
-        id: c.cluster_id,
-        kind: 'cluster',
-        title: c.name,
-        goal: c.mission || `${c.posture_mode} · ${vs} · ${cst.status}`,
-        status: cst.status,
-        verificationStatus: vs,
-        bees,
-        frac: cst.status === 'annihilated' ? 0 : (cst.totalGates > 0 ? cst.passedGates / cst.totalGates : (bees.length ? aliveBees / bees.length : 1)),
-        subLabel,
-      });
-    }
-    for (const t of (snap.teams || []).filter((x) => !x.cluster_id)) {
-      const bees = workers.filter((a) => a.team_id === t.team_id && !homed.has(a.agent_id)).map((a) => a.agent_id);
-      bees.forEach((id) => homed.add(id));
-      const aliveBees = bees.filter((id) => rs.agents.get(id)?.alive !== false).length;
-      cells.push({
-        id: `team:${t.team_id}`,
-        kind: 'team',
-        title: (t.private_room_enabled ? '🔒 ' : '') + t.name,
-        goal: `Team · ${t.mention_policy}`,
-        status: t.status || 'active',
-        bees,
-        frac: bees.length ? aliveBees / bees.length : 1,
-        subLabel: `${aliveBees}/${bees.length} live`,
-      });
-    }
-    const rest = workers.filter((a) => !homed.has(a.agent_id)).map((a) => a.agent_id);
-    if (rest.length) {
-      const aliveBees = rest.filter((id) => rs.agents.get(id)?.alive !== false).length;
-      cells.push({
-        id: '_flat',
-        kind: 'flat',
-        title: cells.length ? 'Unassigned' : 'Swarm',
-        goal: 'Flat swarm workers',
-        status: 'active',
-        bees: rest,
-        frac: aliveBees / rest.length,
-        subLabel: `${aliveBees}/${rest.length} live`,
-      });
-    }
-
-    const slots = hiveSlots(cells.length);
-    const selC = cells.find((c) => c.id === HV.sel) || null;
-    if (!selC) HV.sel = null;
-    HV.cellIds = cells.map((c) => c.id);
-
-    const K = Math.sqrt(3) / 2;
-    const ux = (q) => 1.5 * q, uy = (q, r) => 2 * K * (r + q / 2);
-    const xs = [0, ...slots.map(([q]) => ux(q))], ys = [0, ...slots.map(([q, r]) => uy(q, r))];
-    const spanX = Math.max(...xs) - Math.min(...xs) + 2;
-    const spanY = Math.max(...ys) - Math.min(...ys) + 2 * K;
-    const fit = (W - 8) / spanX, gap = fit < 44 ? 3 : 7;
-    const Rfit = Math.max(18, Math.min(108, fit - gap / 2));
-    const zmax = Math.max(1, 108 / Rfit);
-    HV.zmax = zmax;
-    HV.zoom = Math.max(1, Math.min(zmax, HV.zoom));
-    HV.key = `${snap.etag || ''}|${snap.active_session_id || ''}|${replayIdx ?? 'live'}|${W}|${HV.zoom}|${HV.sel || ''}`;
-    const R = Math.min(108, Rfit * HV.zoom), G = R + gap / 2;
-    const mode = R >= 76 ? 'full' : R >= 40 ? 'mid' : 'tiny';
-    const CW = Math.max(W, Math.ceil(spanX * G + 8));
-    const ox = CW / 2 - ((Math.max(...xs) + Math.min(...xs)) / 2) * G;
-    const oy = 4 + K * R - Math.min(...ys) * G;
-    const H = Math.ceil(spanY * G + 8);
-
-    const hex = (x, y, r, a0) => {
-      let d = '';
-      for (let k = 0; k < 6; k++) {
-        const a = ((a0 + 60 * k) * Math.PI) / 180;
-        d += (k ? 'L' : 'M') + (x + r * Math.cos(a)).toFixed(1) + ' ' + (y + r * Math.sin(a)).toFixed(1);
-      }
-      return d + 'Z';
-    };
-    const clip = (t, max) => { const s = String(t); return s.length > max ? s.slice(0, Math.max(1, max - 1)).trimEnd() + '…' : s; };
-    const names = R >= 88;
-    const pos = {};
-    const cellCenter = new Map();
-    const tucked = new Set();
-
-    let cellSvg = '', textSvg = '', selSvg = '';
-    const drawCell = (x, y, frac, cls, progCls, tip, k, dataStatus = 'active', cellId = '') => {
-      cellSvg += `<path class="hv-cell${cls ? ' ' + cls : ''}" data-c="${k}" data-cell-id="${esc(cellId)}" data-cell-status="${esc(dataStatus)}" d="${hex(x, y, R, 0)}"><title>${esc(tip)}</title></path>`;
-      if (frac > 0 && mode !== 'tiny') {
-        cellSvg += `<path class="hv-prog${progCls ? ' ' + progCls : ''}" pathLength="1" stroke-dasharray="${Math.min(1, frac).toFixed(3)} 1" d="${hex(x, y, R - 2, -120)}"/>`;
-      }
-    };
-
-    const aliveClusters = cells.filter((c) => c.kind === 'cluster' && c.status !== 'annihilated').length;
-    const totalClusters = cells.filter((c) => c.kind === 'cluster').length;
-    const hubSub = totalClusters ? `${aliveClusters}/${totalClusters} alive` : `${workers.length} workers`;
-    drawCell(ox, oy, totalClusters ? aliveClusters / totalClusters : 1, mode === 'tiny' ? 'hub' : '', '', `Coordinator · ${hubSub}`, -1, 'active', 'coordinator');
-    cellCenter.set('coordinator', { x: ox, y: oy });
-
-    if (mode === 'full') {
-      pos[coord.agent_id] = { x: ox, y: oy - R * 0.14, size: 'q' };
-      textSvg += `<text class="hv-t" x="${ox}" y="${(oy + R * 0.44).toFixed(1)}">Coordinator</text><text class="hv-n" x="${ox}" y="${(oy + R * 0.44 + 14).toFixed(1)}">${esc(hubSub)}</text>`;
-    } else if (mode === 'mid') {
-      pos[coord.agent_id] = { x: ox, y: oy - 6, size: 'm' };
-      textSvg += `<text class="hv-n sm" x="${ox}" y="${(oy + R * 0.60).toFixed(1)}">${esc(hubSub)}</text>`;
-    } else {
-      pos[coord.agent_id] = { x: ox, y: oy, size: R >= 26 ? 'm' : 'xs' };
-    }
-
-    cells.forEach((c, k) => {
-      const [q, r] = slots[k], x = ox + ux(q) * G, y = oy + uy(q, r) * G;
-      cellCenter.set(c.id, { x, y });
-      const dead = c.status === 'annihilated';
-      const pendingDisp = c.status === 'pending_disposition';
-      const vSt = c.verificationStatus || 'unverified';
-      const cellCls = [dead ? 'annihilated' : pendingDisp ? 'pending_disposition' : vSt === 'blocked' ? 'blocked' : vSt === 'challenged' ? 'challenged' : (vSt === 'verified' ? 'full' : ''), c === selC ? 'sel' : ''].filter(Boolean).join(' ');
-      const progCls = dead || vSt === 'blocked' ? 'zero' : (vSt === 'challenged' || pendingDisp ? 'low' : '');
-      const tip = `${c.title} · ${c.subLabel} · ${c.bees.map((id) => '@' + (agentById.get(id)?.display_name || id)).join(', ')}`;
-      drawCell(x, y, c.frac, cellCls, progCls, tip, k, c.status, c.id);
-      if (c === selC) selSvg = `<path class="hv-selring" d="${hex(x, y, R + 1.5, 0)}"/>`;
-
-      if (mode === 'tiny') {
-        const pick = R >= 18 ? c.bees[0] : null;
-        c.bees.forEach((id) => {
-          if (id === pick) pos[id] = { x, y, size: 'xs' };
-          else { pos[id] = { x, y, cell: true }; tucked.add(id); }
-        });
-        return;
-      }
-      if (mode === 'mid') {
-        const ty = y - K * R + 15;
-        const breached = vSt === 'challenged' || vSt === 'blocked' || pendingDisp;
-        textSvg += `<text class="hv-t sm${dead ? ' dead' : ''}" x="${x.toFixed(1)}" y="${ty.toFixed(1)}">${esc(clip(c.title, Math.max(6, Math.floor((R + 8) / 6.2))))}</text>` +
-          `<text class="hv-n sm${dead ? ' bad' : breached ? ' warn' : ''}" x="${x.toFixed(1)}" y="${(ty + 12).toFixed(1)}">${esc(c.subLabel)}</text>`;
-        const show = c.bees.length > 3 ? c.bees.slice(0, 2) : c.bees, by = y + R * 0.34;
-        show.forEach((id, j) => {
-          pos[id] = { x: x + (j - (show.length - 1 + (show.length < c.bees.length ? 1 : 0)) / 2) * 24, y: by, size: 'xs' };
-        });
-        if (show.length < c.bees.length) {
-          textSvg += `<text class="hv-n sm" x="${(x + 24).toFixed(1)}" y="${(by + 4).toFixed(1)}">+${c.bees.length - show.length}</text>`;
-          c.bees.slice(show.length).forEach((id) => { pos[id] = { x: x + 24, y: by, size: 'xs' }; tucked.add(id); });
-        }
-        return;
-      }
-      const ty = y - K * R + 24;
-      const breached = vSt === 'challenged' || vSt === 'blocked' || pendingDisp;
-      textSvg += `<text class="hv-t${dead ? ' dead' : ''}" x="${x.toFixed(1)}" y="${ty.toFixed(1)}">${esc(clip(c.title, 15))}</text>` +
-        `<text class="hv-n${dead ? ' bad' : breached ? ' warn' : ''}" x="${x.toFixed(1)}" y="${(ty + 14).toFixed(1)}">${esc(c.subLabel)}</text>`;
-      const per = Math.max(2, Math.min(3, Math.floor((1.6 * R) / 50))), cap = per * 2;
-      const show = c.bees.length > cap ? c.bees.slice(0, cap - 1) : c.bees;
-      const sw = Math.min(56, (1.6 * R) / per);
-      const rows = show.length > per ? [show.slice(0, per), show.slice(per)] : [show];
-      const rg = names ? 50 : 38;
-      const top = ty + 22, bot = y + K * R - (names ? 14 : 6);
-      const y0 = (top + bot) / 2 - ((rows.length - 1) * rg) / 2 - (names ? 5 : 0);
-      rows.forEach((rw, ri) => rw.forEach((id, j) => {
-        pos[id] = { x: x + (j - (rw.length - 1) / 2) * sw, y: y0 + ri * rg, size: 'm' };
-      }));
-      if (show.length < c.bees.length) {
-        const lr = rows[rows.length - 1], px = x + ((lr.length + 1) / 2) * sw - sw / 2 + 4, py = y0 + (rows.length - 1) * rg;
-        textSvg += `<text class="hv-n" x="${px.toFixed(1)}" y="${(py + 4).toFixed(1)}">+${c.bees.length - show.length}</text>`;
-        c.bees.slice(show.length).forEach((id) => { pos[id] = { x: px, y: py, size: 'xs' }; tucked.add(id); });
-      }
-    });
-
-    // Beams: current post mentions + open adversarial attacks
     const curPost = rs.currentPost;
     const fresh = Boolean(curPost && HV.beam !== curPost.seq);
-    const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const PAD = { q: 36, m: 24, xs: 13 };
-    const hexBorderDist = (dx, dy) => {
-      const a = ((Math.atan2(dy, dx) % (Math.PI / 3)) + Math.PI / 3) % (Math.PI / 3);
-      return (K * R) / Math.cos(a - Math.PI / 6);
-    };
-    const padOf = (p, dx, dy, len) => {
-      if (p.cellEdge) {
-        const edge = hexBorderDist(dx, dy);
-        return Math.min(edge, Math.max(8, (len - 18) / 2));
-      }
-      return p.cell ? R * 0.45 : (PAD[p.size] || 22);
-    };
-    const head = (fx, fy, x, y, cls) => {
-      const l = Math.hypot(x - fx, y - fy) || 1, tx = (x - fx) / l, ty = (y - fy) / l, bx = x - tx * 10, by = y - ty * 10;
-      return `<path class="hv-ah${cls ? ' ' + cls : ''}" d="M${x.toFixed(1)} ${y.toFixed(1)}L${(bx - ty * 3.8).toFixed(1)} ${(by + tx * 3.8).toFixed(1)}L${(bx + ty * 3.8).toFixed(1)} ${(by - tx * 3.8).toFixed(1)}Z"/>`;
-    };
-    const drawn = new Set();
-    const link = (a, b, cls) => {
-      if (!a || !b) return '';
-      const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
-      const pa = padOf(a, dx, dy, len), pb = padOf(b, -dx, -dy, len);
-      if (len < pa + pb + 6) return '';
-      const lid = `${cls}|${a.x.toFixed(0)},${a.y.toFixed(0)}|${b.x.toFixed(0)},${b.y.toFixed(0)}`;
-      if (drawn.has(lid)) return '';
-      drawn.add(lid);
-      const vx = dx / len, vy = dy / len;
-      const x1 = a.x + vx * pa, y1 = a.y + vy * pa, x2 = b.x - vx * pb, y2 = b.y - vy * pb;
-      const bend = Math.min(26, (len - pa - pb) * 0.2);
-      const mx = (x1 + x2) / 2 - vy * bend, my = (y1 + y2) / 2 + vx * bend;
-      const cut = cls !== 'beam' ? 9 : 0, hl = Math.hypot(x2 - mx, y2 - my) || 1;
-      const ex = x2 - ((x2 - mx) / hl) * cut, ey = y2 - ((y2 - my) / hl) * cut;
-      const d = `M${x1.toFixed(1)} ${y1.toFixed(1)} Q${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
-      const dot = cls !== 'beam' ? '' : (fresh && !still)
-        ? `<circle class="hv-bd" r="2.5"><animateMotion class="hv-fly" dur="0.7s" begin="indefinite" fill="freeze" path="${d}"/></circle>`
-        : `<circle class="hv-bd" r="2.5" cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}"/>`;
-      return `<path class="hv-ln ${cls}" d="${d}"/>` + dot + (cls !== 'beam' ? head(mx, my, x2, y2, cls === 'attack' ? 'attack' : '') : '');
-    };
-
-    let lines = '';
-    for (const fnd of (rs.openFindings || new Map()).values()) {
-      const a = fnd.reporter_cluster_id && cellCenter.get(fnd.reporter_cluster_id);
-      const b = fnd.target_cluster_id && cellCenter.get(fnd.target_cluster_id);
-      if (a && b && fnd.reporter_cluster_id !== fnd.target_cluster_id) lines += link({ ...a, cellEdge: true }, { ...b, cellEdge: true }, 'attack');
-    }
-    if (curPost) {
-      const fromPos = pos[curPost.author_agent_id] || pos[coord.agent_id];
-      const targets = [...new Set((curPost.mentions || []).map((m) => m.target_agent_id).filter(Boolean))];
-      for (const tid of targets) {
-        if (pos[tid] && fromPos) lines += link(fromPos, pos[tid], curPost.post_type === 'attack' ? 'attack' : 'beam');
-      }
-    }
-
-    sum.hidden = cells.length <= 12;
-    if (!sum.hidden) sum.innerHTML = `<span><b>${cells.length}</b> cells</span><span class="ok"><i></i>${aliveClusters} alive</span>`;
-
-    root.querySelector('.hv').dataset.size = mode;
-    stage.style.height = H + 'px';
-    stage.style.width = CW + 'px';
-    svg.setAttribute('viewBox', `0 0 ${CW} ${H}`);
-
-    const zoomed = HV.zoom > 1.001, f = HV.focus;
-    HV.focus = null;
-    view.classList.toggle('zoomed', zoomed);
-    view.style.height = zoomed ? Math.max(300, Math.min(Math.ceil(spanY * (Rfit + gap / 2) + 8), window.innerHeight - 180)) + 'px' : '';
-    if (zoomed && f) {
-      view.scrollLeft = ox + f.u * G - (f.ax ?? view.clientWidth / 2);
-      view.scrollTop = oy + f.v * G - (f.ay ?? view.clientHeight / 2);
-    }
-    HV.geo = { ox, oy, G, units: [[0, 0], ...slots.map(([q, r]) => [ux(q), uy(q, r)])] };
-    const zg = root.querySelector('.hv-zoom'), [zOut, zIn, zFit] = zg.querySelectorAll('button');
-    zg.hidden = zmax < 1.15; zOut.disabled = zFit.disabled = !zoomed; zIn.disabled = HV.zoom > zmax - 0.001;
-    root.querySelector('.hv').classList.toggle('can-zoom', zmax >= 1.15 && mode !== 'full');
-
-    if (HV.lastZoom !== HV.zoom) {
-      const j = HV.jump = (HV.jump || 0) + 1;
-      layer.classList.add('jump');
-      requestAnimationFrame(() => requestAnimationFrame(() => { if (j === HV.jump) layer.classList.remove('jump'); }));
-      HV.lastZoom = HV.zoom;
-    }
-
-    svg.classList.toggle('fresh', fresh);
+    const still = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     HV.beam = curPost ? curPost.seq : null;
-    svg.innerHTML = cellSvg + selSvg + lines + textSvg;
-    svg.querySelectorAll('.hv-fly').forEach((a) => {
-      const c = a.parentNode; c.style.opacity = 0; a.beginElement?.();
-      requestAnimationFrame(() => { c.style.opacity = ''; });
-    });
-    layer.classList.toggle('names', names);
 
+    // 1. Coordinator Top Bar (adapts terminology cleanly for expert_system Organization view)
+    const totalClusters = islands.filter((i) => i.kind === 'cluster').length;
+    const aliveClusters = islands.filter((i) => i.kind === 'cluster' && i.status !== 'annihilated').length;
+    const focusIsland = HV.focusClusterId ? islandById.get(HV.focusClusterId) : null;
+    const focusTeam = focusIsland && HV.focusTeamId ? focusIsland.teams.find((t) => t.team_id === HV.focusTeamId) : null;
+    const rootLabel = isExpert ? 'Organization' : 'World';
+    const crumbs = [
+      `<button type="button" class="hv-crumb${HV.level === 'L0' ? ' on' : ''}" data-crumb="L0">${rootLabel}</button>`,
+      focusIsland ? `<span>›</span><button type="button" class="hv-crumb${HV.level === 'L1' ? ' on' : ''}" data-crumb="L1">${esc(_clipText(focusIsland.name, 16))}</button>` : '',
+      focusTeam ? `<span>›</span><button type="button" class="hv-crumb on" data-crumb="L2">${esc(_clipText(focusTeam.name, 14))}</button>` : '',
+    ].join('');
+    const pendingCeoCnt = (snap.decisions || []).filter((d) => d.status === 'pending_ceo').length;
+    coordBar.innerHTML =
+      `<span class="o2-tile xs" style="${hexBG('coordinator', true)}">${spriteTag('coordinator', beeArtState(coord.status, false), true)}</span>` +
+      `<div class="hv-cb-main">` +
+        `<div class="hv-cb-top"><b>${esc(isExpert ? 'Organization' : (coord.display_name || 'Coordinator'))}</b>` +
+        `<span class="o2-pill">${esc(snap.session?.preset || 'freeform')}</span>` +
+        (isExpert && pendingCeoCnt > 0 ? `<span class="o2-pill warn">↑${pendingCeoCnt} CEO</span>` : '') +
+        (!isExpert && totalClusters ? `<span class="o2-pill">${aliveClusters}/${totalClusters} alive</span>` : '') +
+        `</div><div class="hv-crumbs" aria-label="Semantic zoom">${crumbs}</div>` +
+      `</div>` +
+      `<div class="hv-layers" role="group" aria-label="Relationship layers">` +
+        `<button type="button" class="hv-ltog${HV.showRelations ? ' on' : ''}" data-ltog="rel" aria-pressed="${HV.showRelations}">Relations</button>` +
+        `<button type="button" class="hv-ltog${HV.showDeps ? ' on' : ''}" data-ltog="dep" aria-pressed="${HV.showDeps}">Deps</button>` +
+        `<button type="button" class="hv-ltog${HV.showMentions ? ' on' : ''}" data-ltog="men" aria-pressed="${HV.showMentions}">Mentions</button>` +
+      `</div>`;
+    paintSprites(coordBar);
+
+    const scope = resolveInspectScope(snap, rs, islands, islandById);
+    // Show local 5-KPI Context Strip on L1/L2 instead of global swarm count.
+    if (HV.level !== 'L0' && scope) {
+      kpiBar.hidden = false;
+      kpiBar.innerHTML = _renderKpiStrip(scope);
+      sum.hidden = true;
+    } else {
+      kpiBar.hidden = true;
+      sum.hidden = islands.length <= 1;
+      if (!sum.hidden) {
+        const openFndCnt = (rs.openFindings || new Map()).size;
+        sum.innerHTML = isExpert
+          ? `<span><b>${totalClusters}</b> departments</span><span><b>${(snap.agents || []).filter((a) => !isCoordAgent(a)).length}</b> members</span>` +
+            (pendingCeoCnt ? `<span class="warn"><i></i>${pendingCeoCnt} approval${pendingCeoCnt === 1 ? '' : 's'}</span>` : '')
+          : `<span><b>${islands.length}</b> hives</span>` +
+            (totalClusters ? `<span class="ok"><i></i>${aliveClusters} active</span>` : '') +
+            (openFndCnt ? `<span class="warn"><i></i>${openFndCnt} open finding${openFndCnt === 1 ? '' : 's'}</span>` : '');
+      }
+    }
+
+    // Legend adapts to mode.
+    keyEl.innerHTML = isExpert
+      ? `<span><i class="hv-kline"></i>Reporting</span><span><i class="hv-kd"></i>Verified</span><span><i class="hv-kpend"></i>Approval</span>` +
+        (HV.showDeps ? `<span><i class="hv-kpatch"></i>Dependency</span>` : '')
+      : `<span><i class="hv-kd"></i>Verified</span><span><i class="hv-ka"></i>Challenge</span><span><i class="hv-kshield"></i>Defense</span><span><i class="hv-kpatch"></i>Retest</span><span><i class="hv-kpend"></i>Pending Disp</span>`;
+
+    // Route renderer: Royal Hive Org Chart for expert_system vs Tactical Honeycomb Archipelago otherwise.
+    if (isExpert) {
+      viewEl.hidden = true;
+      focusConnsEl.hidden = true;
+      orgHost.hidden = false;
+      _renderOrgChart(orgHost, snap, rs, W, focusIsland);
+      _renderInspectDrawer(root.querySelector('[data-hv-drawer]'), scope, snap, rs);
+      return;
+    }
+
+    orgHost.hidden = true;
+    viewEl.hidden = false;
+    focusConnsEl.hidden = true;
+
+    // 2. Strictly separated SVG layers (honeycomb hulls, relations, attacks, shields, labels)
+    let hivesSvg = '';
+    let relationsSvg = '';
+    let attacksSvg = '';
+    let shieldsSvg = '';
+    let badgesSvg = '';
+    let labelsSvg = '';
+    const beePositions = {};
+    const openFindingsList = [...(rs.openFindings || new Map()).values()];
+    const activeRelations = snap.relations || [];
+    const deps = snap.work_dependencies || [];
+    const workById = new Map((snap.work_items || []).map((w) => [w.work_id, w]));
+
+    const defsSvg = `<defs>` +
+      `<pattern id="hv-hatch-annihilated" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">` +
+      `<rect width="7" height="7" fill="var(--o2-card)" opacity="0.45"/>` +
+      `<line x1="0" y1="0" x2="0" y2="7" stroke="var(--o2-bad)" stroke-width="1.6" stroke-opacity="0.22"/></pattern></defs>`;
+
+    let stageH = 260;
+
+    if (HV.level === 'L0') {
+      const layout = computeWorldLayout(snap.active_session_id, islands.map((i) => i.id), W);
+      stageH = layout.height;
+      const items = layout.items;
+      const geomById = {};
+      const obstacles = [];
+      const captionRects = [];
+
+      for (const isl of islands) {
+        const slot = items[isl.id];
+        if (!slot) continue;
+        const dead = isl.status === 'annihilated';
+        const pend = isl.status === 'pending_disposition';
+        const vs = isl.verificationStatus || 'unverified';
+        const hasPatch = openFindingsList.some((f) => f.target_cluster_id === isl.id && ['patch_submitted', 'retesting'].includes(f.status));
+        const isRetest = !dead && (hasPatch || vs === 'retesting');
+        const stateCls = dead ? 'annihilated' : pend ? 'pending_disposition' : isRetest ? 'retesting' : vs;
+        const selCls = isl.id === HV.selClusterId ? ' sel' : '';
+        const tmpl = dead ? HIVE_HUSK_4 : HIVE_7;
+        const geom = buildHiveGeometry(slot.cx, slot.cy, slot.r, tmpl);
+        geomById[isl.id] = geom;
+        obstacles.push(geom.bounds);
+
+        // Bees occupy actual honeycomb cells (0 bees rendered on annihilated husks).
+        // When bees overflow the 7-cell cluster, reserve the last cell cleanly for the +N aggregate badge.
+        const hasOverflow = !dead && isl.bees.length > geom.cells.length;
+        const showBeeCount = dead ? 0 : (hasOverflow ? Math.max(0, geom.cells.length - 1) : isl.bees.length);
+        const beeSize = slot.r >= 29 ? 'm' : 'xs';
+        const cellsHtml = geom.cells.map((c, ci) => {
+          const occupied = !dead && ci < showBeeCount;
+          const isCore = ci === 0;
+          const isAgg = hasOverflow && ci === geom.cells.length - 1;
+          const cCls = ['hv-cell', dead ? 'husk' : (isCore ? 'core' : (occupied ? 'occupied' : (isAgg ? 'aggregate' : 'structural')))].join(' ');
+          return `<path class="${cCls}" d="${c.path}"/>`;
+        }).join('');
+
+        const hullD = dead ? geom.brokenHullPath : geom.hullPath;
+        const hullHit = dead ? geom.hullPath : geom.hullPath;
+        hivesSvg +=
+          `<g class="hv-hive ${esc(stateCls)}${selCls}" data-isl="${esc(isl.id)}">` +
+          `<title>${esc(isl.name + ' · ' + isl.subLabel)}</title>` +
+          cellsHtml +
+          `<path class="hv-hive-hull" d="${hullD}"/>` +
+          `<path class="hv-hive-hit" d="${hullHit}"/>` +
+          `</g>`;
+
+        if (!dead && (isl.openCritical > 0 || vs === 'challenged' || vs === 'blocked')) {
+          shieldsSvg += _hexTargetBrackets(geom, 7);
+        }
+
+        // Bees placed 1-per-cell starting at center core (0,0) then axial ring.
+        for (let bi = 0; bi < showBeeCount; bi++) {
+          const aid = isl.bees[bi];
+          const cell = geom.cells[bi];
+          beePositions[aid] = { x: cell.x, y: cell.y, size: beeSize };
+        }
+        if (hasOverflow) {
+          const lastCell = geom.cells[geom.cells.length - 1];
+          labelsSvg += `<text class="hv-n sm hv-cell-more" x="${lastCell.x.toFixed(1)}" y="${(lastCell.y + 3.5).toFixed(1)}">+${isl.bees.length - showBeeCount}</text>`;
+        }
+
+        // Outer caption strictly separated from hive body and center tactical channel.
+        const maxChars = Math.max(9, Math.min(20, Math.floor((slot.w + 20) / 7)));
+        const titleTxt = _clipText(isl.name, maxChars);
+        const breached = vs === 'challenged' || vs === 'blocked' || pend;
+        const verified = !dead && !pend && !isRetest && vs === 'verified';
+        const titleY = slot.captionPos === 'top'
+          ? (geom.bounds.minY - 24)
+          : (geom.bounds.maxY + 18);
+        const subY = slot.captionPos === 'top'
+          ? (geom.bounds.minY - 10)
+          : (geom.bounds.maxY + 32);
+        const estW = Math.max(76, Math.max(titleTxt.length, isl.subLabel.length) * 6.5);
+        const capBox = { x: slot.cx - estW / 2, y: titleY - 10, w: estW, h: 28 };
+        captionRects.push(capBox);
+        obstacles.push(capBox);
+
+        labelsSvg += `<text class="hv-t${dead ? ' dead' : ''}" x="${slot.cx}" y="${titleY.toFixed(1)}">${esc(titleTxt)}</text>`;
+        labelsSvg += `<text class="hv-n${dead ? ' bad' : breached ? ' warn' : verified ? ' ok' : ''}" x="${slot.cx}" y="${subY.toFixed(1)}">${esc(isl.subLabel)}</text>`;
+      }
+
+      // Toggleable Relations layer (OFF by default)
+      if (HV.showRelations) {
+        const seenPairs = new Set();
+        for (const r of activeRelations) {
+          const ga = geomById[r.source_cluster_id], gb = geomById[r.target_cluster_id];
+          if (!ga || !gb || r.source_cluster_id === r.target_cluster_id) continue;
+          const pk = [r.source_cluster_id, r.target_cluster_id].sort().join('|');
+          if (seenPairs.has(pk)) continue;
+          seenPairs.add(pk);
+          const p1 = _pickPortEdge(ga, gb.cx, gb.cy, 3);
+          const p2 = _pickPortEdge(gb, ga.cx, ga.cy, 3);
+          relationsSvg += `<line class="hv-rel ${esc(r.relation)}" x1="${p1.x.toFixed(1)}" y1="${p1.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}"/>`;
+        }
+      }
+      if (HV.showDeps) {
+        const depPairs = new Set();
+        for (const d of deps) {
+          const w1 = workById.get(d.depends_on_work_id), w2 = workById.get(d.work_id);
+          if (!w1 || !w2 || !w1.cluster_id || !w2.cluster_id || w1.cluster_id === w2.cluster_id) continue;
+          const pk = `${w1.cluster_id}->${w2.cluster_id}`;
+          if (depPairs.has(pk)) continue;
+          depPairs.add(pk);
+          const ga = geomById[w1.cluster_id], gb = geomById[w2.cluster_id];
+          if (!ga || !gb) continue;
+          const p1 = _pickPortEdge(ga, gb.cx, gb.cy, 3);
+          const p2 = _pickPortEdge(gb, ga.cx, ga.cy, 3);
+          relationsSvg += `<line class="hv-rel dep" x1="${p1.x.toFixed(1)}" y1="${p1.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}"/>`;
+        }
+      }
+      if (HV.showMentions && curPost && curPost.author_agent_id) {
+        const fromPos = beePositions[curPost.author_agent_id];
+        const targets = [...new Set((curPost.mentions || []).map((m) => m.target_agent_id).filter(Boolean))];
+        for (const tid of targets) {
+          const toPos = beePositions[tid];
+          if (fromPos && toPos && fromPos !== toPos) {
+            relationsSvg += `<line class="hv-ln beam" x1="${fromPos.x.toFixed(1)}" y1="${fromPos.y.toFixed(1)}" x2="${toPos.x.toFixed(1)}" y2="${toPos.y.toFixed(1)}"/>`;
+          }
+        }
+      }
+
+      // Event-driven Adversarial Overlays (port-to-port arrows + hex-edge shields + collision-free ×N badges)
+      const pairCounts = new Map();
+      for (const fnd of openFindingsList) {
+        const srcId = fnd.reporter_cluster_id;
+        const dstId = fnd.target_cluster_id;
+        if (!srcId || !dstId || srcId === dstId || !geomById[srcId] || !geomById[dstId]) continue;
+        const pk = `${srcId}->${dstId}`;
+        const cur = pairCounts.get(pk) || { srcId, dstId, count: 0, defended: false };
+        cur.count++;
+        if (fnd.status === 'challenged' || fnd.status === 'patch_submitted') cur.defended = true;
+        pairCounts.set(pk, cur);
+      }
+
+      const shieldBoxes = [];
+      const badgeBoxes = [];
+      const plannedArrows = [];
+      for (const p of pairCounts.values()) {
+        const ga = geomById[p.srcId], gb = geomById[p.dstId];
+        const revExists = pairCounts.has(`${p.dstId}->${p.srcId}`);
+        const endPad = p.defended ? 14 : 7;
+        const p1 = _pickPortEdge(ga, gb.cx, gb.cy, 4);
+        const p2 = _pickPortEdge(gb, ga.cx, ga.cy, endPad);
+        const dx = p2.x - p1.x, dy = p2.y - p1.y, len = Math.hypot(dx, dy) || 1;
+        const bow = revExists ? 16 : Math.min(12, len * 0.14);
+        const mx = (p1.x + p2.x) / 2 - (dy / len) * bow;
+        const my = (p1.y + p2.y) / 2 + (dx / len) * bow;
+        const d = `M${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q${mx.toFixed(1)} ${my.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+        attacksSvg += `<path class="hv-atk-line${fresh && !still ? ' fresh' : ''}" d="${d}"/>` + _arrowHead(mx, my, p2.x, p2.y, 'attack');
+        if (p.defended) {
+          const sh = _buildHexShield(gb, ga.cx, ga.cy, 6);
+          if (sh.path) shieldsSvg += `<path class="hv-shield" d="${sh.path}"/>`;
+          if (sh.bbox) shieldBoxes.push(sh.bbox);
+        }
+        if (p.count > 1) plannedArrows.push({ p, p1, p2, mx, my, dx, dy, len });
+      }
+
+      const allObs = obstacles.concat(shieldBoxes);
+      for (const ar of plannedArrows) {
+        const { p, p1, p2, mx, my, dx, dy, len } = ar;
+        const txt = `×${p.count}`;
+        const bw = Math.max(26, txt.length * 7.5 + 12);
+        const bh = 18;
+        const nx = -dy / len, ny = dx / len;
+        const ts = [0.50, 0.36, 0.64, 0.28, 0.72];
+        const offsets = [0, -16, 16, -28, 28];
+        let best = null;
+        for (const off of offsets) {
+          for (const t of ts) {
+            const cxB = (1 - t) * (1 - t) * p1.x + 2 * (1 - t) * t * mx + t * t * p2.x + nx * off;
+            const cyB = (1 - t) * (1 - t) * p1.y + 2 * (1 - t) * t * my + t * t * p2.y + ny * off;
+            const box = { x: cxB - bw / 2, y: cyB - bh / 2, w: bw, h: bh };
+            const inBounds = box.x >= 4 && box.x + box.w <= W - 4 && box.y >= 4 && box.y + box.h <= stageH - 4;
+            if (!inBounds) continue;
+            const hit = allObs.some((o) => _rectsOverlap(box, o, 3)) || badgeBoxes.some((o) => _rectsOverlap(box, o, 3));
+            if (!hit) { best = { cxB, cyB, box }; break; }
+          }
+          if (best) break;
+        }
+        // R3-COND-01: never emit an unverified overlapping fallback badge.
+        if (!best) continue;
+        badgeBoxes.push(best.box);
+        badgesSvg += `<rect class="hv-atk-badge-bg" x="${(best.cxB - bw / 2).toFixed(1)}" y="${(best.cyB - bh / 2).toFixed(1)}" width="${bw}" height="${bh}" rx="9"/>`;
+        labelsSvg += `<text class="hv-atk-badge-tx" x="${best.cxB.toFixed(1)}" y="${best.cyB.toFixed(1)}">${txt}</text>`;
+      }
+    } else {
+      // L1 Cluster Zoom or L2 Team Honeycomb Zoom (unified hexagonal language across L0 -> L1 -> L2).
+      const isl = focusIsland;
+      const dead = isl.status === 'annihilated';
+      const pend = isl.status === 'pending_disposition';
+      const portW = W < 520 ? 84 : 112;
+      const padSide = portW + 14;
+      const innerW = Math.max(180, W - padSide * 2);
+      const centerCx = padSide + innerW / 2;
+      const headerH = 54;
+
+      const allTeams = isl.teams.length ? isl.teams : [{ team_id: '_default', name: 'Members' }];
+      const activeTeams = (HV.level === 'L2' && HV.focusTeamId)
+        ? allTeams.filter((t) => t.team_id === HV.focusTeamId)
+        : allTeams;
+      const shownTeams = activeTeams.length ? activeTeams : allTeams;
+
+      // Track actual rendered focus body bounding box so L1/L2 Edge Port connectors reach it cleanly.
+      let focusLeft = centerCx - 48;
+      let focusRight = centerCx + 48;
+      let focusMidY = headerH + 64;
+
+      if (HV.level === 'L2' && shownTeams.length === 1) {
+        // L2: Pointy-top interlocking honeycomb grid where EVERY member occupies its own R=36 hex cell (2x pixel bees).
+        const tm = shownTeams[0];
+        const tBees = tm.team_id === '_default'
+          ? isl.bees
+          : isl.bees.filter((aid) => agentById.get(aid)?.team_id === tm.team_id);
+        const cellR = W < 520 ? 28 : 36;
+        const beeSize = cellR >= 32 ? 'm' : 'xs';
+        const cellW = SQRT3 * cellR;
+        const rowStep = 1.5 * cellR;
+        const perRow = Math.max(2, Math.min(6, Math.floor((innerW - cellW * 0.5) / cellW)));
+        const gridTop = headerH + 22;
+        const hexGrid = computeL2HexCells(tBees.length, cellR, perRow, centerCx, gridTop);
+        stageH = Math.max(240, Math.round(gridTop + hexGrid.gridH + 28));
+        focusMidY = gridTop + hexGrid.gridH / 2;
+
+        labelsSvg += `<text class="hv-t${dead ? ' dead' : ''}" x="${centerCx}" y="22">${esc(isl.name)} · ${esc(tm.name)}</text>`;
+        labelsSvg += `<text class="hv-n${dead ? ' bad' : ''}" x="${centerCx}" y="38">${esc(isl.subLabel)} · ${tBees.length} member(s)</text>`;
+
+        let cellsHtml = '';
+        if (tBees.length === 0) {
+          cellsHtml = `<path class="hv-cell structural" d="${_hexPath(centerCx, gridTop + cellR, cellR, -90)}"/>`;
+        } else {
+          for (const c of hexGrid.cells) {
+            const aid = tBees[c.index];
+            cellsHtml += `<path class="hv-cell occupied${dead ? ' husk' : ''}" d="${_hexPath(c.x, c.y, cellR - 1, -90)}"/>`;
+            if (!dead) beePositions[aid] = { x: c.x, y: c.y, size: beeSize };
+          }
+        }
+        focusLeft = hexGrid.minX - 4; focusRight = hexGrid.maxX + 4;
+        hivesSvg += `<g class="hv-hive ${esc(dead ? 'annihilated' : pend ? 'pending_disposition' : isl.verificationStatus)} sel" data-isl="${esc(isl.id)}">${cellsHtml}</g>`;
+      } else {
+        // L1 Cluster Zoom: team hex honeycomb surrounded by clickable Edge Ports.
+        const count = Math.max(1, shownTeams.length);
+        const colsRing = count === 1 ? 1 : (count <= 3 ? 2 : 3);
+        const teamR = Math.min(54, Math.max(36, Math.floor((innerW - 24) / (colsRing * SQRT3 + 0.6))));
+        const tSlots = hiveSlots(count);
+        let minY = Infinity, maxY = -Infinity, minX = Infinity, maxX = -Infinity;
+        const placed = tSlots.map(([q, r], idx) => {
+          const p = _axialToPx(q, r, teamR + 3);
+          minY = Math.min(minY, p.y - teamR);
+          maxY = Math.max(maxY, p.y + teamR);
+          minX = Math.min(minX, p.x - (SQRT3 * teamR) / 2);
+          maxX = Math.max(maxX, p.x + (SQRT3 * teamR) / 2);
+          return { tm: shownTeams[idx], q, r, px: p.x, py: p.y };
+        });
+        const gridH = maxY - minY;
+        const originY = headerH + 18 - minY;
+        stageH = Math.max(250, Math.round(headerH + 18 + gridH + 28));
+        focusLeft = centerCx + minX - 4;
+        focusRight = centerCx + maxX + 4;
+        focusMidY = originY + (minY + maxY) / 2;
+
+        labelsSvg += `<text class="hv-t${dead ? ' dead' : ''}" x="${centerCx}" y="22">${esc(isl.name)}</text>`;
+        labelsSvg += `<text class="hv-n${dead ? ' bad' : ''}" x="${centerCx}" y="38">${esc(isl.subLabel)} · ${isl.bees.length} agent(s)</text>`;
+
+        let cellsHtml = '';
+        placed.forEach(({ tm, px, py }) => {
+          const tx = centerCx + px;
+          const ty = originY + py;
+          const tBees = tm.team_id === '_default'
+            ? isl.bees
+            : isl.bees.filter((aid) => agentById.get(aid)?.team_id === tm.team_id);
+          cellsHtml += `<path class="hv-team-hex" data-isl="${esc(isl.id)}" data-team="${esc(tm.team_id)}" d="${_hexPath(tx, ty, teamR, -90)}"/>`;
+          labelsSvg += `<text class="hv-t sm" x="${tx.toFixed(1)}" y="${(ty - teamR * 0.36).toFixed(1)}">${esc(_clipText(tm.name, 11))}</text>`;
+          const show = dead ? [] : tBees.slice(0, 4);
+          const sz = 'xs';
+          const sp = show.length > 1 ? Math.min(24, (teamR * 1.25) / show.length) : 0;
+          show.forEach((aid, bi) => {
+            const ox = (bi - (show.length - 1) / 2) * sp;
+            beePositions[aid] = { x: tx + ox, y: ty + teamR * 0.14, size: sz };
+          });
+          if (!dead && tBees.length > show.length) {
+            labelsSvg += `<text class="hv-n sm" x="${tx.toFixed(1)}" y="${(ty + teamR * 0.56).toFixed(1)}">+${tBees.length - show.length}</text>`;
+          }
+        });
+        hivesSvg += `<g class="hv-hive ${esc(dead ? 'annihilated' : pend ? 'pending_disposition' : isl.verificationStatus)} sel" data-isl="${esc(isl.id)}">${cellsHtml}</g>`;
+      }
+
+      // Clickable Edge Ports for remote clusters with active findings (and declared relations when toggled ON)
+      const remotes = new Map();
+      for (const fnd of openFindingsList) {
+        if (fnd.target_cluster_id === isl.id && fnd.reporter_cluster_id && fnd.reporter_cluster_id !== isl.id) {
+          const cur = remotes.get(fnd.reporter_cluster_id) || { id: fnd.reporter_cluster_id, kind: 'attack', dir: 'in', count: 0 };
+          cur.kind = 'attack'; cur.count++; remotes.set(fnd.reporter_cluster_id, cur);
+        }
+        if (fnd.reporter_cluster_id === isl.id && fnd.target_cluster_id && fnd.target_cluster_id !== isl.id) {
+          const cur = remotes.get(fnd.target_cluster_id) || { id: fnd.target_cluster_id, kind: 'attack', dir: 'out', count: 0 };
+          cur.kind = 'attack'; cur.count++; remotes.set(fnd.target_cluster_id, cur);
+        }
+      }
+      if (HV.showRelations) {
+        for (const r of activeRelations) {
+          if (r.source_cluster_id === isl.id && r.target_cluster_id !== isl.id && !remotes.has(r.target_cluster_id)) {
+            remotes.set(r.target_cluster_id, { id: r.target_cluster_id, kind: r.relation, dir: 'out', count: 0 });
+          }
+        }
+      }
+      const nextPortRow = { left: 0, right: 0 };
+      [...remotes.values()].forEach((rm) => {
+        const remoteIsl = islandById.get(rm.id);
+        const side = rm.dir === 'in' ? 'left' : 'right';
+        const row = nextPortRow[side]++;
+        const px = side === 'left' ? 6 : W - portW - 6;
+        const py = 54 + row * 38;
+        const portEdgeX = side === 'left' ? px + portW : px;
+        const targetEdgeX = side === 'left' ? focusLeft : focusRight;
+        const portMidY = py + 14;
+        const cpx = (portEdgeX + targetEdgeX) / 2;
+        const label = side === 'left'
+          ? `◀ ${_clipText(remoteIsl?.name || rm.id, 8)}${rm.count ? ` ×${rm.count}` : ''}`
+          : `${_clipText(remoteIsl?.name || rm.id, 8)}${rm.count ? ` ×${rm.count}` : ''} ▶`;
+        const pCls = rm.kind === 'attack' ? 'attack' : rm.kind === 'allied' ? 'allied' : '';
+        shieldsSvg += `<g class="hv-port ${pCls}" data-port="${esc(rm.id)}"><rect class="hv-port-bg" x="${px}" y="${py}" width="${portW}" height="28" rx="14"/>` +
+          `<text class="hv-port-tx" x="${px + portW / 2}" y="${portMidY}">${esc(label)}</text></g>`;
+        const lnCls = rm.kind === 'attack' ? 'hv-atk-line' : 'hv-rel allied';
+        attacksSvg += `<path class="${lnCls}" d="M${portEdgeX.toFixed(1)} ${portMidY.toFixed(1)} C${cpx.toFixed(1)} ${portMidY.toFixed(1)} ${cpx.toFixed(1)} ${focusMidY.toFixed(1)} ${targetEdgeX.toFixed(1)} ${focusMidY.toFixed(1)}"/>`;
+      });
+      const maxPortRows = Math.max(nextPortRow.left, nextPortRow.right);
+      if (maxPortRows > 0) stageH = Math.max(stageH, 54 + maxPortRows * 38 + 20);
+    }
+
+    sum.hidden = islands.length <= 1;
+    if (!sum.hidden) {
+      sum.innerHTML = `<span><b>${islands.length}</b> hives</span>` +
+        (totalClusters ? `<span class="ok"><i></i>${aliveClusters} active</span>` : '') +
+        (openFindingsList.length ? `<span class="warn"><i></i>${openFindingsList.length} open finding${openFindingsList.length === 1 ? '' : 's'}</span>` : '');
+    }
+
+    stage.style.width = W + 'px';
+    stage.style.height = stageH + 'px';
+    svg.setAttribute('viewBox', `0 0 ${W} ${stageH}`);
+    svg.innerHTML = defsSvg +
+      `<g class="hv-relations">${relationsSvg}</g>` +
+      `<g class="hv-attacks">${attacksSvg}</g>` +
+      `<g class="hv-islands">${hivesSvg}</g>` +
+      `<g class="hv-status">${shieldsSvg}</g>` +
+      `<g class="hv-badges">${badgesSvg}</g>` +
+      `<g class="hv-labels">${labelsSvg}</g>`;
+
+    // Reconcile pixel bee buttons (strict integer scale 1x/2x/3x)
     const have = new Map([...layer.children].map((b) => [b.dataset.n, b]));
-    Object.keys(pos).forEach((aid) => {
-      if (tucked.has(aid)) return;
+    Object.keys(beePositions).forEach((aid) => {
       const a = agentById.get(aid);
       if (!a) return;
-      const queen = isCoordAgent(a);
-      const ast = queen ? { status: snap.session?.status === 'active' ? 'working' : 'idle', alive: true, eliminated: false, retired: false }
-        : (rs.agents.get(aid) || { status: 'idle', alive: true, eliminated: false, retired: false });
+      const ast = rs.agents.get(aid) || { status: 'idle', alive: true, eliminated: false, retired: false, born: true };
       const hvSt = !ast.born ? 'unborn' : ast.eliminated ? 'eliminated' : ast.retired ? 'retired' : ast.status === 'working' ? 'working' : ast.status === 'waiting' ? 'wait' : 'idle';
       const art = hvSt === 'working' ? 'working' : hvSt === 'wait' ? 'waiting_on' : 'landed';
-      const size = pos[aid].size;
+      const size = beePositions[aid].size;
       let b = have.get(aid);
       if (!b) {
         b = document.createElement('button');
         b.type = 'button'; b.className = 'hv-bee'; b.dataset.n = aid;
-        b.innerHTML = `${spriteTag(aid, art, queen)}<i class="hv-dot"></i><span class="hv-nm">${esc(a.display_name || aid)}</span>`;
+        b.innerHTML = `${spriteTag(aid, art, false)}<i class="hv-dot"></i><span class="hv-nm">${esc(a.display_name || aid)}</span>`;
         layer.appendChild(b);
       }
       have.delete(aid);
@@ -1543,42 +3083,27 @@
         b.querySelectorAll('.beebox, .beewrap').forEach((e) => { e.dataset.state = art; });
         paintSprites(b);
       }
-      b.className = `hv-bee ${hvSt} sz-${size}${queen ? ' q' : ''}`;
+      b.className = `hv-bee ${hvSt} sz-${size}`;
       b.dataset.status = hvSt;
       const [bw, bh] = { q: [66, 54], m: [44, 36], xs: [22, 18] }[size];
-      b.style.transform = `translate(${Math.round(pos[aid].x - bw / 2)}px,${Math.round(pos[aid].y - bh / 2)}px)`;
+      b.style.transform = `translate(${Math.round(beePositions[aid].x - bw / 2)}px,${Math.round(beePositions[aid].y - bh / 2)}px)`;
       const tip = `@${a.display_name || aid} · ${a.role} · ${hvSt}`;
       b.title = tip; b.setAttribute('aria-label', tip);
     });
     have.forEach((b) => b.remove());
 
-    const card = root.querySelector('.hv-card');
-    card.hidden = !selC;
-    const cardHtml = !selC ? '' : `<div class="hv-ch"><div class="hv-cht"><b>${esc(selC.title)}</b><span>${esc(selC.goal)}</span></div>` +
-      `<span class="hv-cc">${esc(selC.subLabel)}</span>` +
-      `<button type="button" class="icon-btn" data-hvx title="Close" aria-label="Close"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>` +
-      (selC.bees.length
-        ? `<ul class="hv-rows">${selC.bees.map((aid) => {
-            const a = agentById.get(aid) || { agent_id: aid, display_name: aid, role: 'worker', model_id: '' };
-            const ast = rs.agents.get(aid) || { status: 'idle', eliminated: false };
-            const stCls = ast.eliminated ? 'eliminated' : ast.status === 'working' ? 'working' : ast.status === 'waiting' ? 'wait' : '';
-            return `<li><button type="button" class="hv-row" data-n="${esc(aid)}"><img src="${beeImg(aid, false)}" alt="" width="44" height="36">` +
-              `<span class="hv-rb"><span class="hv-rh"><b>@${esc(a.display_name || aid)}</b><i>${esc(a.role)} · ${esc(a.model_id)}</i></span></span>` +
-              `<span class="hv-rs ${stCls}">${esc(ast.status)}</span></button></li>`;
-          }).join('')}</ul>`
-        : `<p class="hv-re">No agents in this cell.</p>`);
-    if (HV.cardHtml !== cardHtml) { HV.cardHtml = cardHtml; card.innerHTML = cardHtml; }
+    // Operational 4-Tab Inspect Drawer ([data-hv-drawer]) scoped accurately to L0/L1/L2.
+    _renderInspectDrawer(root.querySelector('[data-hv-drawer]'), scope, snap, rs);
   }
 
-  function hiveZoom(z, ax, ay, k) {
-    const view = HV.root?.querySelector('.hv-view'), g = HV.geo;
-    if (!view || !g) return;
-    z = Math.max(1, Math.min(HV.zmax || 1, z));
-    const unit = k != null && g.units[k + 1];
-    const cx = ax ?? view.clientWidth / 2, cy = ay ?? view.clientHeight / 2;
-    HV.focus = unit ? { u: unit[0], v: unit[1] } : { u: (view.scrollLeft + cx - g.ox) / g.G, v: (view.scrollTop + cy - g.oy) / g.G, ax, ay };
-    if (z === HV.zoom) { HV.focus = null; return; }
-    HV.zoom = z;
+  function setSemanticView(level, clusterId = null, teamId = null) {
+    HV.level = level;
+    HV.focusClusterId = clusterId;
+    HV.focusTeamId = teamId;
+    HV.selClusterId = clusterId;
+    HV.selTeamId = teamId;
+    HV.inspect.closedScopeKey = '';
+    if (level === 'L2') HV.inspect.tab = 'overview';
     hiveDraw();
   }
 
@@ -1586,56 +3111,112 @@
     if (!snap || !el) return;
     const sid = snap.active_session_id || '';
     if (HV.host !== el || !HV.root || !HV.root.isConnected || HV.sessionId !== sid) {
-      el.innerHTML = `<div class="pane embedded"><div class="o2 hv"><div class="hv-bar"><div class="hv-sum" hidden></div>` +
-        `<div class="btn-group hv-zoom" role="group" aria-label="Zoom" hidden>` +
-        `<button type="button" class="icon-btn" data-hvz="out" title="Zoom out" aria-label="Zoom out"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h9"/></svg></button>` +
-        `<button type="button" class="icon-btn" data-hvz="in" title="Zoom in" aria-label="Zoom in"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h9M8 3.5v9"/></svg></button>` +
-        `<button type="button" class="icon-btn" data-hvz="fit" title="Fit Hive" aria-label="Fit Hive"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6V3h3M10 3h3v3M13 10v3h-3M6 13H3v-3"/></svg></button></div></div>` +
-        `<div class="hv-view"><div class="hv-stage"><svg class="hv-svg" role="img" aria-label="Agora Hive honeycomb"></svg><div class="hv-bees"></div></div></div>` +
-        `<div class="hv-key" aria-hidden="true"><span><i class="hv-kd"></i>Verified / Alive</span><span><i></i>Mention beam</span><span><i class="hv-ka"></i>Open Finding</span></div>` +
-        `<section class="hv-card" aria-live="polite" hidden></section></div></div>`;
-      Object.assign(HV, { host: el, root: el.firstElementChild, key: '', sessionId: sid, beam: null, zoom: 1, zmax: 1, focus: null, geo: null, lastZoom: 1, dragged: false, sel: null, cellIds: [], cardHtml: null });
-      const view = HV.root.querySelector('.hv-view');
-      HV.root.addEventListener('click', (e) => {
-        if (HV.dragged) { HV.dragged = false; return; }
-        const zb = e.target.closest('[data-hvz]');
-        if (zb) { hiveZoom(zb.dataset.hvz === 'fit' ? 1 : HV.zoom * (zb.dataset.hvz === 'in' ? 1.6 : 1 / 1.6)); return; }
-        if (e.target.closest('[data-hvx]')) { HV.sel = null; hiveDraw(); return; }
-        const row = e.target.closest('.hv-row');
-        if (row) { uiState.selectedAgentId = row.dataset.n; HV.args?.hooks?.onOpenMember?.(row.dataset.n); return; }
-        const b = e.target.closest('.hv-bee');
-        if (b) { uiState.selectedAgentId = b.dataset.n; HV.args?.hooks?.onOpenMember?.(b.dataset.n); return; }
-        const c = e.target.closest('.hv-cell');
-        const id = c ? HV.cellIds[Number(c.dataset.c)] : null;
-        if (id != null || (HV.sel && e.target.closest('.hv-view'))) {
-          HV.sel = id != null && id !== HV.sel ? id : null;
+      el.innerHTML = `<div class="pane embedded"><div class="o2 hv">` +
+        `<div class="hv-coordbar" data-testid="agora-hive-coordbar"></div>` +
+        `<div class="hv-bar"><div class="hv-sum" hidden></div></div>` +
+        `<div class="hv-kpis" data-testid="agora-context-kpis" hidden></div>` +
+        `<div class="hv-org" data-testid="agora-org-chart" hidden></div>` +
+        `<div class="hv-view"><div class="hv-stage"><svg class="hv-svg" role="img" aria-label="Agora Multi-Hive top-down map"></svg><div class="hv-bees"></div></div></div>` +
+        `<div class="hv-focus-conns" hidden></div>` +
+        `<div class="hv-key" aria-hidden="true"></div>` +
+        `<section class="hv-card hv-drawer" data-hv-drawer aria-live="polite" hidden></section></div></div>`;
+      Object.assign(HV, {
+        host: el, root: el.firstElementChild, key: '', sessionId: sid, beam: null,
+        level: 'L0', focusClusterId: null, focusTeamId: null, selClusterId: null, selTeamId: null,
+        cardHtml: null, dragged: false,
+      });
+      HV.inspect.closedScopeKey = '';
+      HV.inspect.scopeKey = '';
+      HV.inspect.tab = 'overview';
+      HV.inspect.reviewOpen = false;
+      HV.root.addEventListener('input', (e) => {
+        if (e.target?.id === 'hv-drawer-msearch') {
+          HV.inspect.memberQuery = e.target.value;
           hiveDraw();
         }
       });
-      view.addEventListener('wheel', (e) => {
-        if (!e.ctrlKey && !e.metaKey) return;
-        e.preventDefault();
-        const b = view.getBoundingClientRect();
-        hiveZoom(HV.zoom * Math.exp(-e.deltaY * 0.01), e.clientX - b.left, e.clientY - b.top);
-      }, { passive: false });
-      view.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0 || !view.classList.contains('zoomed')) return;
-        const x0 = e.clientX, y0 = e.clientY, sl = view.scrollLeft, st = view.scrollTop;
-        let moved = false;
-        const move = (ev) => {
-          const dx = ev.clientX - x0, dy = ev.clientY - y0;
-          if (!moved && Math.hypot(dx, dy) < 5) return;
-          moved = true; view.classList.add('panning'); view.scrollLeft = sl - dx; view.scrollTop = st - dy;
-        };
-        const up = () => {
-          window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up);
-          view.classList.remove('panning');
-          if (moved) { HV.dragged = true; setTimeout(() => { HV.dragged = false; }, 0); }
-        };
-        window.addEventListener('pointermove', move); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
+      HV.root.addEventListener('click', (e) => {
+        const crumb = e.target.closest('[data-crumb]');
+        if (crumb) {
+          const lv = crumb.dataset.crumb;
+          if (lv === 'L0') setSemanticView('L0', null, null);
+          else if (lv === 'L1') setSemanticView('L1', HV.focusClusterId, null);
+          return;
+        }
+        const ltog = e.target.closest('[data-ltog]');
+        if (ltog) {
+          const k = ltog.dataset.ltog;
+          if (k === 'rel') HV.showRelations = !HV.showRelations;
+          else if (k === 'dep') HV.showDeps = !HV.showDeps;
+          else if (k === 'men') HV.showMentions = !HV.showMentions;
+          hiveDraw();
+          return;
+        }
+        const dtab = e.target.closest('[data-dtab]');
+        if (dtab) { HV.inspect.tab = dtab.dataset.dtab; hiveDraw(); return; }
+        const dmf = e.target.closest('[data-dmf]');
+        if (dmf) { HV.inspect.memberFilter = dmf.dataset.dmf; hiveDraw(); return; }
+        const dsf = e.target.closest('[data-dsf]');
+        if (dsf) { HV.inspect.signalFilter = dsf.dataset.dsf; hiveDraw(); return; }
+        const dAct = e.target.closest('[data-d-act]');
+        if (dAct?.dataset.dAct === 'toggle-review') { HV.inspect.reviewOpen = !HV.inspect.reviewOpen; hiveDraw(); return; }
+        const dRes = e.target.closest('[data-d-resolve]');
+        if (dRes && !dRes.disabled) { HV.args?.hooks?.onResolveDecision?.(dRes.dataset.dResolve, dRes.dataset.res); return; }
+        const dCh = e.target.closest('[data-d-open-ch]');
+        if (dCh) { HV.args?.hooks?.onOpenChannel?.(dCh.dataset.dOpenCh); return; }
+        const jump = e.target.closest('[data-jump-seq]');
+        if (jump) { HV.args?.hooks?.onJumpSeq?.(Number(jump.dataset.jumpSeq)); return; }
+        const ceoBtn = e.target.closest('[data-org-ceo]');
+        if (ceoBtn) { HV.args?.hooks?.onSelectTab?.('overview'); return; }
+        const orgMem = e.target.closest('[data-org-member]');
+        if (orgMem) { uiState.selectedAgentId = orgMem.dataset.orgMember; HV.args?.hooks?.onOpenMember?.(orgMem.dataset.orgMember); return; }
+        const orgTeam = e.target.closest('[data-org-team]');
+        if (orgTeam) { setSemanticView('L2', orgTeam.dataset.orgDept, orgTeam.dataset.orgTeam); return; }
+        const orgDept = e.target.closest('[data-org-dept]');
+        if (orgDept) {
+          const did = orgDept.dataset.orgDept;
+          if (HV.selClusterId === did) setSemanticView('L1', did, null);
+          else { HV.selClusterId = did; HV.inspect.closedScopeKey = ''; hiveDraw(); }
+          return;
+        }
+        const zBtn = e.target.closest('[data-zoom-cluster]');
+        if (zBtn) { setSemanticView('L1', zBtn.dataset.zoomCluster, null); return; }
+        const port = e.target.closest('[data-port]');
+        if (port) { setSemanticView('L1', port.dataset.port, null); return; }
+        if (e.target.closest('[data-hvx]')) {
+          HV.inspect.closedScopeKey = HV.inspect.scopeKey;
+          HV.selClusterId = null;
+          hiveDraw();
+          return;
+        }
+        const row = e.target.closest('.hv-row, .hv-mrow');
+        if (row) { uiState.selectedAgentId = row.dataset.n; HV.args?.hooks?.onOpenMember?.(row.dataset.n); return; }
+        const bee = e.target.closest('.hv-bee');
+        if (bee) { uiState.selectedAgentId = bee.dataset.n; HV.args?.hooks?.onOpenMember?.(bee.dataset.n); return; }
+        const tHex = e.target.closest('.hv-team-hex');
+        if (tHex && HV.level !== 'L0') {
+          setSemanticView('L2', tHex.dataset.isl, tHex.dataset.team);
+          return;
+        }
+        const islEl = e.target.closest('[data-isl]');
+        if (islEl) {
+          const id = islEl.dataset.isl;
+          HV.inspect.closedScopeKey = '';
+          if (HV.level === 'L0') {
+            if (HV.selClusterId === id) setSemanticView('L1', id, null);
+            else { HV.selClusterId = id; hiveDraw(); }
+          } else {
+            HV.selClusterId = id;
+            hiveDraw();
+          }
+        }
       });
       if (HV.ro) HV.ro.disconnect();
-      HV.ro = new ResizeObserver(() => hiveDraw());
+      HV.ro = new ResizeObserver(() => {
+        hiveDraw();
+        const oh = HV.root?.querySelector('.hv-org');
+        if (oh && !oh.hidden) _drawOrgLines(oh);
+      });
       HV.ro.observe(HV.root);
     }
     HV.args = { snap, replayIdx: opts.replayIdx ?? null, posts: opts.posts || snap.posts || [], hooks };
@@ -1651,9 +3232,20 @@
     spriteTag,
     paintSprites,
     computeReplayState,
+    computeWorldLayout,
+    computeL2HexCells,
+    setSemanticView,
+    setLayerToggles: (opts = {}) => {
+      if (opts.relations != null) HV.showRelations = Boolean(opts.relations);
+      if (opts.deps != null) HV.showDeps = Boolean(opts.deps);
+      if (opts.mentions != null) HV.showMentions = Boolean(opts.mentions);
+      hiveDraw();
+    },
+    getSemanticView: () => ({ level: HV.level, focusClusterId: HV.focusClusterId, focusTeamId: HV.focusTeamId, selClusterId: HV.selClusterId }),
     renderOverview,
     renderMembers,
     map,
+    setInspectTab: (tab) => { HV.inspect.tab = tab; hiveDraw(); },
     selectMember: (aid) => { uiState.selectedAgentId = aid; },
   };
 })();

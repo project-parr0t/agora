@@ -182,10 +182,36 @@ def compile_agent_prompt(
 
     l1 = "\n\n".join(l1_parts)
 
-    # L2: Role overlay
+    # L2: Role overlay (contract-based in expert_system preset)
     role = str(agent["role"] or "worker").lower()
-    l2_body = ROLE_OVERLAYS.get(role, f"Role: {agent['role']}. Follow your brief and effective permissions.")
-    l2 = f"## [L2: Role Overlay]\n{l2_body}"
+    if str(session["preset"] or "").lower() == "expert_system":
+        is_pc = False
+        try:
+            ra = conn.execute(
+                "SELECT role, is_player_coach, title FROM role_assignments WHERE session_id = ? AND agent_id = ?",
+                (session["session_id"], agent_id),
+            ).fetchone()
+            if ra:
+                if ra["role"]:
+                    role = str(ra["role"]).lower()
+                is_pc = bool(int(ra["is_player_coach"] or 0))
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+        write_rule = "Authorized to edit assigned code/files." if eff["workspace_write"] else "Read-only by default; delegate edits to coding specialists."
+        pc_note = " (Player-Coach coding exception enabled)" if is_pc else ""
+        l2 = (
+            f"## [L2: Role Contract — Expert System ({role}{pc_note})]\n"
+            f"{ROLE_OVERLAYS.get(role, f'Role: {role}. Execute assigned corporate contract cleanly.')}\n"
+            "- Input Contract: accept only work items with satisfied dependencies and active lease.\n"
+            f"- Owned Deliverables: submit artifacts linked to work_id via agora_expert_artifact_submit. {write_rule}\n"
+            "- Forbidden Actions: no self-approval on reviews/gates; no bypassing #team/#cluster board isolation.\n"
+            "- Verification Hand-off: route completed artifacts to an independent reviewer/verifier.\n"
+            "- Exception-Only CEO Escalation: raise agora_expert_decision_escalate ONLY for ambiguous policy/budget/scope trade-offs."
+        )
+    else:
+        l2_body = ROLE_OVERLAYS.get(role, f"Role: {agent['role']}. Follow your brief and effective permissions.")
+        l2 = f"## [L2: Role Overlay]\n{l2_body}"
 
     # L3: Assignment & Provider Capability Profile
     caps = provider_capabilities or {
@@ -195,6 +221,22 @@ def compile_agent_prompt(
         "supports_vision": agent["provider_id"] in ("agy-native", "opencodex"),
     }
     cap_line = ", ".join(f"{k}={v}" for k, v in sorted(caps.items()))
+    work_summary = ""
+    if str(session["preset"] or "").lower() == "expert_system":
+        try:
+            from .hive_db import utc_now
+            leased = conn.execute(
+                "SELECT w.work_id, w.title, w.status FROM task_leases l "
+                "JOIN work_items w ON w.work_id = l.work_id "
+                "WHERE l.session_id = ? AND l.agent_id = ? AND l.status = 'active' AND l.expires_at > ? "
+                "ORDER BY l.leased_at DESC LIMIT 5",
+                (session["session_id"], agent_id, utc_now()),
+            ).fetchall()
+            if leased:
+                work_summary = "\nActive Leased Work: " + "; ".join(f"{r['work_id']} ({r['title']}, {r['status']})" for r in leased)
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
     l3 = (
         "## [L3: Assignment & Runtime Capabilities]\n"
         f"Goal: {session['goal'] or session['title']}\n"
@@ -202,6 +244,7 @@ def compile_agent_prompt(
         f"Provider Capabilities: {cap_line}\n"
         f"Effort: {agent['effort']}\n"
         f"Brief: {agent['brief'] or 'Await specific task assignment on the Agora board.'}"
+        + work_summary
     )
 
     compiled = "\n\n".join((l0, l1, l2, l3))

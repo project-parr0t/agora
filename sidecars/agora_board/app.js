@@ -377,6 +377,20 @@
       if (res.ok) toast(`Voted ${vote} on ${clusterId}.`);
       await pollNow(true);
     },
+    async onResolveDecision(decisionId, resolution) {
+      if (!decisionId) return;
+      const res = await callAction('agora_app_manage_entity', {
+        action: 'resolve_decision',
+        payload: {
+          decision_id: decisionId,
+          resolution,
+          resolved_by: 'ceo_user',
+          rationale: `Resolved via Agora UI (${resolution})`,
+        },
+      });
+      if (res.ok) toast(`Decision ${decisionId}: ${resolution}.`);
+      await pollNow(true);
+    },
     async onManagePermission(payload) {
       const res = await callAction('agora_app_manage_entity', { action: 'manage_permissions', payload });
       if (res.ok) toast('Permissions updated.');
@@ -419,6 +433,9 @@
     },
     onJumpSeq(seq) {
       goToPost(seq);
+    },
+    onSelectTab(tab) {
+      selectTab(tab, false);
     },
   };
 

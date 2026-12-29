@@ -159,6 +159,22 @@ class TestMcpProtocolAndHooks(unittest.TestCase):
         )
         self.assertEqual(d10["decision"], "allow")
 
+        # 11. CEO decision resolution requires explicit user confirmation (force_ask).
+        d11 = self._run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "agora_expert_decision_resolve", "args": {"decision_id": "dec_1", "resolution": "approved"}},
+            }
+        )
+        self.assertEqual(d11["decision"], "force_ask")
+        d12 = self._run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "call_mcp_tool", "args": {"ToolName": "mcp__agora__agora_expert_decision_resolve", "Arguments": {}}},
+            }
+        )
+        self.assertEqual(d12["decision"], "force_ask")
+
 
 if __name__ == "__main__":
     unittest.main()

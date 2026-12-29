@@ -13,7 +13,7 @@ from typing import Any, Iterator
 
 sys.dont_write_bytecode = True
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS hive_meta (
@@ -319,6 +319,124 @@ CREATE TABLE IF NOT EXISTS events (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS role_assignments (
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    department_cluster_id TEXT,
+    team_id TEXT,
+    is_player_coach INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
+    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS work_items (
+    work_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    cluster_id TEXT,
+    team_id TEXT,
+    owner_agent_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    acceptance_criteria TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 2,
+    status TEXT NOT NULL DEFAULT 'ready',
+    requires_ceo INTEGER NOT NULL DEFAULT 0,
+    estimated_tokens INTEGER NOT NULL DEFAULT 0,
+    actual_tokens INTEGER NOT NULL DEFAULT 0,
+    current_artifact_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS work_dependencies (
+    session_id TEXT NOT NULL,
+    work_id TEXT NOT NULL,
+    depends_on_work_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, work_id, depends_on_work_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
+    FOREIGN KEY (work_id) REFERENCES work_items(work_id) ON DELETE CASCADE,
+    FOREIGN KEY (depends_on_work_id) REFERENCES work_items(work_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS task_leases (
+    lease_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    work_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    leased_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    released_at TEXT,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
+    FOREIGN KEY (work_id) REFERENCES work_items(work_id) ON DELETE CASCADE,
+    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    work_id TEXT NOT NULL,
+    cluster_id TEXT,
+    author_agent_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    artifact_kind TEXT NOT NULL DEFAULT 'deliverable',
+    ref_path TEXT NOT NULL DEFAULT '',
+    revision TEXT NOT NULL DEFAULT 'r1',
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
+    FOREIGN KEY (work_id) REFERENCES work_items(work_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS reviews (
+    review_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    work_id TEXT NOT NULL,
+    artifact_id TEXT,
+    reviewer_agent_id TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
+    FOREIGN KEY (work_id) REFERENCES work_items(work_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    decision_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    work_id TEXT,
+    cluster_id TEXT,
+    raised_by_agent_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    options_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'pending_ceo',
+    resolution TEXT NOT NULL DEFAULT '',
+    resolved_by TEXT NOT NULL DEFAULT '',
+    rationale TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS budget_allocations (
+    allocation_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    scope_kind TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    token_limit INTEGER NOT NULL DEFAULT 0,
+    max_concurrency INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    UNIQUE(session_id, scope_kind, scope_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_posts_session_seq ON posts(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_mentions_target_status ON mentions(target_agent_id, status);
 CREATE INDEX IF NOT EXISTS idx_agents_session ON agents(session_id, status);
@@ -326,6 +444,11 @@ CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, event_se
 CREATE INDEX IF NOT EXISTS idx_findings_session_target ON findings(session_id, target_cluster_id, status);
 CREATE INDEX IF NOT EXISTS idx_quality_gates_session_cluster ON quality_gates(session_id, cluster_id);
 CREATE INDEX IF NOT EXISTS idx_claims_session_cluster ON claims(session_id, cluster_id, status);
+CREATE INDEX IF NOT EXISTS idx_work_items_session_status ON work_items(session_id, status, cluster_id);
+CREATE INDEX IF NOT EXISTS idx_task_leases_work_status ON task_leases(work_id, status);
+CREATE INDEX IF NOT EXISTS idx_decisions_session_status ON decisions(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_artifacts_session_work ON artifacts(session_id, work_id);
+CREATE INDEX IF NOT EXISTS idx_reviews_session_work ON reviews(session_id, work_id);
 """
 
 DEFAULT_PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
@@ -468,6 +591,21 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     if "model_verified" not in pr_cols:
         # Legacy rows lack verification proof; default conservatively to 0 (unverified).
         conn.execute("ALTER TABLE provider_runs ADD COLUMN model_verified INTEGER NOT NULL DEFAULT 0")
+
+    wi_cols = _table_columns(conn, "work_items")
+    if "current_artifact_id" not in wi_cols:
+        conn.execute("ALTER TABLE work_items ADD COLUMN current_artifact_id TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            """
+            UPDATE work_items
+            SET current_artifact_id = COALESCE((
+                SELECT a.artifact_id FROM artifacts a
+                WHERE a.session_id = work_items.session_id AND a.work_id = work_items.work_id
+                ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1
+            ), '')
+            WHERE current_artifact_id = ''
+            """
+        )
 
     conn.execute(
         """

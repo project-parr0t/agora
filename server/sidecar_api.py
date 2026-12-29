@@ -27,7 +27,7 @@ _PLUGIN_ROOT = _SERVER_DIR.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from server.hive_db import connect_db, get_default_data_dir  # noqa: E402
+from server.hive_db import connect_db, get_default_data_dir, utc_now  # noqa: E402
 from server.mcp_server import AgoraService  # noqa: E402
 
 
@@ -63,32 +63,53 @@ def _compute_db_fingerprint(
         int(since_event_seq or 0),
         view_as_agent_id,
     ]
-    scalar_queries = (
-        "SELECT COALESCE(MAX(event_seq), 0), COUNT(*) FROM events",
-        "SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM posts",
-        "SELECT COUNT(*), COALESCE(MAX(mention_id), 0), SUM(CASE WHEN status='unread' THEN 1 ELSE 0 END) FROM mentions",
-        "SELECT COALESCE(GROUP_CONCAT(key || '=' || value, '|'), '') FROM (SELECT key, value FROM hive_meta ORDER BY key)",
-        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM sessions",
-        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM clusters",
-        "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(GROUP_CONCAT(source_cluster_id || ':' || target_cluster_id || ':' || relation, '|'), '') FROM (SELECT source_cluster_id, target_cluster_id, relation, updated_at FROM cluster_relations ORDER BY source_cluster_id, target_cluster_id)",
-        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM teams",
-        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM agents",
-        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM findings",
-        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM quality_gates",
-        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM claims",
-        "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM elimination_votes",
-        "SELECT COUNT(*), COALESCE(MAX(audit_id), 0) FROM permission_audit_log",
-        "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM provider_runs",
-        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM provider_configs",
-        "SELECT COUNT(*), COALESCE(MAX(resolved_at), ''), COALESCE(MAX(created_at), '') FROM hive_reset_requests",
-        "SELECT COUNT(*), COALESCE(MAX(revoked_at), ''), COALESCE(MAX(consumed_at), ''), COALESCE(MAX(granted_at), '') FROM hive_reset_grants",
+    now_iso = utc_now()
+    scalar_queries: tuple[tuple[str, tuple[Any, ...]], ...] = (
+        ("SELECT COALESCE(MAX(event_seq), 0), COUNT(*) FROM events", ()),
+        ("SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM posts", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(mention_id), 0), SUM(CASE WHEN status='unread' THEN 1 ELSE 0 END) FROM mentions", ()),
+        ("SELECT COALESCE(GROUP_CONCAT(key || '=' || value, '|'), '') FROM (SELECT key, value FROM hive_meta ORDER BY key)", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM sessions", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM clusters", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(GROUP_CONCAT(source_cluster_id || ':' || target_cluster_id || ':' || relation, '|'), '') FROM (SELECT source_cluster_id, target_cluster_id, relation, updated_at FROM cluster_relations ORDER BY source_cluster_id, target_cluster_id)", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM teams", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM agents", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM findings", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM quality_gates", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM claims", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM elimination_votes", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM role_assignments", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM work_items", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM work_dependencies", ()),
+        (
+            "SELECT COUNT(*), COALESCE(MAX(leased_at), ''), COALESCE(MAX(released_at), ''), "
+            "COALESCE(MAX(expires_at), ''), COALESCE(MIN(CASE WHEN status='active' THEN expires_at END), ''), "
+            "COALESCE(SUM(CASE WHEN status='active' AND expires_at > ? THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN status='active' AND expires_at <= ? THEN 1 ELSE 0 END), 0) "
+            "FROM task_leases",
+            (now_iso, now_iso),
+        ),
+        (
+            "SELECT COALESCE(GROUP_CONCAT(lease_id || ':' || expires_at, '|'), '') "
+            "FROM (SELECT lease_id, expires_at FROM task_leases WHERE status = 'active' ORDER BY lease_id)",
+            (),
+        ),
+        ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM artifacts", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM reviews", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(resolved_at), ''), COALESCE(MAX(created_at), '') FROM decisions", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM budget_allocations", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(audit_id), 0) FROM permission_audit_log", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM provider_runs", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM provider_configs", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(resolved_at), ''), COALESCE(MAX(created_at), '') FROM hive_reset_requests", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(revoked_at), ''), COALESCE(MAX(consumed_at), ''), COALESCE(MAX(granted_at), '') FROM hive_reset_grants", ()),
     )
     dv = conn.execute("PRAGMA data_version").fetchone()
     if dv:
         parts.append(int(dv[0]))
-    for sql in scalar_queries:
+    for sql, qparams in scalar_queries:
         try:
-            row = conn.execute(sql).fetchone()
+            row = conn.execute(sql, qparams).fetchone()
             parts.extend(row if row else ())
         except sqlite3.OperationalError as exc:
             if "no such table" in str(exc).lower():

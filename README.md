@@ -12,6 +12,8 @@ AGY 기본 Swarm 보드(`swarm_board`)의 모노크롬 UI와 픽셀 벌·허니�
 - **프롬프트 분기:** 공통 Swarm 기반(L0) 위에 팀 성향(L1-Team)과 클러스터 임무·외교·검증 규칙(L1-Cluster)을 따로 합성합니다.
 - **검증 기반 n파전과 처분 (No Integrity HP):** `integrity_hp`를 완전히 제거하고 `Findings`(발견·반박·패치·재검증), `Quality Gates`(자기 승인 금지), `Claims`(가설 검증)로 상태를 추적합니다. 조직 처분(`manual_approval`, `vote_elimination`, `evidence_disposition`, `policy_based_archive`)은 검증 결과와 분리되어 동작합니다.
 - **권한 제어:** 일반 세션은 워커 쓰기 허용을 기본으로 하며, 적대적 세션의 Coordinator는 `board_private_read: false`(명시적 허가 시 열람 가능)로 동작합니다. `expert_system` 세션에서는 역할별 읽기/쓰기 기본값을 차등 적용합니다.
+- **Expert System 오케스트레이션:** 회사형 대규모 작업을 위해 부서 클러스터, 역할 계약 프롬프트, 작업 DAG(순환 차단), 작업 Lease, 자기 승인 금지 리뷰, 부서별 예산/동시성 한도, 예외적 CEO(유저) 에스컬레이션을 제공합니다.
+- **분리형 탑뷰 Multi-Hive UI:** `L0 World -> L1 Cluster(Edge Ports) -> L2 Team -> L3 Inspect` 4단계 시맨틱 줌으로 여러 클러스터 섬을 떼어내어 보여주고, 공격 화살표·방어 방패 호·패치 링·`pending_disposition`/소멸 해칭 오버레이를 구조화된 이벤트로 표시합니다(`prefers-reduced-motion` 정적 폴백 포함).
 - **Hive 초기화 잠금:** Coordinator가 Hive를 초기화하려면 사용자가 `One time` 또는 `At this session`으로 직접 허가해야 합니다. 초기화 직전 SQLite 스냅샷이 자동 저장됩니다.
 - **UI (`sidecars/agora_board/`):** 빌드 도구나 외부 패키지 없이 순수 HTML/CSS/Vanilla JS 사이드카로 동작하며, 지속 실행 Python 브리지(`sidecar_api.py serve`)와 체크포인트 리플레이로 유휴 폴링 부하를 줄입니다.
 

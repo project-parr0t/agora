@@ -34,6 +34,19 @@ DEFAULT_PERMISSIONS: dict[str, Any] = {
 
 BUILTIN_PERMISSION_KEYS = frozenset(k for k in DEFAULT_PERMISSIONS if k != "custom")
 
+EXPERT_NON_CODING_ROLES = frozenset(
+    {
+        "reviewer",
+        "verifier",
+        "arbiter",
+        "researcher",
+        "monitor",
+        "coordinator",
+        "cluster_lead",
+        "team_lead",
+    }
+)
+
 IMMUTABLE_DENIED_TARGETS: tuple[str, ...] = (
     "agora.sqlite3",
     "agora.sqlite3-wal",
@@ -102,6 +115,29 @@ def resolve_effective_permissions(conn: sqlite3.Connection, agent_id: str) -> di
     ).fetchone()
 
     role_lower = str(row["role"] or "worker").strip().lower()
+    if srow and str(srow["preset"] or "").strip().lower() == "expert_system":
+        is_player_coach = False
+        try:
+            ra_row = conn.execute(
+                "SELECT role, is_player_coach FROM role_assignments WHERE session_id = ? AND agent_id = ?",
+                (row["session_id"], agent_id),
+            ).fetchone()
+            if ra_row:
+                if ra_row["role"]:
+                    role_lower = str(ra_row["role"]).strip().lower()
+                is_player_coach = bool(int(ra_row["is_player_coach"] or 0))
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+        if role_lower in EXPERT_NON_CODING_ROLES and not is_player_coach:
+            effective["workspace_write"] = False
+            sources["workspace_write"] = f"expert_role_default:{role_lower}"
+        else:
+            effective["workspace_write"] = True
+            sources["workspace_write"] = (
+                f"expert_player_coach:{role_lower}" if is_player_coach else f"expert_role_default:{role_lower}"
+            )
+
     if role_lower == "coordinator":
         if srow and int(srow["allow_adversarial"]):
             # In adversarial/annihilation sessions, Coordinator relays via #public and
