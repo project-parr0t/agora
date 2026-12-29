@@ -101,7 +101,7 @@ from server.permissions import (  # noqa: E402
 )
 from server.prompt_compiler import compile_agent_prompt  # noqa: E402
 from server.providers.base import ProviderUnavailableError  # noqa: E402
-from server.providers.registry import ProviderRegistry  # noqa: E402
+from server.providers.registry import AutonomousSessionRunner, ProviderRegistry  # noqa: E402
 from server.topology import (  # noqa: E402
     authorize_channel_access,
     can_agent_view_channel,
@@ -153,6 +153,7 @@ class AgoraService:
         init_db(self.db_path)
         self.registry = registry or ProviderRegistry()
         self._lock = threading.RLock()
+        self._autonomous_runners: dict[str, AutonomousSessionRunner] = {}
 
     def _conn(self) -> sqlite3.Connection:
         return connect_db(self.db_path)
@@ -916,9 +917,46 @@ class AgoraService:
                         "task_prompt": {"type": "string"},
                         "channel": {"type": "string", "default": "#public"},
                         "auto_post": {"type": "boolean", "default": True},
+                        "enable_board_tools": {"type": "boolean", "default": True},
                     },
                     ["session_id", "agent_ids"],
                 ),
+            },
+            {
+                "name": "agora_autonomous_start",
+                "description": (
+                    "Start the built-in event-driven asynchronous autonomous runner for external agents "
+                    "(zero rounds, zero coordinator directives, unlimited turns/runtime by default). "
+                    "NEVER invent max_total_turns or max_runtime_sec unless the user explicitly requested a cap."
+                ),
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "max_concurrent": {"type": "integer", "default": 8},
+                        "max_total_turns": {
+                            "type": "integer",
+                            "default": 0,
+                            "description": "Omit or 0 = unlimited until conclusion or explicit stop. Only set >0 if user asked.",
+                        },
+                        "max_runtime_sec": {
+                            "type": "number",
+                            "default": 0,
+                            "description": "Omit or 0 = unlimited until conclusion or explicit stop. Only set >0 if user asked.",
+                        },
+                        "idle_nudge_sec": {"type": "number", "default": 10},
+                    },
+                    ["session_id"],
+                ),
+            },
+            {
+                "name": "agora_autonomous_status",
+                "description": "Inspect live status of a session's built-in autonomous runner.",
+                "inputSchema": _schema({"session_id": {"type": "string"}}, ["session_id"]),
+            },
+            {
+                "name": "agora_autonomous_stop",
+                "description": "Stop a session's built-in autonomous runner cleanly.",
+                "inputSchema": _schema({"session_id": {"type": "string"}}, ["session_id"]),
             },
             {
                 "name": "agora_finding_submit",
@@ -1384,8 +1422,13 @@ class AgoraService:
                     if str(self.data_dir) == default_info["data_dir"]
                     else False,
                 }
+                lines = [f"Probed {len(statuses)} providers; {bundle['active_count']} active model(s)."]
+                for st in statuses:
+                    avail = [str(m.get("model_id")) for m in (st.get("models") or []) if m.get("available")]
+                    mtxt = ", ".join(avail) if avail else (st.get("detail") or "none")
+                    lines.append(f"- {st['provider_id']} (status={st['status']}, enabled={st['enabled']}): {mtxt}")
                 return _tool_result(
-                    f"Probed {len(statuses)} providers; {bundle['active_count']} active model(s).",
+                    "\n".join(lines),
                     {"providers": statuses, "storage": storage_info, **bundle},
                 )
             finally:
@@ -1399,10 +1442,15 @@ class AgoraService:
                     available_only=bool(p.get("available_only", True)),
                     refresh=bool(p.get("refresh", False)),
                 )
-                return _tool_result(
-                    f"{bundle['active_count']} model(s) currently active; {len(bundle['unavailable_providers'])} provider(s) unavailable.",
-                    bundle,
-                )
+                by_pid: dict[str, list[str]] = {}
+                for m in bundle.get("active_models") or []:
+                    by_pid.setdefault(str(m.get("provider_id") or "?"), []).append(str(m.get("model_id") or "?"))
+                lines = [f"{bundle['active_count']} model(s) currently active; {len(bundle['unavailable_providers'])} provider(s) unavailable."]
+                for pid, mids in sorted(by_pid.items()):
+                    lines.append(f"- {pid}: {', '.join(mids)}")
+                for up in bundle.get("unavailable_providers") or []:
+                    lines.append(f"- UNAVAILABLE {up['provider_id']} ({up['status']}): {up.get('reason') or ''}")
+                return _tool_result("\n".join(lines), bundle)
             finally:
                 conn.close()
 
@@ -1650,8 +1698,20 @@ class AgoraService:
                     if st.get("enabled") and st.get("status") == "connected":
                         active_models.extend([m for m in st.get("models") or [] if m.get("available")])
                 elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+                summary_lines = [
+                    f"Bootstrapped Agora session {sid} (preset={sdict['preset']}, {len(created_clusters)} clusters, "
+                    f"{len(created_teams)} teams, {len(created_agents)} agents, {len(created_relations)} relations, "
+                    f"opening_post_seq={opening_post_seq}) in {elapsed_ms} ms."
+                ]
+                if created_clusters:
+                    summary_lines.append("Clusters: " + ", ".join(f"{c['cluster_id']} ({c['name']})" for c in created_clusters))
+                for ca in created_agents:
+                    ag = ca.get("agent") or ca
+                    summary_lines.append(
+                        f"- {ag.get('agent_id')} | cluster={ag.get('cluster_id') or '-'} | role={ag.get('role')} | {ag.get('provider_id')}:{ag.get('model_id')}"
+                    )
                 return _tool_result(
-                    f"Bootstrapped Agora session {sid} ({len(created_clusters)} clusters, {len(created_teams)} teams, {len(created_agents)} agents, {len(created_relations)} relations) in {elapsed_ms} ms.",
+                    "\n".join(summary_lines),
                     {
                         "session": sdict,
                         "clusters": created_clusters,
@@ -1784,11 +1844,19 @@ class AgoraService:
                     (summary, now, now, sid),
                 )
                 mark_dogfight_stopped(conn, sid)
+                runner = self._autonomous_runners.pop(sid, None)
+                if runner is not None:
+                    runner.stop()
                 conv = self._default_conversation_id(str(p.get("conversation_id") or ""))
                 revoked = revoke_session_grants(conn, conv, actor="session_close")
                 append_event(conn, sid, "session_closed", {"session_id": sid, "summary": summary})
+                close_lines = [
+                    f"Session {sid} closed. {len(agy_handles)} AGY handle(s) to stop; {len(ext_ids)} external agent(s) stopped; reset grant revoked={revoked['revoked_count']}.",
+                    f"agy_handles_to_kill: {', '.join(agy_handles) if agy_handles else 'none'}",
+                    f"external_agent_ids_stopped: {', '.join(ext_ids) if ext_ids else 'none'}",
+                ]
                 return _tool_result(
-                    f"Session {sid} closed. {len(agy_handles)} AGY handle(s) to stop; reset grant revoked={revoked['revoked_count']}.",
+                    "\n".join(close_lines),
                     {
                         "session_id": sid,
                         "status": "closed",
@@ -1845,6 +1913,9 @@ class AgoraService:
                     conn.execute("UPDATE teams SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
                     conn.execute("UPDATE agents SET status = 'idle', tokens_used = 0, updated_at = ? WHERE session_id = ?", (now, sid))
                     conn.execute("UPDATE sessions SET tokens_used = 0, status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
+                    runner = self._autonomous_runners.pop(sid, None)
+                    if runner is not None:
+                        runner.stop()
                     reset_dogfight_state(conn, sid)
                 append_event(conn, sid, "session_cleared", {"session_id": sid, "scope": scope, "snapshot_path": snap_path, "reason": str(p.get("reason") or "")})
                 return _tool_result(
@@ -2089,7 +2160,7 @@ class AgoraService:
             try:
                 compiled = compile_agent_prompt(conn, str(p["agent_id"]))
                 return _tool_result(
-                    f"Compiled {compiled['topology_kind']} prompt for {compiled['agent_id']} (sha256={compiled['sha256'][:12]}).",
+                    f"Compiled {compiled['topology_kind']} prompt for {compiled['agent_id']} (sha256={compiled['sha256'][:12]}).\n\n{compiled['compiled_prompt']}",
                     compiled,
                 )
             finally:
@@ -2177,10 +2248,26 @@ class AgoraService:
             conn = self._conn()
             try:
                 res = verify_dogfight(conn, str(p["session_id"]))
-                return _tool_result(
-                    f"Dogfight verification: {res['status']} ({res['active_factions']}/{res['total_factions']} factions, {res['active_fighters']} standing).",
-                    res,
-                )
+                lines = [
+                    f"Dogfight verification: {res['status']} (terminal={res['terminal']}, "
+                    f"factions={res['active_factions']}/{res['total_factions']}, standing={res['active_fighters']}/{res['total_fighters']})."
+                ]
+                if res.get("victor"):
+                    v = res["victor"]
+                    lines.append(f"Victor: {v.get('name')} ({v.get('cluster_id')})")
+                if res.get("proposal_seq") is not None:
+                    lines.append(f"Proposal seq: #{res['proposal_seq']}")
+                for f in res.get("factions") or []:
+                    standing_ids = [x["agent_id"] for x in (f.get("fighters") or []) if x.get("combat_status") == "active"]
+                    surr_ids = [x["agent_id"] for x in (f.get("fighters") or []) if x.get("combat_status") != "active"]
+                    lines.append(
+                        f"- {f['cluster_id']} ({f['name']}): {f['combat_status']} {f['standing']}/{f['roster_size']} "
+                        f"standing=[{', '.join(standing_ids)}]"
+                        + (f" surrendered=[{', '.join(surr_ids)}]" if surr_ids else "")
+                    )
+                if res.get("agreements"):
+                    lines.append("Agreements: " + ", ".join(f"#{k}=[{', '.join(v)}]" for k, v in res["agreements"].items()))
+                return _tool_result("\n".join(lines), res)
             finally:
                 conn.close()
 
@@ -2223,8 +2310,22 @@ class AgoraService:
                 if p.get("ack_agent_id"):
                     max_seq = posts[-1]["seq"] if posts else since
                     acked = mark_mentions_acknowledged(conn, sid, str(p["ack_agent_id"]), max_seq)
+                summary_lines = [f"Read {len(posts)} post(s) (acked={acked})."]
+                total_len = 0
+                for pd in posts:
+                    cobj = pd.get("combat") if isinstance(pd.get("combat"), dict) else {}
+                    ctag = ""
+                    if cobj.get("action"):
+                        tgt = cobj.get("target_agent_id") or cobj.get("target_cluster_id") or ""
+                        ctag = f" [combat={cobj['action']}" + (f"->{tgt}" if tgt else "") + "]"
+                    line = f"#{pd['seq']} [{pd['channel']}] {pd.get('author_agent_id') or pd.get('author_display') or 'system'} ({pd.get('post_type')}){ctag}: {pd.get('body') or ''}"
+                    if total_len + len(line) > 12000:
+                        summary_lines.append("... (truncated; pass since_seq to page)")
+                        break
+                    summary_lines.append(line)
+                    total_len += len(line)
                 return _tool_result(
-                    f"Read {len(posts)} post(s) (acked={acked}).",
+                    "\n".join(summary_lines),
                     {"posts": posts, "acked_mentions": acked},
                 )
             finally:
@@ -2234,10 +2335,18 @@ class AgoraService:
             conn = self._conn()
             try:
                 plan = compute_wakeup_plan(conn, str(p["session_id"]))
-                return _tool_result(
-                    f"Wakeup plan: agy={len(plan['agy_native_wakeups'])}, external={len(plan['external_wakeups'])}, slots={plan['available_slots']}.",
-                    plan,
-                )
+                wlines = [
+                    f"Wakeup plan: agy={len(plan['agy_native_wakeups'])}, external={len(plan['external_wakeups'])}, slots={plan['available_slots']}."
+                ]
+                for w in plan.get("agy_native_wakeups") or []:
+                    wlines.append(
+                        f"- AGY {w.get('target_agent_id')} (handle={w.get('runtime_handle') or '-'}, unread={w.get('unread_count')}, channels={w.get('channels')})"
+                    )
+                for w in plan.get("external_wakeups") or []:
+                    wlines.append(
+                        f"- EXT {w.get('target_agent_id')} ({w.get('provider_id')}:{w.get('model_id')}, unread={w.get('unread_count')}, channels={w.get('channels')})"
+                    )
+                return _tool_result("\n".join(wlines), plan)
             finally:
                 conn.close()
 
@@ -2252,18 +2361,83 @@ class AgoraService:
                     receipts_dir=self.receipts_dir,
                     channel=str(p.get("channel") or "#public"),
                     auto_post=bool(p.get("auto_post", True)),
+                    enable_board_tools=bool(p.get("enable_board_tools", True)),
                 )
                 ok_count = sum(1 for r in results if r.get("ok"))
                 budget_err = next((str(r.get("error") or "") for r in results if r.get("budget_exceeded")), "")
                 is_err = ok_count == 0 and bool(budget_err)
-                summary = (
-                    budget_err
-                    if is_err
-                    else f"Dispatched {len(results)} external worker(s): {ok_count} succeeded."
-                )
+                if is_err:
+                    summary = budget_err
+                else:
+                    dlines = [f"Dispatched {len(results)} external worker(s): {ok_count} succeeded."]
+                    for r in results:
+                        acts = r.get("board_actions") or []
+                        atxt = ",".join(f"{a.get('tool')}@{a.get('channel')}#{a.get('seq', a.get('proposal_seq', '?'))}" for a in acts)
+                        dlines.append(
+                            f"- {r.get('agent_id')} ok={r.get('ok')} model={r.get('model_id') or '-'} "
+                            f"post_seq={r.get('post_seq')} actions=[{atxt}]"
+                            + (f" err={r.get('error')}" if r.get("error") else "")
+                        )
+                    summary = "\n".join(dlines)
                 return _tool_result(summary, {"results": results}, is_error=is_err)
             finally:
                 conn.close()
+
+        if name == "agora_autonomous_start":
+            sid = str(p["session_id"])
+            existing = self._autonomous_runners.get(sid)
+            if existing is not None and existing.running:
+                st = existing.status()
+                return _tool_result(
+                    f"Autonomous runner already active for {sid} (turns={st['turns_completed']}, in_flight={st['in_flight']}).",
+                    st,
+                )
+            raw_turns = p.get("max_total_turns")
+            raw_rt = p.get("max_runtime_sec")
+            eff_turns = int(raw_turns) if raw_turns is not None and int(raw_turns) > 0 else None
+            eff_rt = float(raw_rt) if raw_rt is not None and float(raw_rt) > 0 else None
+            runner = AutonomousSessionRunner(
+                self.registry,
+                self.db_path,
+                self.receipts_dir,
+                sid,
+                max_concurrent=int(p.get("max_concurrent") or 8),
+                max_total_turns=eff_turns,
+                max_runtime_sec=eff_rt,
+                idle_nudge_sec=float(p.get("idle_nudge_sec") or 10.0),
+            )
+            self._autonomous_runners[sid] = runner
+            runner.start()
+            st = runner.status()
+            cap_txt = f"max_total_turns={st['max_total_turns'] or 'unlimited'}, max_runtime_sec={st['max_runtime_sec'] or 'unlimited'}"
+            return _tool_result(
+                f"Started autonomous runner for {sid} (max_concurrent={st['max_concurrent']}, {cap_txt}).",
+                st,
+            )
+
+        if name == "agora_autonomous_status":
+            sid = str(p["session_id"])
+            runner = self._autonomous_runners.get(sid)
+            if runner is None:
+                return _tool_result(f"No autonomous runner active for {sid}.", {"session_id": sid, "running": False})
+            st = runner.status()
+            return _tool_result(
+                f"Autonomous runner {sid}: running={st['running']}, turns={st['turns_completed']}, "
+                f"failed={st['turns_failed']}, in_flight={st['in_flight']}, reason={st['stopped_reason'] or '-'}.",
+                st,
+            )
+
+        if name == "agora_autonomous_stop":
+            sid = str(p["session_id"])
+            runner = self._autonomous_runners.pop(sid, None)
+            if runner is None:
+                return _tool_result(f"No autonomous runner active for {sid}.", {"session_id": sid, "stopped": False})
+            runner.stop()
+            st = runner.status()
+            return _tool_result(
+                f"Stopped autonomous runner for {sid} (turns={st['turns_completed']}, reason={st['stopped_reason']}).",
+                {"stopped": True, **st},
+            )
 
         if name == "agora_finding_submit":
             conn = self._conn()

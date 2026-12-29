@@ -451,6 +451,10 @@
       $('df-side-feed')?.querySelectorAll('.df-bcard').forEach((c) => {
         c.classList.toggle('active-blow', Number(c.dataset.seq) === state.dfActiveSeq);
       });
+      if (replay.idx === null && state.tab === 'graph' && state.snap) {
+        const p = seq ? state.msgBySeq.get(Number(seq)) : null;
+        if (p) renderCombatCaption(p, { isLive: true });
+      }
     },
     onDogfightLive() {
       replayLive(true);
@@ -1245,16 +1249,46 @@
       lbl.innerHTML = `<b>${upto}</b> of ${total}` + (current ? ` · #${current.seq} at ${esc(fmtClock(postMs(current)))}` : ' · start');
     }
 
+    renderCombatCaption(current, { isLive: replay.idx === null, allPosts: all });
+  }
+
+  const _DF_LBL = { attack: '⚔ ATTACK', defense: '🛡 DEFENSE', counter: '↺ COUNTER', proposal: '★ PROPOSAL', agreement: '✓ AGREE', surrender: '⚑ SURRENDER', elimination: '✕ OUT', conclusion: '★ CONCLUDED' };
+  function renderCombatCaption(post, { isLive = false, allPosts = null } = {}) {
     const cap = $('replay-caption');
-    if (!current || replay.idx === null) {
+    if (!cap) return;
+    const isDf = String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight';
+    let target = post || null;
+    if (!target && isDf && isLive) {
+      if (state.dfActiveSeq) target = state.msgBySeq.get(Number(state.dfActiveSeq)) || null;
+      const list = allPosts || graphPosts();
+      if (!target) for (let i = list.length - 1; i >= 0; i--) { if ((list[i].channel || '#public') === '#public' && dfInfo(list[i])) { target = list[i]; break; } }
+      if (!target) for (let i = list.length - 1; i >= 0; i--) { if ((list[i].channel || '#public') === '#public') { target = list[i]; break; } }
+    }
+    if (!target || (!isDf && isLive)) {
       cap.classList.add('hidden');
+      cap.classList.remove('df-live-prompt');
+      cap.style.removeProperty('--df-accent');
       cap.innerHTML = '';
       return;
     }
+    const ci = isDf ? dfInfo(target) : null;
+    const srcCid = ci?.srcCluster || (isDf ? state.agentById.get(target.author_agent_id)?.cluster_id || '' : '');
+    const dstCid = ci?.dstCluster || '';
+    const srcName = state.clusterById.get(srcCid)?.name || srcCid || postAuthorLabel(target);
+    const dstName = state.clusterById.get(dstCid)?.name || dstCid || '';
+    const act = ci ? ci.action : String(target.post_type || 'message').toLowerCase();
+    const isKo = ['surrender', 'elimination'].includes(act);
+    const liveBadge = isDf && isLive ? `<span class="df-live-pill"><i class="df-live-dot"></i>LIVE</span>` : '';
+    const actBadge = ci ? `<span class="df-badge ${esc(act)}">${esc(_DF_LBL[act] || act.toUpperCase())}</span>` : '';
+    const routeBadge = ci ? `<span class="df-route-pill">${esc(srcName + (dstName ? ` → ${dstName}` : ''))}</span>` : '';
     cap.classList.remove('hidden');
-    cap.innerHTML = `<div class="msg-head"><span class="msg-who"><span class="msg-author">@${esc(postAuthorLabel(current))}</span>${recipientsHtml(current)}</span>` +
-      `<span class="ts">#${current.seq} · ${esc(fmtClock(postMs(current)))}</span></div>` +
-      `<div class="msg-body md open">${md(current.body)}</div>`;
+    cap.classList.toggle('df-live-prompt', isDf && isLive);
+    if (isDf) cap.style.setProperty('--df-accent', isKo ? 'var(--df-ko)' : dfCol(srcCid));
+    else cap.style.removeProperty('--df-accent');
+    cap.innerHTML =
+      `<div class="msg-head"><span class="msg-who">${liveBadge}${actBadge}${routeBadge}<span class="msg-author">@${esc(postAuthorLabel(target))}</span>${recipientsHtml(target)}</span>` +
+      `<button type="button" class="df-jump" data-seq-ref="${target.seq}" title="Open post in Board">#${target.seq} · ${esc(fmtClock(postMs(target)))} ↗</button></div>` +
+      `<div class="msg-body md open">${md(target.body)}</div>`;
   }
 
   function renderGraph() {

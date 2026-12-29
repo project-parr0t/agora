@@ -595,6 +595,235 @@ class TestDogfightAndParity(unittest.TestCase):
         if not os.environ.get("AGORA_DATA_DIR") and not os.environ.get("PLUGIN_DATA"):
             self.assertEqual(Path(resolved_node), Path(resolve_default_data_dir_info()["data_dir"]))
 
+    def test_mcp_tools_return_full_model_readable_content_text(self):
+        out = self._bootstrap_dogfight("df-readable")
+        boot_txt = self._call(
+            "agora_session_bootstrap",
+            {
+                "session_id": "df-readable-2",
+                "title": "Readable Check",
+                "preset": "dogfight",
+                "skip_model_check": True,
+                "clusters": [
+                    {"cluster_id": "rc-a", "name": "Alpha", "members": [{"agent_id": "ra-1", "display_name": "A1", "role": "vanguard", "provider_id": "agy-native", "model_id": "gemini-helium-high"}]},
+                    {"cluster_id": "rc-b", "name": "Beta", "members": [{"agent_id": "rb-1", "display_name": "B1", "role": "defender", "provider_id": "agy-native", "model_id": "gemini-helium-high"}]},
+                ],
+                "opening_post": "Opening thesis check @all",
+            },
+        )["content"][0]["text"]
+        self.assertIn("ra-1", boot_txt)
+        self.assertIn("rc-a", boot_txt)
+        self.assertIn("gemini-helium-high", boot_txt)
+
+        # Provider / model listings put actual model IDs in content[0].text.
+        probe_txt = self._call("agora_probe_providers", {})["content"][0]["text"]
+        self.assertIn("agy-native", probe_txt)
+        models_txt = self._call("agora_list_models", {"refresh": False})["content"][0]["text"]
+        self.assertIn("agy-native:", models_txt)
+
+        # Prompt compilation includes actual compiled prompt text.
+        prompt_txt = self._call("agora_compile_prompt", {"agent_id": "ra-1"})["content"][0]["text"]
+        self.assertIn("DOGFIGHT L1: Unmediated Brawl Doctrine", prompt_txt)
+        self.assertIn("#cluster:rc-a", prompt_txt)
+
+        # Board read includes post body & combat tag.
+        self._call(
+            "agora_post",
+            {
+                "session_id": "df-readable-2",
+                "channel": "#public",
+                "author_agent_id": "ra-1",
+                "body": "Concrete counterexample body text @agent:rb-1",
+                "combat": {"action": "attack", "target_agent_id": "rb-1"},
+            },
+        )
+        board_txt = self._call("agora_read_board", {"session_id": "df-readable-2", "channel": "#public"})["content"][0]["text"]
+        self.assertIn("Concrete counterexample body text", board_txt)
+        self.assertIn("combat=attack->rb-1", board_txt)
+
+        # Wakeup plan lists agent IDs explicitly.
+        wake_txt = self._call("agora_poll_wakeups", {"session_id": "df-readable-2"})["content"][0]["text"]
+        self.assertIn("rb-1", wake_txt)
+
+        # Verify dogfight lists faction names and standing agent IDs.
+        ver_txt = self._call("agora_verify_dogfight", {"session_id": "df-readable-2"})["content"][0]["text"]
+        self.assertIn("rc-a", ver_txt)
+        self.assertIn("ra-1", ver_txt)
+        self.assertIn("rc-b", ver_txt)
+
+        # Close lists stopped agents explicitly.
+        close_txt = self._call("agora_session_close", {"session_id": "df-readable-2", "summary": "done"})["content"][0]["text"]
+        self.assertIn("agy_handles_to_kill:", close_txt)
+        self.assertIn("external_agent_ids_stopped:", close_txt)
+
+    def test_autonomous_runner_unbounded_default_and_native_board_tools(self):
+        import json
+        import time
+        from server.providers.base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult
+        from server.providers.opencodex_adapter import OpenCodexAdapter
+        from server.providers.registry import AutonomousSessionRunner, ProviderRegistry
+
+        class MockToolExternal(ProviderAdapter):
+            provider_id = "opencodex"
+            display_name = "MockOpenCodex"
+
+            def __init__(self):
+                self.turn_log = []
+
+            def probe(self, config, enabled=True):
+                return ProviderStatus(
+                    provider_id="opencodex",
+                    display_name="MockOpenCodex",
+                    status="connected",
+                    enabled=True,
+                    models=[ModelInfo(provider_id="opencodex", model_id="mock-model", display_name="Mock")],
+                    capabilities={"can_read_workspace": False, "can_edit_workspace": False, "can_run_shell": False, "supports_vision": False},
+                )
+
+            def run_turn(self, **kwargs):
+                extra_exec = kwargs["extra_tool_executor"]
+                up = kwargs["user_prompt"]
+                # Determine agent id from system prompt identity line.
+                sp = kwargs["system_prompt"]
+                is_a = "(@agent:ext-a)" in sp
+                self.turn_log.append((is_a, len(up)))
+                if is_a:
+                    # 1. Verify enemy private room is blocked!
+                    denied = extra_exec("agora_read_board", {"channel": "#cluster:ext-cls-b"})
+                    assert "PERMISSION_DENIED" in denied, denied
+                    # 2. Write private strategy memo in own cluster room.
+                    extra_exec("agora_post", {"channel": "#cluster:ext-cls-a", "body": "Internal memo: hit ext-b thesis."})
+                    # 3. Post structured attack on #public.
+                    extra_exec(
+                        "agora_post",
+                        {
+                            "channel": "#public",
+                            "body": "Direct flaw exposed @agent:ext-b",
+                            "combat": {"action": "attack", "target_agent_id": "ext-b"},
+                        },
+                    )
+                    # Return a tool-artifact string that MUST be suppressed from fallback posting!
+                    return ProviderTurnResult(
+                        ok=True,
+                        provider_id="opencodex",
+                        requested_model="mock-model",
+                        reported_model="mock-model",
+                        text="[completed 3 tool action(s)]",
+                        model_verified=True,
+                    )
+                else:
+                    # ext-b reads public board and concedes voluntarily to conclude the brawl!
+                    res = extra_exec("agora_dogfight_concede", {"reason": "Core premise refuted."})
+                    parsed = json.loads(res)
+                    assert parsed["status"] == "SURRENDER_VICTORY", parsed
+                    return ProviderTurnResult(
+                        ok=True,
+                        provider_id="opencodex",
+                        requested_model="mock-model",
+                        reported_model="mock-model",
+                        text="<tool_call>{\"name\":\"agora_post\"}</tool_call>",
+                        model_verified=True,
+                    )
+
+        mock_oc = MockToolExternal()
+        svc = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[mock_oc]))
+        boot = svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "df-auto",
+                "title": "Auto Brawl",
+                "preset": "dogfight",
+                "skip_model_check": True,
+                "clusters": [
+                    {"cluster_id": "ext-cls-a", "name": "A", "members": [{"agent_id": "ext-a", "display_name": "A", "role": "vanguard", "provider_id": "opencodex", "model_id": "mock-model"}]},
+                    {"cluster_id": "ext-cls-b", "name": "B", "members": [{"agent_id": "ext-b", "display_name": "B", "role": "defender", "provider_id": "opencodex", "model_id": "mock-model"}]},
+                ],
+                "opening_post": "Fight @agent:ext-a",
+            },
+        )
+        self.assertFalse(boot["isError"], boot["content"][0]["text"])
+
+        start_res = svc.call_tool("agora_autonomous_start", {"session_id": "df-auto", "max_concurrent": 2, "idle_nudge_sec": 2})
+        self.assertFalse(start_res["isError"], start_res["content"][0]["text"])
+        st0 = start_res["structuredContent"]
+        self.assertIsNone(st0["max_total_turns"], "Autonomous runner must default to unlimited turns")
+        self.assertIsNone(st0["max_runtime_sec"], "Autonomous runner must default to unlimited runtime")
+
+        deadline = time.monotonic() + 8.0
+        final_st = None
+        while time.monotonic() < deadline:
+            cur = svc.call_tool("agora_autonomous_status", {"session_id": "df-auto"})["structuredContent"]
+            if not cur["running"]:
+                final_st = cur
+                break
+            time.sleep(0.15)
+        self.assertIsNotNone(final_st, "Autonomous runner should stop automatically upon SURRENDER_VICTORY")
+        self.assertEqual(final_st["stopped_reason"], "SURRENDER_VICTORY")
+
+        # Verify no raw tool artifact leaked onto the board and private room memo exists!
+        board = svc.call_tool("agora_read_board", {"session_id": "df-auto", "viewer_kind": "user"})["structuredContent"]["posts"]
+        bodies = [str(p["body"]) for p in board]
+        self.assertTrue(any("Internal memo: hit ext-b thesis." in b for b in bodies))
+        self.assertFalse(any("[completed 3 tool action(s)]" in b for b in bodies))
+        self.assertFalse(any("<tool_call>" in b for b in bodies))
+
+    def test_opencodex_stateless_tool_loop_and_chat_fallback(self):
+        import json
+        from server.providers.opencodex_adapter import OpenCodexAdapter
+
+        calls_seen = []
+
+        def fake_http(method, url, body=None, timeout=5.0):
+            calls_seen.append((url, body))
+            if url.endswith("/v1/responses"):
+                inp = (body or {}).get("input") or []
+                assert "previous_response_id" not in (body or {}), "Must be stateless full-history loop"
+                if len(inp) == 1:
+                    return 200, {
+                        "id": "r1",
+                        "model": "gpt-6.3-astra",
+                        "output": [{"type": "function_call", "call_id": "c1", "name": "ping_tool", "arguments": "{\"x\":1}"}],
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                    }
+                # Force fallback to /v1/chat/completions on follow-up HTTP 500
+                return 500, {"error": "follow-up unavailable"}
+            if url.endswith("/v1/chat/completions"):
+                return 200, {
+                    "model": "gpt-6.3-astra",
+                    "choices": [{"message": {"content": "Clean reply <tool_call>{}</tool_call>"}}],
+                    "usage": {"prompt_tokens": 8, "completion_tokens": 4},
+                }
+            return 404, {}
+
+        adapter = OpenCodexAdapter()
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=fake_http):
+            res = adapter.run_turn(
+                model_id="gpt-6.3-astra",
+                system_prompt="sys",
+                user_prompt="usr",
+                effort="medium",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name,
+                session_handle="",
+                config={"url": "http://127.0.0.1:10100", "api_mode": "auto"},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                extra_tools=[{"type": "function", "name": "ping_tool", "parameters": {"type": "object", "properties": {}}}],
+                extra_tool_executor=lambda n, a: json.dumps({"pong": a.get("x")}),
+            )
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(res.text, "Clean reply")
+        self.assertEqual(res.input_tokens, 18)
+        self.assertEqual(res.output_tokens, 9)
+        self.assertTrue(any(u.endswith("/v1/chat/completions") for u, _ in calls_seen))
+
+    def test_no_cli_autonomous_run_hack_in_mcp_server(self):
+        mcp_src = (ROOT / "server" / "mcp_server.py").read_text(encoding="utf-8")
+        self.assertNotIn("--autonomous-run", mcp_src)
+        skill_src = (ROOT / "skills" / "agora-dogfight" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("agora_autonomous_start", skill_src)
+        self.assertIn("ZERO rounds", skill_src)
+        self.assertIn("ZERO invented caps", skill_src)
+
 
 if __name__ == "__main__":
     unittest.main()

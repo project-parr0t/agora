@@ -652,7 +652,8 @@
   .pane .hv-shield, .pane .hv-bracket,
   .pane .hv-org *, .pane .hv-org *::before, .pane .hv-org *::after,
   .pane .df-effects * { transition: none !important; animation: none !important; }
-  .pane .df-shot, .pane .df-guard { stroke-dashoffset: 0 !important; opacity: 1 !important; }
+  .pane .df-shot, .pane .df-guard, .pane .df-fx-pill { stroke-dashoffset: 0 !important; opacity: 1 !important; }
+  .pane .df-live-dot { animation: none !important; }
   .pane .df-head { opacity: 1 !important; }
   .pane .df-spark, .pane .df-fragment { display: none !important; }
 }
@@ -670,7 +671,13 @@
 .pane .df-spotlight{display:flex;flex-direction:column;justify-content:center;gap:2px;min-height:46px;padding:6px 10px;border-radius:8px;background:var(--o2-card);border:1px solid var(--o2-border);border-left:3px solid var(--df-accent,var(--o2-muted))}
 .pane .df-sp-top{display:flex;align-items:center;gap:6px;min-width:0;font-size:11.5px}.pane .df-sp-route{font-weight:600;color:var(--o2-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pane .df-sp-ret{all:unset;cursor:pointer;margin-left:auto;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:600;background:var(--sw-fill);color:var(--o2-fg);border:1px solid var(--o2-border);white-space:nowrap;flex:none}.pane .df-sp-ret:hover{background:var(--o2-hover)}
-.pane .df-sp-ex{font-size:11.5px;color:var(--o2-muted);line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pane .df-sp-ex{font-size:11.5px;color:var(--o2-muted);line-height:1.38;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;white-space:normal;overflow:hidden}
+.pane .df-live-pill{display:inline-flex;align-items:center;gap:4px;height:16px;padding:0 6px;border-radius:999px;font-family:var(--sw-mono);font-size:9.5px;font-weight:700;letter-spacing:.04em;color:var(--o2-ok);background:color-mix(in srgb,var(--o2-ok) 15%,transparent);flex:none}
+.pane .df-live-dot{width:6px;height:6px;border-radius:999px;background:var(--o2-ok);animation:df-pulse 1.4s ease-in-out infinite}
+.pane .df-fx-pill{animation:df-pill-pop 220ms cubic-bezier(.22,1,.36,1) forwards}
+.pane .df-fx-pill-bg{fill:var(--o2-card);fill-opacity:1;stroke:var(--df-atk);stroke-width:1.4}.pane .df-fx-pill-bg.defense{stroke:var(--df-def)}.pane .df-fx-pill-bg.counter{stroke:var(--df-cnt)}.pane .df-fx-pill-bg.surrender,.pane .df-fx-pill-bg.elimination{stroke:var(--df-ko)}.pane .df-fx-pill-bg.proposal,.pane .df-fx-pill-bg.agreement,.pane .df-fx-pill-bg.conclusion{stroke:var(--o2-ok)}
+.pane .df-fx-pill-tx{fill:var(--df-atk);font-family:var(--sw-mono);font-size:9.5px;font-weight:700;letter-spacing:.03em;text-anchor:middle;dominant-baseline:central}.pane .df-fx-pill-tx.defense{fill:var(--df-def)}.pane .df-fx-pill-tx.counter{fill:var(--df-cnt)}.pane .df-fx-pill-tx.surrender,.pane .df-fx-pill-tx.elimination{fill:var(--df-ko)}.pane .df-fx-pill-tx.proposal,.pane .df-fx-pill-tx.agreement,.pane .df-fx-pill-tx.conclusion{fill:var(--o2-ok)}
+@keyframes df-pulse{0%,100%{opacity:1}50%{opacity:.35}}@keyframes df-pill-pop{0%{opacity:0}100%{opacity:1}}
 .pane .hv-hive.df-dim,.pane .hv-atk-line.df-dim,.pane .hv-ah.df-dim,.pane .hv-bee.df-dim{opacity:.22}
 .pane .hv-atk-line.df-draw-in{stroke-dasharray:1 1;stroke-dashoffset:1;animation:df-draw 360ms cubic-bezier(.22,1,.36,1) forwards}
 .pane .df-effects{pointer-events:none}

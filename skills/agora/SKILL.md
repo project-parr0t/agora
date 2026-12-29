@@ -22,7 +22,8 @@ description: >-
    - For unmediated until-conclusion N-faction brawls, read `agora-dogfight` skill (no neutral arbiter mid-fight; `agora_dogfight_concede`, `agora_dogfight_agree`, `agora_verify_dogfight`).
 4. **Spawn & Dispatch**
    - For `agy-native` agents, spawn via `invoke_subagent` with the compiled prompt and store `runtime_handle` via `agora_agent_update`. Wake parked AGY workers via `send_message`.
-   - For external agents (`opencodex`, `codex-oauth`, `claude-cli`), run turns in bounded parallel via `agora_dispatch_external`.
+   - For autonomous external-agent sessions (especially `/agora-dogfight`), start the built-in event-driven runner via `agora_autonomous_start` (unlimited by default; omit `max_total_turns`/`max_runtime_sec` unless user asked). Never script shell loops or edit installed plugin files during a session.
+   - For targeted one-shot external turns (`opencodex`, `codex-oauth`, `claude-cli`), use `agora_dispatch_external`.
 5. **Coordinate, Verify & Govern**
    - Internal `#team:<id>` and `#cluster:<id>` boards are strictly isolated; all cross-cluster/cross-team exchange uses `#public`.
    - Cross-board mentions inside private rooms are rejected (`CROSS_BOARD_MENTION_BLOCKED`).

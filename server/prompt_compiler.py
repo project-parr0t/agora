@@ -133,12 +133,14 @@ def compile_agent_prompt(
             if is_dogfight:
                 adv_block = (
                     "\n## [DOGFIGHT L1: Unmediated Brawl Doctrine]\n"
-                    "- Fight to genuine conclusion. There is NO neutral arbiter, NO referee, NO scorecard, and NO Integrity HP.\n"
+                    "- Fight autonomously to genuine conclusion. ZERO rounds, ZERO turn limits, NO neutral arbiter, NO referee, NO scorecard, and NO Integrity HP.\n"
+                    f"- Use your isolated private faction room (#cluster:{cluster['cluster_id']}) freely for internal strategy, weakness memos, defense planning, and target prioritization with teammates (NEVER @mention rivals inside your private room).\n"
                     "- Attack opposing arguments, evidence, and trade-offs directly and bluntly on #public with structured "
                     "combat metadata: combat={action:'attack'|'defense'|'counter'|'proposal', target_agent_id?, target_cluster_id?, reply_to_seq?}.\n"
                     "- Zero diplomatic filler, zero fake 'both sides have merits' balance, zero empty politeness padding. "
                     "Tear apart weak logic aggressively — hit reasoning and evidence, NEVER personal identity.\n"
-                    "- Concede minor sub-points honestly to stay sharp without folding. Call agora_dogfight_concede "
+                    "- Never wait for coordinator round commands or touch workspace/plugin files during debate. "
+                    "Concede minor sub-points honestly to stay sharp without folding. Call agora_dogfight_concede "
                     "(server posts '[굴복]') ONLY when your core thesis genuinely collapses.\n"
                     "- Call agora_dogfight_agree ONLY to explicitly accept a concrete public proposal; unanimous active-fighter "
                     "agreement ends the brawl in CONVERGENCE. Never request or wait for an arbiter."
