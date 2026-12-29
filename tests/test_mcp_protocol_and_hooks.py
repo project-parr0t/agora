@@ -53,8 +53,10 @@ class TestMcpProtocolAndHooks(unittest.TestCase):
         tool_names = {t["name"] for t in tools}
         self.assertIn("agora_open", tool_names)
         self.assertIn("agora_hive_reset", tool_names)
-        app_sync = next(t for t in tools if t["name"] == "agora_app_sync")
-        self.assertEqual(app_sync["_meta"]["ui"]["visibility"], ["app"])
+        app_tools = [t for t in tools if t["name"].startswith("agora_app_")]
+        self.assertGreaterEqual(len(app_tools), 6)
+        for t in app_tools:
+            self.assertEqual(t.get("_meta", {}).get("ui", {}).get("visibility"), ["app"], t["name"])
         contents = lines[2]["result"]["contents"]
         self.assertEqual(contents[0]["mimeType"], "text/html;profile=mcp-app")
         self.assertTrue(lines[3]["result"]["structuredContent"]["hive"]["reset_epoch"] == 1)
@@ -109,6 +111,53 @@ class TestMcpProtocolAndHooks(unittest.TestCase):
             }
         )
         self.assertEqual(d5["decision"], "allow")
+
+        # 6. Malformed toolCall or missing tool name MUST fail closed (deny).
+        d6 = self._run_hook({"hookEventName": "PreToolUse", "toolCall": "not-a-dict"})
+        self.assertEqual(d6["decision"], "deny")
+        d7 = self._run_hook({"hookEventName": "PreToolUse", "toolCall": {"args": {}}})
+        self.assertEqual(d7["decision"], "deny")
+
+        # 7. Namespaced MCP wrapper calling app-only tool MUST be denied.
+        d8 = self._run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "mcp__agora__agora_app_resolve_reset", "args": {"scope": "session"}},
+            }
+        )
+        self.assertEqual(d8["decision"], "deny")
+
+        # 8. Normal model-facing Agora tool is allowed.
+        d9 = self._run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "agora_open", "args": {}},
+            }
+        )
+        self.assertEqual(d9["decision"], "allow")
+
+        # 9. R6-04: Non-string top-level name, non-dict args, and malformed call_mcp_tool MUST deny.
+        for bad_tc in (
+            {"name": 123, "args": {}},
+            {"name": ["agora_open"], "args": {}},
+            {"name": "agora_open", "args": "bad"},
+            {"name": "call_mcp_tool"},
+            {"name": "call_mcp_tool", "args": {}},
+            {"name": "call_mcp_tool", "args": {"ToolName": "   "}},
+            {"name": "call_mcp_tool", "args": {"ToolName": 42}},
+            {"name": "call_mcp_tool", "args": {"ToolName": "agora_open", "Arguments": ["x"]}},
+        ):
+            out = self._run_hook({"hookEventName": "PreToolUse", "toolCall": bad_tc})
+            self.assertEqual(out["decision"], "deny", f"Expected deny for malformed toolCall: {bad_tc}")
+
+        # 10. Normal call_mcp_tool calling a model-facing tool is allowed.
+        d10 = self._run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "call_mcp_tool", "args": {"ToolName": "agora_open", "Arguments": {}}},
+            }
+        )
+        self.assertEqual(d10["decision"], "allow")
 
 
 if __name__ == "__main__":

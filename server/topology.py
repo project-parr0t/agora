@@ -1,4 +1,15 @@
-"""Agora topology engine: mention routing, channel scopes, wakeup planning, and N-way panel check."""
+"""Agora topology & default-deny BoardPolicy engine.
+
+Enforces hierarchical strict board isolation with a single shared #public board:
+- #public: shared external exchange for all cross-cluster/cross-team & adversarial posts
+- #cluster:<id>: strictly private to active members of that cluster (or explicit board_private_read)
+- #team:<id>: strictly private to active members of that team when private_room_enabled=1
+  (Cluster Leads do NOT automatically inherit sub-team room read access)
+- Unknown/invalid channels: DENIED (default-deny)
+
+User God-view (actor_kind='user') sees all valid boards; Coordinator agents in
+adversarial sessions default to board_private_read=False until explicitly granted.
+"""
 from __future__ import annotations
 
 from collections import Counter
@@ -51,13 +62,196 @@ def parse_citations(body: str) -> list[int]:
     return out
 
 
-def _active_agents_in_cluster(conn: sqlite3.Connection, session_id: str, cluster_id: str) -> list[sqlite3.Row]:
+# ---------------------------------------------------------------------------
+# Centralized default-deny BoardPolicy
+# ---------------------------------------------------------------------------
+
+def resolve_channel(conn: sqlite3.Connection, session_id: str, channel: str) -> dict[str, Any]:
+    """Normalize and classify a channel strictly within session_id."""
+    raw = (channel or "").strip()
+    if not raw:
+        raw = "#public"
+    if not raw.startswith("#"):
+        raw = "#" + raw
+    low = raw.lower()
+
+    if low in ("#public", "#main"):
+        return {
+            "kind": "public",
+            "canonical": "#public",
+            "visibility_scope": "public",
+            "public": True,
+            "private": False,
+        }
+    if low == "#arena":
+        # Legacy physical #arena rows remain readable as public; new writes target #public.
+        return {
+            "kind": "public_legacy_arena",
+            "canonical": "#arena",
+            "visibility_scope": "public",
+            "public": True,
+            "private": False,
+        }
+    if low.startswith("#cluster:"):
+        target = raw.split(":", 1)[1].strip()
+        if not target:
+            return {"kind": "invalid", "canonical": raw, "visibility_scope": "invalid", "public": False, "private": True}
+        crow = conn.execute(
+            """
+            SELECT cluster_id, name FROM clusters
+            WHERE session_id = ? AND (cluster_id = ? OR LOWER(name) = LOWER(?))
+            LIMIT 1
+            """,
+            (session_id, target, target),
+        ).fetchone()
+        if not crow:
+            return {"kind": "invalid", "canonical": raw, "visibility_scope": "invalid", "public": False, "private": True}
+        cid = str(crow["cluster_id"])
+        return {
+            "kind": "cluster",
+            "canonical": f"#cluster:{cid}",
+            "cluster_id": cid,
+            "cluster_name": str(crow["name"]),
+            "visibility_scope": f"cluster:{cid}",
+            "public": False,
+            "private": True,
+        }
+    if low.startswith("#team:"):
+        target = raw.split(":", 1)[1].strip()
+        if not target:
+            return {"kind": "invalid", "canonical": raw, "visibility_scope": "invalid", "public": False, "private": True}
+        trow = conn.execute(
+            """
+            SELECT team_id, name, cluster_id, private_room_enabled FROM teams
+            WHERE session_id = ? AND (team_id = ? OR LOWER(name) = LOWER(?))
+            LIMIT 1
+            """,
+            (session_id, target, target),
+        ).fetchone()
+        if not trow:
+            return {"kind": "invalid", "canonical": raw, "visibility_scope": "invalid", "public": False, "private": True}
+        tid = str(trow["team_id"])
+        is_priv = bool(int(trow["private_room_enabled"]))
+        return {
+            "kind": "team",
+            "canonical": f"#team:{tid}",
+            "team_id": tid,
+            "team_name": str(trow["name"]),
+            "cluster_id": str(trow["cluster_id"] or ""),
+            "visibility_scope": f"team:{tid}" if is_priv else "public",
+            "public": not is_priv,
+            "private": is_priv,
+        }
+    return {"kind": "invalid", "canonical": raw, "visibility_scope": "invalid", "public": False, "private": True}
+
+
+def authorize_channel_access(
+    conn: sqlite3.Connection,
+    session_id: str,
+    actor_agent_id: str,
+    actor_kind: str,
+    channel: str,
+    action: str = "read",
+) -> tuple[bool, str, dict[str, Any]]:
+    """Default-deny BoardPolicy check for read and write on any channel."""
+    info = resolve_channel(conn, session_id, channel)
+    kind = info["kind"]
+    act_kind = (actor_kind or "agent").strip().lower()
+
+    if kind == "invalid":
+        return False, f"Unknown or invalid channel '{channel}'.", info
+
+    if act_kind in ("user", "system"):
+        return True, "ok", info
+
+    aid = (actor_agent_id or "").strip()
+    if not aid:
+        return False, "Agent channel access requires a valid agent_id.", info
+
+    arow = conn.execute(
+        "SELECT agent_id, role, cluster_id, team_id, status FROM agents WHERE agent_id = ? AND session_id = ?",
+        (aid, session_id),
+    ).fetchone()
+    if not arow:
+        return False, f"Agent '{aid}' is not registered in session '{session_id}'.", info
+
+    if kind in ("public", "public_legacy_arena"):
+        return True, "ok", info
+
+    from .permissions import resolve_effective_permissions
+
+    eff_perms = resolve_effective_permissions(conn, aid)["effective"]
+    has_priv_read = bool(eff_perms.get("board_private_read", False))
+
+    if kind == "cluster":
+        if str(arow["cluster_id"] or "") == info["cluster_id"]:
+            return True, "ok", info
+        if action == "read" and has_priv_read:
+            return True, "ok_board_private_read", info
+        return (
+            False,
+            f"Agent '{aid}' cannot {action} private cluster board '{info['canonical']}'. Use #public for cross-cluster exchange.",
+            info,
+        )
+
+    if kind == "team":
+        if not info["private"]:
+            return True, "ok", info
+        if str(arow["team_id"] or "") == info["team_id"]:
+            return True, "ok", info
+        if action == "read" and has_priv_read:
+            return True, "ok_board_private_read", info
+        return (
+            False,
+            f"Agent '{aid}' cannot {action} private team board '{info['canonical']}'. Use #cluster or #public for external exchange.",
+            info,
+        )
+
+    return False, f"Access denied to channel '{channel}'.", info
+
+
+def can_agent_view_channel(
+    conn: sqlite3.Connection,
+    session_id: str,
+    viewer_agent_id: str,
+    channel: str,
+) -> bool:
+    """Compatibility helper returning True iff viewer may read channel.
+
+    Empty viewer_agent_id is treated as human User God-view (e.g. UI/app reads).
+    Non-empty viewer_agent_id is strictly enforced by BoardPolicy.
+    """
+    viewer = (viewer_agent_id or "").strip()
+    if not viewer:
+        ok, _, _ = authorize_channel_access(conn, session_id, "", "user", channel, action="read")
+        return ok
+    ok, _, _ = authorize_channel_access(conn, session_id, viewer, "agent", channel, action="read")
+    return ok
+
+
+def _active_agents_in_cluster(
+    conn: sqlite3.Connection,
+    session_id: str,
+    cluster_ref: str,
+    cache: dict[str, Any] | None = None,
+) -> list[sqlite3.Row]:
+    ckey = f"cls:{cluster_ref.lower()}"
+    if cache is not None and ckey in cache:
+        return cache[ckey]
     crow = conn.execute(
-        "SELECT * FROM clusters WHERE cluster_id = ? AND session_id = ?",
-        (cluster_id, session_id),
+        """
+        SELECT * FROM clusters
+        WHERE session_id = ? AND (cluster_id = ? OR LOWER(name) = LOWER(?))
+        LIMIT 1
+        """,
+        (session_id, cluster_ref, cluster_ref),
     ).fetchone()
     if not crow or crow["status"] == "annihilated":
-        return []
+        result: list[sqlite3.Row] = []
+        if cache is not None:
+            cache[ckey] = result
+        return result
+    cid = str(crow["cluster_id"])
     dispatch = str(crow["dispatch_policy"] or "lead_only")
     rows = conn.execute(
         """
@@ -66,26 +260,46 @@ def _active_agents_in_cluster(conn: sqlite3.Connection, session_id: str, cluster
         ORDER BY CASE WHEN agent_id = ? THEN 0 WHEN role = 'cluster_lead' THEN 1 WHEN role = 'team_lead' THEN 2 ELSE 3 END,
                  last_woken_at ASC, agent_id ASC
         """,
-        (session_id, cluster_id, crow["lead_agent_id"] or ""),
+        (session_id, cid, crow["lead_agent_id"] or ""),
     ).fetchall()
     if not rows:
-        return []
-    if dispatch == "lead_only":
+        result = []
+    elif dispatch == "lead_only":
         lead = [r for r in rows if r["agent_id"] == crow["lead_agent_id"] or r["role"] == "cluster_lead"]
-        return [lead[0]] if lead else [rows[0]]
-    if dispatch == "all_leads":
+        result = [lead[0]] if lead else [rows[0]]
+    elif dispatch == "all_leads":
         leads = [r for r in rows if r["agent_id"] == crow["lead_agent_id"] or r["role"] in ("cluster_lead", "team_lead")]
-        return leads or [rows[0]]
-    return list(rows)
+        result = leads or [rows[0]]
+    else:
+        result = list(rows)
+    if cache is not None:
+        cache[ckey] = result
+    return result
 
 
-def _active_agents_in_team(conn: sqlite3.Connection, session_id: str, team_id: str) -> list[sqlite3.Row]:
+def _active_agents_in_team(
+    conn: sqlite3.Connection,
+    session_id: str,
+    team_ref: str,
+    cache: dict[str, Any] | None = None,
+) -> list[sqlite3.Row]:
+    tkey = f"tm:{team_ref.lower()}"
+    if cache is not None and tkey in cache:
+        return cache[tkey]
     trow = conn.execute(
-        "SELECT * FROM teams WHERE team_id = ? AND session_id = ?",
-        (team_id, session_id),
+        """
+        SELECT * FROM teams
+        WHERE session_id = ? AND (team_id = ? OR LOWER(name) = LOWER(?))
+        LIMIT 1
+        """,
+        (session_id, team_ref, team_ref),
     ).fetchone()
     if not trow or trow["status"] == "dissolved":
-        return []
+        result: list[sqlite3.Row] = []
+        if cache is not None:
+            cache[tkey] = result
+        return result
+    tid = str(trow["team_id"])
     policy = str(trow["mention_policy"] or "all")
     quorum_k = max(1, int(trow["quorum_k"] or 2))
     rows = conn.execute(
@@ -96,19 +310,23 @@ def _active_agents_in_team(conn: sqlite3.Connection, session_id: str, team_id: s
                  CASE WHEN status IN ('idle','waiting') THEN 0 ELSE 1 END,
                  last_woken_at ASC, agent_id ASC
         """,
-        (session_id, team_id, trow["lead_agent_id"] or ""),
+        (session_id, tid, trow["lead_agent_id"] or ""),
     ).fetchall()
     if not rows:
-        return []
-    if policy == "lead_only":
+        result = []
+    elif policy == "lead_only":
         leads = [r for r in rows if r["agent_id"] == trow["lead_agent_id"] or r["role"] == "team_lead"]
-        return [leads[0]] if leads else [rows[0]]
-    if policy == "idle_only":
+        result = [leads[0]] if leads else [rows[0]]
+    elif policy == "idle_only":
         idle = [r for r in rows if r["status"] in ("idle", "waiting")]
-        return idle or [rows[0]]
-    if policy == "quorum_k":
-        return list(rows[:quorum_k])
-    return list(rows)
+        result = idle or [rows[0]]
+    elif policy == "quorum_k":
+        result = list(rows[:quorum_k])
+    else:
+        result = list(rows)
+    if cache is not None:
+        cache[tkey] = result
+    return result
 
 
 def resolve_mentions_to_agents(
@@ -118,55 +336,95 @@ def resolve_mentions_to_agents(
     parsed_mentions: list[dict[str, str]],
     max_mentions_per_post: int = 6,
     allow_all_mention: bool = False,
+    *,
+    channel: str = "#public",
+    enforce_channel_scope: bool = True,
 ) -> tuple[list[dict[str, str]], bool]:
     author_cluster_id = ""
     if author_agent_id:
         arow = conn.execute(
-            "SELECT cluster_id, role FROM agents WHERE agent_id = ?",
-            (author_agent_id,),
+            "SELECT cluster_id, role FROM agents WHERE agent_id = ? AND session_id = ?",
+            (author_agent_id, session_id),
         ).fetchone()
         if arow:
             author_cluster_id = str(arow["cluster_id"] or "")
             if arow["role"] in ("coordinator", "arbiter"):
                 allow_all_mention = True
 
-    resolved: list[dict[str, str]] = []
-    seen_targets: set[str] = set()
-    truncated = False
+    chan_info = resolve_channel(conn, session_id, channel)
+    is_private_chan = bool(chan_info.get("private")) and chan_info["kind"] in ("cluster", "team")
+    lookup_cache: dict[str, Any] = {}
 
-    def _add(agent_row: sqlite3.Row, raw_token: str, kind: str) -> None:
-        nonlocal truncated
-        aid = str(agent_row["agent_id"])
-        if aid == author_agent_id or aid in seen_targets:
-            return
-        if agent_row["status"] in DEAD_AGENT_STATUSES:
-            return
-        if len(resolved) >= max_mentions_per_post and kind != "all":
-            truncated = True
-            return
-        if len(resolved) >= max(max_mentions_per_post * 2, 16):
-            truncated = True
-            return
-        seen_targets.add(aid)
-        resolved.append({"target_agent_id": aid, "raw_token": raw_token, "mention_kind": kind})
+    def _can_recipient_read(target_aid: str) -> bool:
+        if not is_private_chan:
+            return True
+        ok, _, _ = authorize_channel_access(conn, session_id, target_aid, "agent", chan_info["canonical"], action="read")
+        return ok
 
+    # Pre-check ALL explicit mentions BEFORE truncation so cross-board mentions
+    # inside a private channel are ALWAYS rejected cleanly (never silently dropped).
+    candidates: list[tuple[sqlite3.Row, str, str]] = []
     for m in parsed_mentions:
         kind = m["kind"]
         target = m["target"]
         raw = m["raw"]
+
         if kind == "agent":
             row = conn.execute(
-                "SELECT * FROM agents WHERE session_id = ? AND agent_id = ?",
-                (session_id, target),
+                """
+                SELECT * FROM agents
+                WHERE session_id = ? AND (agent_id = ? OR LOWER(display_name) = LOWER(?))
+                LIMIT 1
+                """,
+                (session_id, target, target),
             ).fetchone()
             if row:
-                _add(row, raw, "agent")
+                if enforce_channel_scope and is_private_chan and not _can_recipient_read(str(row["agent_id"])):
+                    raise PermissionError(
+                        f"CROSS_BOARD_MENTION_BLOCKED: {raw} cannot access private board {chan_info['canonical']}. Post in #public instead."
+                    )
+                candidates.append((row, raw, "agent"))
+
         elif kind == "team":
-            for r in _active_agents_in_team(conn, session_id, target):
-                _add(r, raw, "team")
+            trow = conn.execute(
+                "SELECT team_id, private_room_enabled FROM teams WHERE session_id = ? AND (team_id = ? OR LOWER(name) = LOWER(?)) LIMIT 1",
+                (session_id, target, target),
+            ).fetchone()
+            if enforce_channel_scope and is_private_chan and trow:
+                if chan_info["kind"] == "team" and str(trow["team_id"]) != chan_info["team_id"]:
+                    raise PermissionError(
+                        f"CROSS_BOARD_MENTION_BLOCKED: {raw} cannot access private board {chan_info['canonical']}. Post in #public instead."
+                    )
+            rows = _active_agents_in_team(conn, session_id, target, lookup_cache)
+            for r in rows:
+                if enforce_channel_scope and is_private_chan and not _can_recipient_read(str(r["agent_id"])):
+                    raise PermissionError(
+                        f"CROSS_BOARD_MENTION_BLOCKED: {raw} includes member outside private board {chan_info['canonical']}. Post in #public instead."
+                    )
+                candidates.append((r, raw, "team"))
+
         elif kind in ("cluster", "faction"):
-            for r in _active_agents_in_cluster(conn, session_id, target):
-                _add(r, raw, kind)
+            crow = conn.execute(
+                "SELECT cluster_id FROM clusters WHERE session_id = ? AND (cluster_id = ? OR LOWER(name) = LOWER(?)) LIMIT 1",
+                (session_id, target, target),
+            ).fetchone()
+            if enforce_channel_scope and is_private_chan and crow:
+                if chan_info["kind"] == "cluster" and str(crow["cluster_id"]) != chan_info["cluster_id"]:
+                    raise PermissionError(
+                        f"CROSS_BOARD_MENTION_BLOCKED: {raw} cannot access private board {chan_info['canonical']}. Post in #public instead."
+                    )
+                if chan_info["kind"] == "team":
+                    raise PermissionError(
+                        f"CROSS_BOARD_MENTION_BLOCKED: {raw} targets cluster outside private team board {chan_info['canonical']}. Post in #public instead."
+                    )
+            rows = _active_agents_in_cluster(conn, session_id, target, lookup_cache)
+            for r in rows:
+                if enforce_channel_scope and is_private_chan and not _can_recipient_read(str(r["agent_id"])):
+                    raise PermissionError(
+                        f"CROSS_BOARD_MENTION_BLOCKED: {raw} includes member outside private board {chan_info['canonical']}. Post in #public instead."
+                    )
+                candidates.append((r, raw, kind))
+
         elif kind == "role":
             rows = conn.execute(
                 """
@@ -177,8 +435,19 @@ def resolve_mentions_to_agents(
                 (session_id, target),
             ).fetchall()
             for r in rows:
-                _add(r, raw, "role")
+                if is_private_chan and not _can_recipient_read(str(r["agent_id"])):
+                    if enforce_channel_scope:
+                        raise PermissionError(
+                            f"CROSS_BOARD_MENTION_BLOCKED: {raw} includes agent '{r['agent_id']}' outside private board {chan_info['canonical']}. Post in #public instead."
+                        )
+                    continue
+                candidates.append((r, raw, "role"))
+
         elif kind in ("allies", "opponents") and author_cluster_id:
+            if enforce_channel_scope and is_private_chan:
+                raise PermissionError(
+                    f"CROSS_BOARD_MENTION_BLOCKED: {raw} cannot be used inside private board {chan_info['canonical']}. Post in #public instead."
+                )
             rel_filter = ("allied", "collaborative") if kind == "allies" else ("hostile", "rival")
             placeholders = ",".join("?" for _ in rel_filter)
             rel_rows = conn.execute(
@@ -189,8 +458,9 @@ def resolve_mentions_to_agents(
                 (session_id, author_cluster_id, *rel_filter),
             ).fetchall()
             for rr in rel_rows:
-                for ag in _active_agents_in_cluster(conn, session_id, str(rr["target_cluster_id"])):
-                    _add(ag, raw, kind)
+                for ag in _active_agents_in_cluster(conn, session_id, str(rr["target_cluster_id"]), lookup_cache):
+                    candidates.append((ag, raw, kind))
+
         elif kind == "all" and allow_all_mention:
             rows = conn.execute(
                 """
@@ -201,46 +471,30 @@ def resolve_mentions_to_agents(
                 (session_id,),
             ).fetchall()
             for r in rows:
-                _add(r, raw, "all")
+                # Inside a private room, @all scopes strictly to authorized members of that room.
+                if is_private_chan and not _can_recipient_read(str(r["agent_id"])):
+                    continue
+                candidates.append((r, raw, "all"))
+
+    resolved: list[dict[str, str]] = []
+    seen_targets: set[str] = set()
+    truncated = False
+    for agent_row, raw_token, kind in candidates:
+        aid = str(agent_row["agent_id"])
+        if aid == author_agent_id or aid in seen_targets:
+            continue
+        if agent_row["status"] in DEAD_AGENT_STATUSES:
+            continue
+        if len(resolved) >= max_mentions_per_post and kind != "all":
+            truncated = True
+            continue
+        if len(resolved) >= max(max_mentions_per_post * 2, 16):
+            truncated = True
+            continue
+        seen_targets.add(aid)
+        resolved.append({"target_agent_id": aid, "raw_token": raw_token, "mention_kind": kind})
 
     return resolved, truncated
-
-
-def can_agent_view_channel(
-    conn: sqlite3.Connection,
-    session_id: str,
-    viewer_agent_id: str,
-    channel: str,
-) -> bool:
-    """Return True iff ``viewer_agent_id`` may view posts in ``channel``."""
-    ch = (channel or "").strip()
-    if not ch.lower().startswith("#team:"):
-        return True
-    target = ch.split(":", 1)[1].strip()
-    if not target:
-        return True
-    trow = conn.execute(
-        """
-        SELECT team_id, name, private_room_enabled FROM teams
-        WHERE session_id = ? AND (team_id = ? OR LOWER(name) = LOWER(?))
-        LIMIT 1
-        """,
-        (session_id, target, target),
-    ).fetchone()
-    if not trow or not int(trow["private_room_enabled"]):
-        return True
-    viewer = (viewer_agent_id or "").strip()
-    if not viewer or viewer.lower() == "coordinator":
-        return True
-    arow = conn.execute(
-        "SELECT role, team_id FROM agents WHERE agent_id = ? AND session_id = ?",
-        (viewer, session_id),
-    ).fetchone()
-    if not arow:
-        return False
-    if str(arow["role"] or "").lower() == "coordinator":
-        return True
-    return str(arow["team_id"] or "") == str(trow["team_id"])
 
 
 def post_message(
@@ -261,6 +515,32 @@ def post_message(
     if srow["status"] == "closed" and author_kind != "system":
         raise ValueError(f"Session {session_id} is closed (read-only).")
 
+    # Enforce default-deny BoardPolicy on write BEFORE inserting or routing mentions.
+    can_write, deny_reason, chan_info = authorize_channel_access(
+        conn, session_id, author_agent_id, author_kind, channel or "#public", action="write"
+    )
+    if not can_write:
+        raise PermissionError(f"PERMISSION_DENIED: {deny_reason}")
+    eff_channel = str(chan_info["canonical"])
+    if chan_info["kind"] == "public_legacy_arena" and author_kind != "system":
+        # New external/adversarial posts consolidate onto #public (Arena is a filtered view).
+        eff_channel = "#public"
+        chan_info = resolve_channel(conn, session_id, eff_channel)
+
+    # Reject cross-board reply references that would bridge a private board into a wider/different scope.
+    if reply_to_seq is not None and author_kind != "system":
+        parent = conn.execute(
+            "SELECT channel FROM posts WHERE session_id = ? AND seq = ?",
+            (session_id, int(reply_to_seq)),
+        ).fetchone()
+        if parent:
+            p_info = resolve_channel(conn, session_id, str(parent["channel"]))
+            if p_info.get("private") and p_info["canonical"] != eff_channel:
+                raise PermissionError(
+                    f"CROSS_BOARD_CITATION_BLOCKED: cannot reply to private board post #{reply_to_seq} "
+                    f"({p_info['canonical']}) from {eff_channel}. Publish explicit evidence in #public instead."
+                )
+
     if not author_display:
         if author_kind == "user":
             author_display = "User"
@@ -272,18 +552,14 @@ def post_message(
         else:
             author_display = author_kind.title()
 
-    eff_channel = (channel or "#public").strip()
-    if not eff_channel.startswith("#"):
-        eff_channel = "#" + eff_channel
-
     citations = parse_citations(body)
     parsed_mentions = parse_mentions(body)
     allow_all = author_kind in ("user", "system")
     eff_perms: dict[str, Any] | None = None
     if author_agent_id and author_kind not in ("user", "system"):
         exists_agent = conn.execute(
-            "SELECT 1 FROM agents WHERE agent_id = ?",
-            (author_agent_id,),
+            "SELECT 1 FROM agents WHERE agent_id = ? AND session_id = ?",
+            (author_agent_id, session_id),
         ).fetchone()
         if exists_agent:
             from .permissions import resolve_effective_permissions
@@ -300,6 +576,8 @@ def post_message(
         parsed_mentions,
         max_mentions_per_post=int(srow["max_mentions_per_post"] or 6),
         allow_all_mention=allow_all,
+        channel=eff_channel,
+        enforce_channel_scope=(author_kind != "system"),
     )
 
     if eff_perms is not None:
@@ -318,6 +596,7 @@ def post_message(
 
     now = utc_now()
     meta = dict(metadata or {})
+    meta["visibility_scope"] = chan_info["visibility_scope"]
     if mentions_truncated:
         meta["mentions_truncated"] = True
 
@@ -367,6 +646,7 @@ def post_message(
         {
             "seq": seq,
             "channel": eff_channel,
+            "visibility_scope": chan_info["visibility_scope"],
             "author_agent_id": author_agent_id,
             "author_kind": author_kind,
             "author_display": author_display,
@@ -379,6 +659,7 @@ def post_message(
         "seq": seq,
         "event_seq": event_seq,
         "channel": eff_channel,
+        "visibility_scope": chan_info["visibility_scope"],
         "author_agent_id": author_agent_id,
         "author_display": author_display,
         "post_type": post_type,
@@ -426,24 +707,52 @@ def compute_wakeup_plan(conn: sqlite3.Connection, session_id: str) -> dict[str, 
     ).fetchone()["c"]
     available_slots = max(0, max_concurrent - int(working_count))
 
-    pending = conn.execute(
+    raw_mentions = conn.execute(
         """
-        SELECT m.target_agent_id, COUNT(*) AS unread_count, MIN(m.post_seq) AS first_seq, MAX(m.post_seq) AS last_seq,
+        SELECT m.target_agent_id, m.post_seq, p.channel,
                a.provider_id, a.model_id, a.runtime_handle, a.cluster_id, a.team_id, a.status, a.last_woken_at,
                a.display_name, a.role
         FROM mentions m
+        JOIN posts p ON p.seq = m.post_seq
         JOIN agents a ON a.agent_id = m.target_agent_id
         WHERE m.session_id = ? AND m.status = 'unread' AND a.status IN ('idle','waiting')
-        GROUP BY m.target_agent_id
-        ORDER BY a.last_woken_at ASC, MIN(m.post_seq) ASC
+        ORDER BY a.last_woken_at ASC, m.post_seq ASC
         """,
         (session_id,),
     ).fetchall()
 
+    # Filter out any mention whose post resides in a channel the target cannot view.
+    grouped: dict[str, dict[str, Any]] = {}
+    for r in raw_mentions:
+        aid = str(r["target_agent_id"])
+        if not can_agent_view_channel(conn, session_id, aid, str(r["channel"])):
+            continue
+        pseq = int(r["post_seq"])
+        entry = grouped.get(aid)
+        if entry is None:
+            grouped[aid] = {
+                "target_agent_id": aid,
+                "unread_count": 1,
+                "first_seq": pseq,
+                "last_seq": pseq,
+                "provider_id": r["provider_id"],
+                "model_id": r["model_id"],
+                "runtime_handle": r["runtime_handle"],
+                "cluster_id": r["cluster_id"],
+                "team_id": r["team_id"],
+                "status": r["status"],
+                "last_woken_at": r["last_woken_at"],
+                "display_name": r["display_name"],
+                "role": r["role"],
+            }
+        else:
+            entry["unread_count"] += 1
+            entry["first_seq"] = min(entry["first_seq"], pseq)
+            entry["last_seq"] = max(entry["last_seq"], pseq)
+
     # Fair N-way round-robin interleaving across clusters so one loud cluster cannot starve others.
     by_cluster: dict[str, list[dict[str, Any]]] = {}
-    for r in pending:
-        item = dict(r)
+    for item in grouped.values():
         key = str(item.get("cluster_id") or "_flat")
         by_cluster.setdefault(key, []).append(item)
 
@@ -513,29 +822,27 @@ def _reachable(graph: dict[str, set[str]], start: str) -> set[str]:
 
 
 def verify_nway_panel(conn: sqlite3.Connection, session_id: str) -> dict[str, Any]:
-    """Generalized N-way panel connectivity & survival verifier inspired by TWA panel_record.py."""
+    """Generalized N-way panel connectivity, verification status, and disposition verifier."""
     srow = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
     if not srow:
         raise ValueError(f"Session not found: {session_id}")
 
     clusters = conn.execute(
-        "SELECT cluster_id, name, status, integrity_hp, max_integrity_hp FROM clusters WHERE session_id = ?",
+        "SELECT cluster_id, name, status, verification_status FROM clusters WHERE session_id = ?",
         (session_id,),
     ).fetchall()
     surviving = [dict(c) for c in clusters if c["status"] != "annihilated"]
     eliminated = [dict(c) for c in clusters if c["status"] == "annihilated"]
 
-    if int(srow["allow_adversarial"]) and clusters:
-        if len(surviving) <= 1:
-            return {
-                "status": "ELIMINATION_END",
-                "session_id": session_id,
-                "surviving_clusters": surviving,
-                "eliminated_clusters": eliminated,
-                "victor": surviving[0] if surviving else None,
-            }
+    if int(srow["allow_adversarial"]) and clusters and len(surviving) <= 1:
+        return {
+            "status": "ELIMINATION_END",
+            "session_id": session_id,
+            "surviving_clusters": surviving,
+            "eliminated_clusters": eliminated,
+            "victor": surviving[0] if surviving else None,
+        }
 
-    # Check directed cross-cluster (or cross-agent) interaction connectivity.
     if len(clusters) >= 2:
         nodes = [str(c["cluster_id"]) for c in surviving]
         agent_to_node = {
@@ -581,37 +888,31 @@ def verify_nway_panel(conn: sqlite3.Connection, session_id: str) -> dict[str, An
             outgoing[src].add(dst)
             incoming[dst].add(src)
 
-    atk_rows = conn.execute(
-        "SELECT attacker_cluster_id, target_cluster_id FROM attacks WHERE session_id = ?",
+    f_rows = conn.execute(
+        "SELECT reporter_cluster_id, target_cluster_id FROM findings WHERE session_id = ?",
         (session_id,),
     ).fetchall()
-    for r in atk_rows:
-        src = str(r["attacker_cluster_id"])
-        dst = str(r["target_cluster_id"])
+    for r in f_rows:
+        src = str(r["reporter_cluster_id"] or "")
+        dst = str(r["target_cluster_id"] or "")
         if src in outgoing and dst in outgoing and src != dst:
             outgoing[src].add(dst)
             incoming[dst].add(src)
 
     start = nodes[0]
     strongly_connected = len(_reachable(outgoing, start)) == len(nodes) and len(_reachable(incoming, start)) == len(nodes)
-    open_attacks = conn.execute(
-        "SELECT COUNT(*) AS c FROM attacks WHERE session_id = ? AND status = 'open'",
+    open_findings = conn.execute(
+        "SELECT COUNT(*) AS c FROM findings WHERE session_id = ? AND status IN ('open','challenged','patch_submitted','retesting')",
         (session_id,),
     ).fetchone()["c"]
 
-    if strongly_connected and open_attacks == 0:
-        status = "COMPLETE"
-    elif int(srow["allow_adversarial"]) and open_attacks > 0:
-        status = "INCOMPLETE"
-    else:
-        status = "INCOMPLETE" if not strongly_connected else "COMPLETE"
-
+    status = "COMPLETE" if (strongly_connected and int(open_findings) == 0) else "INCOMPLETE"
     return {
         "status": status,
         "session_id": session_id,
         "strongly_connected": strongly_connected,
         "node_count": len(nodes),
-        "open_attacks": int(open_attacks),
+        "open_findings": int(open_findings),
         "surviving_clusters": surviving,
         "eliminated_clusters": eliminated,
         "edges": {k: sorted(v) for k, v in outgoing.items()},

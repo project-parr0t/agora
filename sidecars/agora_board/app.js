@@ -43,6 +43,8 @@
     snap: null,
     selectedSessionId: params.get('sessionId') || '',
     channel: '',
+    publicCat: 'all', // 'all' | 'discussion' | 'arena' | 'findings' | 'rulings'
+    viewAs: '',
     hiddenAgents: new Set(),
     expanded: new Set(),
     seenSeqs: new Set(),
@@ -255,6 +257,7 @@
         session_id: sid || undefined,
         conversation_id: conv || undefined,
         refresh_providers: refreshProviders,
+        view_as_agent_id: state.viewAs || undefined,
       });
       return res?.structuredContent || null;
     }
@@ -263,6 +266,7 @@
     if (sid) q.set('sessionId', sid);
     if (conv) q.set('conversationId', conv);
     if (refreshProviders) q.set('refreshProviders', '1');
+    if (state.viewAs) q.set('viewAs', state.viewAs);
     if (!forceFull && state.etag) q.set('etag', state.etag);
     const res = await f(`/api/agora?${q}`, {
       method: 'GET',
@@ -519,9 +523,9 @@
     $('tab-count-members').textContent = livingAgents.length ? String(livingAgents.length) : '';
 
     const pendingResets = (s.reset_auth?.pending_requests || []).length;
-    const pendingAnnih = (s.clusters || []).filter((c) => c.status !== 'annihilated' && c.metadata?.pending_annihilation).length;
+    const pendingDisp = (s.clusters || []).filter((c) => c.status === 'pending_disposition').length;
     const alerts = (s.wakeup_plan?.alerts || []).length;
-    const ovBadge = pendingResets + pendingAnnih + alerts;
+    const ovBadge = pendingResets + pendingDisp + alerts;
     $('tab-badge-overview').textContent = ovBadge ? String(ovBadge) : '';
     $('tab-badge-overview').classList.toggle('hidden', !ovBadge);
 
@@ -561,14 +565,13 @@
       map.set(key, { ...cur, ...meta });
     };
     const posts = s.posts || [];
-    if (posts.some((p) => p.channel === '#main')) ensure('#main');
-    ensure('#public');
-    if (s.session?.allow_adversarial || posts.some((p) => p.channel === '#arena')) ensure('#arena');
+    ensure('#public', { label: '#public', privateRoom: false });
+    if (posts.some((p) => p.channel === '#arena')) ensure('#arena', { label: '#arena (legacy)', privateRoom: false });
+    for (const c of s.clusters || []) {
+      ensure(`#cluster:${c.cluster_id}`, { label: `#cluster:${c.name}`, privateRoom: true });
+    }
     for (const t of s.teams || []) {
       ensure(`#team:${t.team_id}`, { privateRoom: Boolean(t.private_room_enabled), label: `#team:${t.name}` });
-    }
-    for (const c of s.clusters || []) {
-      ensure(`#cluster:${c.cluster_id}`, { label: `#cluster:${c.name}` });
     }
     for (const p of posts) {
       const ch = p.channel || '#public';
@@ -578,18 +581,21 @@
     return [...map.values()];
   }
 
-  function isPrivateTeamChannel(ch) {
-    if (!ch || !ch.startsWith('#team:')) return false;
+  function isPrivateChannel(ch) {
+    if (!ch) return false;
+    if (ch.startsWith('#cluster:')) return true;
+    if (!ch.startsWith('#team:')) return false;
     const key = ch.slice(6);
     const t = state.teamById.get(key) || (state.snap?.teams || []).find((x) => x.name === key);
-    return Boolean(t && t.private_room_enabled);
+    return Boolean(!t || t.private_room_enabled);
   }
 
   function renderChannels() {
     const chans = collectChannels();
     const strip = $('channel-tabs');
     const wrap = $('f-channel-wrap');
-    const on = chans.length > 1;
+    const cats = $('public-cats');
+    const on = chans.length > 0;
     strip.classList.toggle('hidden', !on);
     wrap.classList.toggle('hidden', !on);
     if (!on) { state.channel = ''; return; }
@@ -599,19 +605,40 @@
       const sel = state.channel === val;
       return `<button type="button" role="tab" class="channel-tab ${sel ? 'on' : ''}" data-channel="${esc(val)}" aria-selected="${sel}" title="${esc(tip)}">${labelHtml}</button>`;
     };
-    const html = tabBtn('', 'All', 'All channels') + chans.map((c) => {
+    const totalPosts = (state.snap?.posts || []).length;
+    const allLabel = state.viewAs ? 'All Visible' : 'All Activity';
+    const html = tabBtn('', `${allLabel}<span class="chip-count">${totalPosts}</span>`, state.viewAs ? 'All boards visible to selected agent' : 'God-view: all boards & mentions') + chans.map((c) => {
       const lock = c.privateRoom ? ICON.lock : '';
       const cnt = c.count ? `<span class="chip-count">${c.count}</span>` : '';
-      return tabBtn(c.name, `${lock}${esc(c.label)}${cnt}`, `${c.name}${c.privateRoom ? ' (private team room)' : ''}`);
+      return tabBtn(c.name, `${lock}${esc(c.label)}${cnt}`, `${c.name}${c.privateRoom ? ' (strictly isolated internal room)' : ' (shared public board)'}`);
     }).join('');
     if (strip.innerHTML !== html) strip.innerHTML = html;
 
+    const showCats = state.channel === '' || state.channel === '#public' || state.channel === '#arena';
+    if (cats) {
+      cats.classList.toggle('hidden', !showCats);
+      cats.querySelectorAll('.cat-pill').forEach((b) => {
+        const isOn = b.dataset.cat === state.publicCat;
+        b.classList.toggle('on', isOn);
+        b.setAttribute('aria-pressed', String(isOn));
+      });
+    }
+
     const sel = $('f-channel');
-    const opts = '<option value="">All channels</option>' +
+    const opts = `<option value="">${allLabel}</option>` +
       chans.map((c) => `<option value="${esc(c.name)}">${c.privateRoom ? '🔒 ' : ''}${esc(c.label)}</option>`).join('');
     if (sel.innerHTML !== opts) sel.innerHTML = opts;
     sel.value = state.channel;
     sel.classList.toggle('set', Boolean(state.channel));
+
+    const vaSel = $('f-view-as');
+    if (vaSel) {
+      const vaOpts = '<option value="">User (God-view)</option>' +
+        (state.snap?.agents || []).map((a) => `<option value="${esc(a.agent_id)}">${esc(a.display_name || a.agent_id)} (${esc(a.role)})</option>`).join('');
+      if (vaSel.innerHTML !== vaOpts) vaSel.innerHTML = vaOpts;
+      vaSel.value = state.viewAs;
+      $('view-as-note')?.classList.toggle('hidden', !state.viewAs);
+    }
   }
 
   function renderFilters() {
@@ -666,6 +693,17 @@
     if (cChan.innerHTML !== chanHtml) cChan.innerHTML = chanHtml;
     if (state.channel && chans.some((c) => c.name === state.channel)) cChan.value = state.channel;
     else if (chans.some((c) => c.name === prevChan)) cChan.value = prevChan;
+    else if (chans.some((c) => c.name === '#public')) cChan.value = '#public';
+
+    const scopeEl = $('c-scope');
+    if (scopeEl) {
+      const targetCh = cChan.value || '#public';
+      const priv = isPrivateChannel(targetCh);
+      scopeEl.className = `composer-scope ${priv ? 'internal' : 'public'}`;
+      scopeEl.textContent = priv
+        ? `▣ INTERNAL · ${targetCh} — Isolated to room members only (no cross-board @mentions)`
+        : '◎ PUBLIC · #public — Visible to all session agents (cross-cluster exchange)';
+    }
 
     const cAuth = $('c-author');
     const prevAuth = cAuth.value;
@@ -682,13 +720,16 @@
     const qHtml = quick.map((tok) => `<button type="button" class="composer-chip" data-ins-tok="${esc(tok)}">${esc(tok)}</button>`).join('');
     if ($('c-mentions').innerHTML !== qHtml) $('c-mentions').innerHTML = qHtml;
 
-    $('c-body').disabled = closed || state.sending;
-    $('c-send').disabled = closed || state.sending;
-    $('c-closed-note').classList.toggle('hidden', !closed);
+    const previewLocked = Boolean(state.viewAs);
+    $('c-body').disabled = closed || state.sending || previewLocked;
+    $('c-send').disabled = closed || state.sending || previewLocked;
+    $('c-closed-note').classList.toggle('hidden', !closed && !previewLocked);
+    if (previewLocked && !closed) $('c-closed-note').textContent = 'Agent perspective preview is read-only. Switch back to User (God-view) to post.';
+    else if (closed) $('c-closed-note').textContent = 'Session is closed (board is read-only).';
   }
 
   function filtersActive() {
-    return Boolean($('f-agent').value || $('f-mention').value || $('f-search').value.trim() || state.hiddenAgents.size || state.channel);
+    return Boolean($('f-agent').value || $('f-mention').value || $('f-search').value.trim() || state.hiddenAgents.size || state.channel || state.publicCat !== 'all');
   }
 
   function updateFilterToggle() {
@@ -705,6 +746,13 @@
     const ch = state.channel;
     return posts.filter((p) => {
       if (ch && (p.channel || '#public') !== ch) return false;
+      if (state.publicCat !== 'all' && (!ch || ch === '#public' || ch === '#arena')) {
+        const pt = String(p.post_type || 'message').toLowerCase();
+        if (state.publicCat === 'discussion' && !['message', 'system'].includes(pt)) return false;
+        if (state.publicCat === 'arena' && !['attack', 'challenge', 'defense', 'patch', 'vote', 'ruling', 'verdict', 'tombstone'].includes(pt)) return false;
+        if (state.publicCat === 'findings' && !['finding', 'challenge', 'defense', 'patch'].includes(pt)) return false;
+        if (state.publicCat === 'rulings' && !['ruling', 'verdict', 'claim', 'vote', 'tombstone'].includes(pt)) return false;
+      }
       const ak = postAuthorKey(p);
       if (state.hiddenAgents.has(ak)) return false;
       if (from && ak !== from) return false;
@@ -747,12 +795,13 @@
         `<time class="ts" title="${esc(`#${p.seq} · ${fmtFull(t)}`)}">#${p.seq} · ${esc(fmtClock(t))}</time></div>`;
     }
 
-    const calloutTypes = new Set(['attack', 'defense', 'verdict', 'vote', 'tombstone']);
+    const calloutTypes = new Set(['attack', 'challenge', 'finding', 'defense', 'patch', 'verdict', 'ruling', 'claim', 'vote', 'tombstone']);
     const isCallout = calloutTypes.has(kind);
     const open = state.expanded.has(p.seq);
     const ch = p.channel || '#public';
+    const priv = isPrivateChannel(ch);
+    const scopeBadge = `<span class="scope-badge ${priv ? 'internal' : 'public'}" title="${priv ? 'Internal isolated board' : 'Shared public board'}">${priv ? 'INTERNAL' : 'PUBLIC'}</span>`;
     const showChan = ch !== '#public' && ch !== '#main';
-    const priv = isPrivateTeamChannel(ch);
     const chChip = showChan
       ? `<button type="button" class="msg-channel" data-channel="${esc(ch)}" title="Filter ${esc(ch)}">${priv ? ICON.lock : ''}${esc(ch)}</button>`
       : '';
@@ -780,6 +829,7 @@
       <header class="msg-head">
         <span class="msg-who">
           <span class="msg-author">@${esc(authorName)}</span>
+          ${scopeBadge}
           ${kindTag}
           ${chChip}
           ${recipientsHtml(p)}
@@ -876,6 +926,7 @@
     $('f-mention').classList.remove('set');
     state.hiddenAgents.clear();
     state.channel = '';
+    state.publicCat = 'all';
     renderChannels();
     renderFilters();
     renderFeed();
@@ -1303,6 +1354,26 @@
     const mEl = $('ag-reset-mode');
     if (mEl) mEl.onchange = () => { state.resetModeDraft = mEl.value; };
 
+    const armResetBtn = (btn) => {
+      if (btn.dataset.armed !== '1') {
+        btn.dataset.armed = '1';
+        const orig = btn.textContent;
+        btn.classList.add('armed');
+        btn.textContent = 'Confirm Session?';
+        setTimeout(() => {
+          if (btn.isConnected && btn.dataset.armed === '1') {
+            btn.dataset.armed = '';
+            btn.classList.remove('armed');
+            btn.textContent = orig;
+          }
+        }, 4000);
+        return false;
+      }
+      btn.dataset.armed = '';
+      btn.classList.remove('armed');
+      return true;
+    };
+
     el.onclick = (e) => {
       const btn = e.target.closest('[data-pact]');
       if (!btn) return;
@@ -1318,7 +1389,11 @@
         return;
       }
       if (act === 'req-reset') { hooks.onRequestReset(state.resetReasonDraft.trim(), state.resetModeDraft); return; }
-      if (act === 'resolve-reset') { hooks.onResolveReset(btn.dataset.req || '', btn.dataset.scope); return; }
+      if (act === 'resolve-reset') {
+        if (btn.dataset.scope === 'session' && !armResetBtn(btn)) return;
+        hooks.onResolveReset(btn.dataset.req || '', btn.dataset.scope);
+        return;
+      }
       if (act === 'revoke-reset') { hooks.onRevokeReset(); return; }
     };
   }
@@ -1410,6 +1485,21 @@
     renderComposerOptions();
     renderFeed();
   });
+  $('public-cats')?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-cat]');
+    if (!b || !state.snap) return;
+    state.publicCat = b.dataset.cat;
+    renderChannels();
+    renderFeed();
+  });
+  $('f-view-as')?.addEventListener('change', async () => {
+    state.viewAs = $('f-view-as').value || '';
+    state.etag = '';
+    state.lastSnapSig = '';
+    state.channel = '';
+    await pollNow(true);
+  });
+  $('c-channel')?.addEventListener('change', () => renderComposerOptions());
   $('agents').addEventListener('click', (e) => {
     const c = e.target.closest('[data-agent]');
     if (!c) return;

@@ -10,7 +10,7 @@
 
   const BUILTIN_PERMS = [
     'workspace_read', 'workspace_write', 'shell_exec', 'network_access',
-    'board_post', 'board_mention_team', 'board_mention_cluster',
+    'board_post', 'board_private_read', 'board_mention_team', 'board_mention_cluster',
     'board_mention_all', 'cluster_attack', 'spawn_subworker',
   ];
 
@@ -291,26 +291,146 @@
     return `<svg class="o2-ring" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7" fill="none" class="trk" stroke-width="2.2"/>${segs}</svg>`;
   }
 
-  /* ================= Replay State Engine (U3 Fix) ================= */
-  /**
-   * Computes cluster alive/breached/annihilated, integrity HP, open attacks, and
-   * agent active/eliminated states STRICTLY from events/posts up to replayIdx.
-   * When replayIdx == null, returns live DB state directly.
-   * When replayIdx != null, NEVER leaks final c.status === 'annihilated' or
-   * a.status === 'eliminated' backward past the annihilation event!
-   */
+  /* ================= Replay State Engine (Checkpointed + Zero HP) ================= */
+  const REPLAY_CHECKPOINT_INTERVAL = 25;
+  let replayCache = { etag: '', sortedEvents: [], postEvSeq: new Map(), firstPostEvSeq: 0, checkpoints: new Map(), bornKnown: new Set() };
+
+  function _cloneReplayMaps(src) {
+    const clusters = new Map();
+    const agents = new Map();
+    const openFindings = new Map();
+    for (const [k, v] of src.clusters) clusters.set(k, { ...v });
+    for (const [k, v] of src.agents) agents.set(k, { ...v });
+    for (const [k, v] of src.openFindings) openFindings.set(k, { ...v });
+    return { clusters, agents, openFindings };
+  }
+
+  function _applyReplayEvent(ev, stateObj, snap) {
+    const p = ev.payload || {};
+    const { clusters, agents, openFindings } = stateObj;
+    if (ev.event_type === 'agent_registered' && p.agent_id) {
+      const ast = agents.get(p.agent_id);
+      if (ast) ast.born = true;
+    } else if (ev.event_type === 'finding_submitted' && p.finding_id) {
+      openFindings.set(p.finding_id, {
+        finding_id: p.finding_id,
+        reporter_cluster_id: p.reporter_cluster_id || '',
+        target_cluster_id: p.target_cluster_id || '',
+        category: p.category || 'defect',
+        severity: p.severity || 'major',
+        status: 'open',
+      });
+    } else if (ev.event_type === 'finding_updated' && p.finding_id) {
+      const cur = openFindings.get(p.finding_id);
+      if (cur) cur.status = p.status || cur.status;
+    } else if (ev.event_type === 'finding_adjudicated' && p.finding_id) {
+      if (p.verdict === 'dismissed' || p.verdict === 'resolved') openFindings.delete(p.finding_id);
+      else {
+        const cur = openFindings.get(p.finding_id);
+        if (cur) { cur.status = 'confirmed'; cur.severity = p.severity || cur.severity; }
+      }
+      const cst = p.target_cluster_id && clusters.get(p.target_cluster_id);
+      if (cst && p.verification_status) cst.verificationStatus = p.verification_status;
+      if (cst && p.cluster_status && cst.status !== 'annihilated') cst.status = p.cluster_status;
+      else if (cst && p.pending_disposition && cst.status !== 'annihilated') cst.status = 'pending_disposition';
+    } else if (ev.event_type === 'cluster_verification_updated' && p.cluster_id) {
+      const cst = clusters.get(p.cluster_id);
+      if (cst && p.verification_status) {
+        cst.verificationStatus = p.verification_status;
+        cst.openFindings = Number(p.open_findings ?? cst.openFindings);
+        cst.openCritical = Number(p.open_critical ?? cst.openCritical);
+        cst.passedGates = Number(p.passed_gates ?? cst.passedGates);
+        cst.totalGates = Number(p.total_gates ?? cst.totalGates);
+      }
+    } else if (ev.event_type === 'cluster_disposition_updated' && p.cluster_id) {
+      const cst = clusters.get(p.cluster_id);
+      if (cst && cst.status !== 'annihilated' && p.status) cst.status = p.status;
+    } else if (ev.event_type === 'cluster_disposition_pending' && p.cluster_id) {
+      const cst = clusters.get(p.cluster_id);
+      if (cst && cst.status !== 'annihilated') cst.status = 'pending_disposition';
+    } else if (ev.event_type === 'cluster_annihilated') {
+      const cid = p.cluster_id;
+      const cst = cid && clusters.get(cid);
+      if (cst) cst.status = 'annihilated';
+      const elimIds = new Set(Array.isArray(p.eliminated_agents) ? p.eliminated_agents : []);
+      for (const a of snap.agents || []) {
+        if (a.cluster_id === cid || elimIds.has(a.agent_id)) {
+          const ast = agents.get(a.agent_id);
+          if (ast) { ast.status = 'eliminated'; ast.alive = false; ast.eliminated = true; }
+        }
+      }
+    } else if (ev.event_type === 'session_closed') {
+      for (const ast of agents.values()) {
+        if (!ast.eliminated) { ast.status = 'retired'; ast.alive = false; ast.retired = true; }
+      }
+    }
+  }
+
+  function _ensureReplayCache(snap) {
+    const key = `${snap.etag || ''}|${snap.active_session_id || ''}|${(snap.events || []).length}`;
+    if (replayCache.etag === key) return replayCache;
+    const sortedEvents = (snap.events || []).slice().sort((a, b) => (Number(a.event_seq) || 0) - (Number(b.event_seq) || 0));
+    const postEvSeq = new Map();
+    const bornKnown = new Set();
+    let firstPostEvSeq = 0;
+    for (const ev of sortedEvents) {
+      if (ev.event_type === 'agent_registered' && ev.payload?.agent_id) bornKnown.add(ev.payload.agent_id);
+      if (ev.event_type === 'post_created' && ev.payload && ev.payload.seq != null) {
+        const ps = Number(ev.payload.seq);
+        const es = Number(ev.event_seq) || 0;
+        postEvSeq.set(ps, es);
+        if (!firstPostEvSeq || es < firstPostEvSeq) firstPostEvSeq = es;
+      }
+    }
+    const baseState = { clusters: new Map(), agents: new Map(), openFindings: new Map() };
+    for (const c of snap.clusters || []) {
+      baseState.clusters.set(c.cluster_id, {
+        status: 'active',
+        verificationStatus: 'unverified',
+        openFindings: 0,
+        openCritical: 0,
+        passedGates: 0,
+        totalGates: 0,
+      });
+    }
+    for (const a of snap.agents || []) {
+      baseState.agents.set(a.agent_id, {
+        status: 'idle',
+        alive: true,
+        eliminated: false,
+        retired: false,
+        born: !bornKnown.has(a.agent_id),
+      });
+    }
+    const checkpoints = new Map();
+    checkpoints.set(0, _cloneReplayMaps(baseState));
+    const walk = _cloneReplayMaps(baseState);
+    for (let i = 0; i < sortedEvents.length; i++) {
+      _applyReplayEvent(sortedEvents[i], walk, snap);
+      if ((i + 1) % REPLAY_CHECKPOINT_INTERVAL === 0) {
+        checkpoints.set(i + 1, _cloneReplayMaps(walk));
+      }
+    }
+    replayCache = { etag: key, sortedEvents, postEvSeq, firstPostEvSeq, checkpoints, bornKnown };
+    return replayCache;
+  }
+
   function computeReplayState(snap, replayIdx, allPosts) {
     const posts = Array.isArray(allPosts) ? allPosts : (snap.posts || []);
     const clusters = new Map();
     const agents = new Map();
-    const openAttacks = new Map();
+    const openFindings = new Map();
 
     if (replayIdx == null) {
       for (const c of snap.clusters || []) {
+        const vs = c.verification_summary || {};
         clusters.set(c.cluster_id, {
           status: c.status || 'active',
-          hp: Number(c.integrity_hp ?? c.max_integrity_hp ?? 100),
-          maxHp: Math.max(1, Number(c.max_integrity_hp ?? 100)),
+          verificationStatus: c.verification_status || vs.verification_status || 'unverified',
+          openFindings: Number(vs.open_findings || 0),
+          openCritical: Number(vs.open_critical || 0),
+          passedGates: Number(vs.passed_gates || 0),
+          totalGates: Number(vs.total_gates || 0),
         });
       }
       for (const a of snap.agents || []) {
@@ -323,41 +443,24 @@
           born: true,
         });
       }
-      for (const atk of snap.attacks || []) {
-        if (atk.status === 'open') {
-          openAttacks.set(atk.attack_id, {
-            attack_id: atk.attack_id,
-            attacker_cluster_id: atk.attacker_cluster_id,
-            target_cluster_id: atk.target_cluster_id,
-            attack_type: atk.attack_type,
+      for (const f of snap.findings || []) {
+        if (['open', 'challenged', 'patch_submitted', 'retesting', 'confirmed'].includes(f.status)) {
+          openFindings.set(f.finding_id, {
+            finding_id: f.finding_id,
+            reporter_cluster_id: f.reporter_cluster_id || '',
+            target_cluster_id: f.target_cluster_id || '',
+            category: f.category || 'defect',
+            severity: f.severity || 'major',
+            status: f.status,
           });
         }
       }
       const lp = posts.length ? posts[posts.length - 1] : null;
-      return { replaying: false, clusters, agents, openAttacks, currentPost: lp, cutoffEventSeq: Infinity };
+      return { replaying: false, clusters, agents, openFindings, openAttacks: openFindings, currentPost: lp, cutoffEventSeq: Infinity };
     }
 
-    // Replaying: reconstruct from clean initial alive state strictly via events up to replayIdx.
-    for (const c of snap.clusters || []) {
-      const maxHp = Math.max(1, Number(c.max_integrity_hp ?? 100));
-      clusters.set(c.cluster_id, { status: 'active', hp: maxHp, maxHp });
-    }
-    for (const a of snap.agents || []) {
-      agents.set(a.agent_id, { status: 'idle', alive: true, eliminated: false, retired: false, born: true });
-    }
-
-    const sortedEvents = (snap.events || []).slice().sort((a, b) => (Number(a.event_seq) || 0) - (Number(b.event_seq) || 0));
-    const postEvSeq = new Map();
-    let firstPostEvSeq = 0;
-    for (const ev of sortedEvents) {
-      if (ev.event_type === 'post_created' && ev.payload && ev.payload.seq != null) {
-        const ps = Number(ev.payload.seq);
-        const es = Number(ev.event_seq) || 0;
-        postEvSeq.set(ps, es);
-        if (!firstPostEvSeq || es < firstPostEvSeq) firstPostEvSeq = es;
-      }
-    }
-
+    const rc = _ensureReplayCache(snap);
+    const { sortedEvents, postEvSeq, firstPostEvSeq, checkpoints } = rc;
     const clampedIdx = Math.max(0, Math.min(Number(replayIdx) || 0, posts.length));
     const curPost = clampedIdx > 0 ? posts[clampedIdx - 1] : null;
     const nextPost = clampedIdx < posts.length ? posts[clampedIdx] : null;
@@ -366,7 +469,6 @@
     let cutoffEventSeq = 0;
     let nextEventSeq = Infinity;
     let useTimeFallback = false;
-
     if (clampedIdx === 0) {
       cutoffEventSeq = firstPostEvSeq > 0 ? firstPostEvSeq - 1 : 0;
       nextEventSeq = firstPostEvSeq > 0 ? firstPostEvSeq : Infinity;
@@ -377,112 +479,77 @@
       useTimeFallback = true;
     }
 
-    const curMs = curPost ? Date.parse(curPost.created_at || '') : 0;
-    const isPairedConsequence = (ev) => {
-      if (!curPost) return false;
-      const es = Number(ev.event_seq) || 0;
-      if (es <= cutoffEventSeq) return true;
-      if (es >= nextEventSeq) return false;
-      if (ev.event_type === 'attack_submitted' && curPost.post_type === 'attack') return true;
-      if (ev.event_type === 'defense_submitted' && curPost.post_type === 'defense') return true;
-      if (ev.event_type === 'attack_adjudicated' && curPost.post_type === 'verdict') return true;
-      if (ev.event_type === 'cluster_annihilated') {
-        if (curPost.post_type === 'tombstone') return true;
-        if (curPost.post_type === 'verdict' || curPost.post_type === 'vote') return true;
-        if (clampedIdx === posts.length) return true;
-      }
-      if (ev.event_type === 'session_closed' && curPost.post_type === 'system') return true;
-      return false;
-    };
-
-    const includedEvents = sortedEvents.filter((ev) => {
-      if (clampedIdx === 0) {
-        return !useTimeFallback && (Number(ev.event_seq) || 0) <= cutoffEventSeq &&
-          !['attack_submitted', 'attack_adjudicated', 'cluster_annihilated', 'session_closed'].includes(ev.event_type);
-      }
-      if (!useTimeFallback) return isPairedConsequence(ev);
-      const ems = Date.parse(ev.created_at || '');
-      if (!Number.isFinite(ems) || !Number.isFinite(curMs)) return false;
-      if (ev.event_type === 'cluster_annihilated' && curPost.post_type !== 'tombstone' && clampedIdx < posts.length) {
-        return ems < curMs;
-      }
-      return ems <= curMs;
-    });
-
-    const attackMeta = new Map((snap.attacks || []).map((a) => [a.attack_id, a]));
-
-    for (const ev of includedEvents) {
-      const p = ev.payload || {};
-      if (ev.event_type === 'attack_submitted' && p.attack_id) {
-        openAttacks.set(p.attack_id, {
-          attack_id: p.attack_id,
-          attacker_cluster_id: p.attacker_cluster_id || '',
-          target_cluster_id: p.target_cluster_id || '',
-          attack_type: p.attack_type || '',
-        });
-      } else if (ev.event_type === 'attack_adjudicated') {
-        if (p.attack_id) openAttacks.delete(p.attack_id);
-        const verdict = String(p.verdict || '');
-        const dmg = Number(p.damage) || 0;
-        if (verdict === 'invalid') {
-          const atkRow = attackMeta.get(p.attack_id);
-          const cid = p.attacker_cluster_id || atkRow?.attacker_cluster_id;
-          const cst = cid && clusters.get(cid);
-          if (cst && cst.status !== 'annihilated') {
-            cst.hp = Math.max(0, cst.hp - dmg);
-            if (cst.hp < cst.maxHp && cst.status === 'active') cst.status = 'breached';
-          }
-        } else if (verdict === 'hit' || verdict === 'critical' || verdict === 'knockout') {
-          const cid = p.target_cluster_id;
-          const cst = cid && clusters.get(cid);
-          if (cst && cst.status !== 'annihilated') {
-            cst.hp = verdict === 'knockout' ? 0 : Math.max(0, cst.hp - dmg);
-            if (cst.hp < cst.maxHp && cst.status === 'active') cst.status = 'breached';
-          }
+    let stateObj;
+    if (!useTimeFallback) {
+      let endCount = 0;
+      if (clampedIdx === posts.length && posts.length > 0) {
+        // Final post position includes all trailing state-change events so final replay matches live DB.
+        endCount = sortedEvents.length;
+        cutoffEventSeq = sortedEvents.length ? (Number(sortedEvents[sortedEvents.length - 1].event_seq) || cutoffEventSeq) : cutoffEventSeq;
+      } else {
+        // Binary search first event strictly greater than cutoffEventSeq.
+        let lo = 0, hi = sortedEvents.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if ((Number(sortedEvents[mid].event_seq) || 0) <= cutoffEventSeq) lo = mid + 1;
+          else hi = mid;
         }
-      } else if (ev.event_type === 'cluster_annihilated') {
-        const cid = p.cluster_id;
-        const cst = cid && clusters.get(cid);
-        if (cst) {
-          cst.status = 'annihilated';
-          cst.hp = 0;
-        }
-        const elimIds = new Set(Array.isArray(p.eliminated_agents) ? p.eliminated_agents : []);
-        for (const a of snap.agents || []) {
-          if (a.cluster_id === cid || elimIds.has(a.agent_id)) {
-            const ast = agents.get(a.agent_id);
-            if (ast) { ast.status = 'eliminated'; ast.alive = false; ast.eliminated = true; }
-          }
-        }
-      } else if (ev.event_type === 'session_closed') {
-        for (const ast of agents.values()) {
-          if (!ast.eliminated) { ast.status = 'retired'; ast.alive = false; ast.retired = true; }
-        }
-      }
-    }
-
-    // Fallback: if a tombstone post exists at seq <= curPostSeq without a matching event, honor it strictly by seq.
-    if (curPostSeq > 0) {
-      for (let k = 0; k < clampedIdx; k++) {
-        const post = posts[k];
-        if (post.post_type === 'tombstone' && post.metadata?.cluster_id) {
-          const cid = post.metadata.cluster_id;
-          const cst = clusters.get(cid);
-          if (cst && cst.status !== 'annihilated') {
-            cst.status = 'annihilated';
-            cst.hp = 0;
-            for (const a of snap.agents || []) {
-              if (a.cluster_id === cid) {
-                const ast = agents.get(a.agent_id);
-                if (ast) { ast.status = 'eliminated'; ast.alive = false; ast.eliminated = true; }
-              }
+        endCount = lo;
+        while (endCount < sortedEvents.length) {
+          const ev = sortedEvents[endCount];
+          const es = Number(ev.event_seq) || 0;
+          if (es >= nextEventSeq) break;
+          // Prefer explicit payload.post_seq attribution so state changes from the NEXT
+          // operation (emitted before next post_created) NEVER bleed backward into curPost.
+          if (ev.payload && ev.payload.post_seq != null) {
+            if (Number(ev.payload.post_seq) === curPostSeq) {
+              endCount++;
+              continue;
             }
+            break;
           }
+          const paired =
+            (ev.event_type === 'finding_submitted' && ['challenge', 'finding', 'attack'].includes(curPost?.post_type)) ||
+            (ev.event_type === 'finding_updated' && ['defense', 'patch'].includes(curPost?.post_type)) ||
+            (ev.event_type === 'finding_adjudicated' && ['ruling', 'verdict'].includes(curPost?.post_type)) ||
+            (ev.event_type === 'cluster_annihilated' && (curPost?.post_type === 'tombstone' || curPost?.post_type === 'ruling' || curPost?.post_type === 'vote')) ||
+            (ev.event_type === 'session_closed' && curPost?.post_type === 'system');
+          if (clampedIdx > 0 && paired) { endCount++; continue; }
+          break;
+        }
+      }
+      const cpIdx = Math.floor(endCount / REPLAY_CHECKPOINT_INTERVAL) * REPLAY_CHECKPOINT_INTERVAL;
+      stateObj = _cloneReplayMaps(checkpoints.get(cpIdx) || checkpoints.get(0));
+      for (let i = cpIdx; i < endCount; i++) {
+        _applyReplayEvent(sortedEvents[i], stateObj, snap);
+      }
+    } else {
+      const curMs = curPost ? Date.parse(curPost.created_at || '') : 0;
+      const isFinal = clampedIdx === posts.length && posts.length > 0;
+      stateObj = _cloneReplayMaps(checkpoints.get(0));
+      if (isFinal) {
+        for (const ev of sortedEvents) _applyReplayEvent(ev, stateObj, snap);
+        cutoffEventSeq = sortedEvents.length
+          ? (Number(sortedEvents[sortedEvents.length - 1].event_seq) || cutoffEventSeq)
+          : cutoffEventSeq;
+      } else {
+        for (const ev of sortedEvents) {
+          // Prefer explicit payload.post_seq attribution over timestamps even in fallback mode
+          // so future events with the same timestamp NEVER bleed into curPost.
+          if (ev.payload && ev.payload.post_seq != null) {
+            if (clampedIdx > 0 && Number(ev.payload.post_seq) <= curPostSeq) {
+              _applyReplayEvent(ev, stateObj, snap);
+            }
+            continue;
+          }
+          const ems = Date.parse(ev.created_at || '');
+          if (!Number.isFinite(ems) || !Number.isFinite(curMs)) continue;
+          // Ambiguous untagged events at the exact same timestamp must not introduce future state.
+          if (ems < curMs) _applyReplayEvent(ev, stateObj, snap);
         }
       }
     }
 
-    // Derive living agent working/waiting status from posts 0..clampedIdx-1
     if (clampedIdx > 0) {
       const lastAct = new Map();
       const lastIn = new Map();
@@ -493,7 +560,7 @@
           if (m.target_agent_id) lastIn.set(m.target_agent_id, k);
         }
       }
-      for (const [aid, ast] of agents.entries()) {
+      for (const [aid, ast] of stateObj.agents.entries()) {
         if (!ast.alive) continue;
         const lp = lastAct.get(aid) ?? -1;
         const li = lastIn.get(aid) ?? -1;
@@ -504,7 +571,15 @@
       }
     }
 
-    return { replaying: true, clusters, agents, openAttacks, currentPost: curPost, cutoffEventSeq };
+    return {
+      replaying: true,
+      clusters: stateObj.clusters,
+      agents: stateObj.agents,
+      openFindings: stateObj.openFindings,
+      openAttacks: stateObj.openFindings,
+      currentPost: curPost,
+      cutoffEventSeq,
+    };
   }
 
   /* ================= Overview Tab ================= */
@@ -516,7 +591,7 @@
     const clusters = snap.clusters || [];
     const teams = snap.teams || [];
     const posts = snap.posts || [];
-    const attacks = snap.attacks || [];
+    const findings = snap.findings || [];
     const relations = snap.relations || [];
     const lastBy = lastPostByAgent(snap);
     const coord = findCoordinator(snap);
@@ -537,7 +612,7 @@
         `<p class="o2-sttxt">${esc(req.reason || 'Coordinator requested a full Hive reset (auto-backup created before wipe).')}</p>` +
         `<div class="o2-stacts">` +
         `<button type="button" class="o2-btn warn" data-act="resolve-reset" data-req="${esc(req.request_id)}" data-scope="one_time">Approve Once</button>` +
-        `<button type="button" class="o2-btn danger" data-act="resolve-reset" data-req="${esc(req.request_id)}" data-scope="session">Approve Session</button>` +
+        `<button type="button" class="o2-btn danger" data-act="resolve-reset" data-confirm="1" data-req="${esc(req.request_id)}" data-scope="session">Approve Session</button>` +
         `<button type="button" class="o2-btn" data-act="resolve-reset" data-req="${esc(req.request_id)}" data-scope="deny">Deny</button>` +
         `</div></section>`,
       );
@@ -552,15 +627,16 @@
       );
     }
     for (const c of clusters) {
-      if (c.status !== 'annihilated' && c.metadata?.pending_annihilation) {
+      if (c.status === 'pending_disposition') {
+        const vs = c.verification_summary || {};
         alertsHtml.push(
-          `<section class="o2-stall danger" data-testid="agora-pending-annihilation">` +
-          `<div class="o2-sttop"><span class="o2-stdot" aria-hidden="true"></span><b>Pending Manual Annihilation: ${esc(c.name)}</b>` +
-          `<span class="o2-pill bad">HP ${Number(c.integrity_hp)}/${Number(c.max_integrity_hp)}</span></div>` +
-          `<p class="o2-sttxt">Adjudication reached 0 HP under manual_approval mode. Confirm safe archival or worktree purge.</p>` +
+          `<section class="o2-stall danger" data-testid="agora-pending-disposition">` +
+          `<div class="o2-sttop"><span class="o2-stdot" aria-hidden="true"></span><b>Pending Disposition: ${esc(c.name)}</b>` +
+          `<span class="o2-vbadge blocked">◆ ${Number(vs.confirmed_critical || 0)} critical</span></div>` +
+          `<p class="o2-sttxt">Critical finding confirmed under manual_approval mode. Confirm archival, worktree purge, or wait for patch &amp; retest.</p>` +
           `<div class="o2-stacts">` +
-          `<button type="button" class="o2-btn danger" data-act="annihilate" data-cid="${esc(c.cluster_id)}" data-disp="archive">Archive Cluster</button>` +
-          `<button type="button" class="o2-btn warn" data-act="annihilate" data-cid="${esc(c.cluster_id)}" data-disp="purge_worktree">Purge Temp Worktree</button>` +
+          `<button type="button" class="o2-btn danger" data-act="annihilate" data-confirm="1" data-cid="${esc(c.cluster_id)}" data-disp="archive">Archive Cluster</button>` +
+          `<button type="button" class="o2-btn warn" data-act="annihilate" data-confirm="1" data-cid="${esc(c.cluster_id)}" data-disp="purge_worktree">Purge Temp Worktree</button>` +
           `</div></section>`,
         );
       }
@@ -600,17 +676,17 @@
         <span class="spacer"></span>
         ${session && session.status === 'active' ? `<button type="button" class="o2-btn" data-act="session-ctrl" data-op="pause">Pause</button>` : ''}
         ${session && session.status === 'paused' ? `<button type="button" class="o2-btn" data-act="session-ctrl" data-op="resume">Resume</button>` : ''}
-        ${session && session.status !== 'closed' ? `<button type="button" class="o2-btn" data-act="session-ctrl" data-op="clear">Clear</button><button type="button" class="o2-btn" data-act="session-ctrl" data-op="close">Close</button>` : ''}
+        ${session && session.status !== 'closed' ? `<button type="button" class="o2-btn" data-act="session-ctrl" data-confirm="1" data-op="clear">Clear</button><button type="button" class="o2-btn" data-act="session-ctrl" data-confirm="1" data-op="close">Close</button>` : ''}
       </div>
     </section>`;
 
-    // 3. Running Activity Card (.o2-run)
+    // 3. Running Activity Card (.o2-run) — separated cleanly from open Findings
     const workers = agents.filter((a) => !isCoordAgent(a));
     const filteredWorkers = who ? workers.filter((a) => a.agent_id === who) : workers;
     const runningWorkers = filteredWorkers.filter((a) => !closed && !isDeadStatus(a.status) && (a.status === 'working' || a.unread_mentions > 0));
-    const openAttacks = attacks.filter((a) => a.status === 'open');
+    const openFindings = findings.filter((f) => ['open', 'challenged', 'patch_submitted', 'retesting', 'confirmed'].includes(f.status));
     let runHtml = '';
-    if (!closed && (runningWorkers.length || openAttacks.length)) {
+    if (!closed && runningWorkers.length) {
       const rows = runningWorkers.slice(0, 6).map((a) => {
         const lp = lastBy.get(a.agent_id);
         const isWork = a.status === 'working';
@@ -628,14 +704,24 @@
           </div>
         </li>`;
       }).join('');
-      const atkRows = openAttacks.slice(0, 3).map((atk) =>
-        `<li class="o2-runrow"><span class="o2-ti blocked"></span><div class="o2-runmain">` +
-        `<div class="o2-runtop"><b class="o2-runt">Attack: ${esc(atk.attack_type)}</b><span class="o2-pill warn">${esc(atk.attacker_cluster_id)} → ${esc(atk.target_cluster_id)}</span></div>` +
-        `<p class="o2-runnote">${esc(String(atk.evidence || '').slice(0, 96))}</p></div></li>`,
-      ).join('');
       runHtml = `<section class="o2-run" data-testid="agora-running-card">
-        <div class="o2-runh"><span class="o2-rundot" aria-hidden="true"></span><b>Running</b><em>${runningWorkers.length + openAttacks.length}</em><span class="o2-runph">${esc(snap.active_models?.length || 0)} active models</span></div>
-        <ul class="o2-runlist">${rows}${atkRows}</ul>
+        <div class="o2-runh"><span class="o2-rundot" aria-hidden="true"></span><b>Running</b><em>${runningWorkers.length}</em><span class="o2-runph">${esc(snap.active_models?.length || 0)} active models</span></div>
+        <ul class="o2-runlist">${rows}</ul>
+      </section>`;
+    }
+
+    let findingsHtml = '';
+    if (openFindings.length) {
+      const fRows = openFindings.slice(0, 4).map((f) => {
+        const sevCls = f.severity === 'critical' ? 'bad' : f.severity === 'major' ? 'warn' : '';
+        const src = f.reporter_cluster_id ? `${f.reporter_cluster_id} → ` : '';
+        return `<li class="o2-runrow"><span class="o2-ti blocked"></span><div class="o2-runmain">` +
+          `<div class="o2-runtop"><b class="o2-runt">${esc(f.title || f.category)}</b><span class="o2-pill ${sevCls}">${esc(f.severity)}</span><span class="o2-pill">${esc(f.status)}</span></div>` +
+          `<p class="o2-runnote">${esc(src + f.target_cluster_id)} · ${esc(String(f.evidence_ref || '').slice(0, 80))}</p></div></li>`;
+      }).join('');
+      findingsHtml = `<section class="o2-run" data-testid="agora-findings-card">
+        <div class="o2-runh"><span class="o2-stdot" style="background:var(--o2-warn)" aria-hidden="true"></span><b>Open Findings &amp; Challenges</b><em>${openFindings.length}</em></div>
+        <ul class="o2-runlist">${fRows}</ul>
       </section>`;
     }
 
@@ -647,13 +733,13 @@
     const ringCounts = {
       done: Math.max(0, livingCount - workingCount),
       running: workingCount,
-      blocked: openAttacks.length,
+      blocked: openFindings.length,
       bad: deadCount,
     };
     const pChips = [];
     if (workingCount) pChips.push(`<span class="o2-pchip info"><i></i>${workingCount} active</span>`);
-    if (openAttacks.length) pChips.push(`<span class="o2-pchip warn"><i></i>${openAttacks.length} open attack${openAttacks.length === 1 ? '' : 's'}</span>`);
-    if (clusters.length) pChips.push(`<span class="o2-pchip">${survivingClusters}/${clusters.length} clusters</span>`);
+    if (openFindings.length) pChips.push(`<span class="o2-pchip warn"><i></i>${openFindings.length} finding${openFindings.length === 1 ? '' : 's'}</span>`);
+    if (clusters.length) pChips.push(`<span class="o2-pchip">${survivingClusters}/${clusters.length} active</span>`);
     const recentEvs = (snap.events || []).slice(-6).reverse();
     const progBody = recentEvs.length
       ? `<ul class="o2-donelist">${recentEvs.map((ev) =>
@@ -678,14 +764,20 @@
       const cTeams = teams.filter((t) => t.cluster_id === c.cluster_id);
       const cRels = relations.filter((r) => r.source_cluster_id === c.cluster_id);
       const isOpen = uiState.openClusters.has(c.cluster_id);
-      const maxHp = Math.max(1, Number(c.max_integrity_hp) || 100);
-      const hp = Math.max(0, Number(c.integrity_hp ?? maxHp));
-      const hpPct = Math.round((hp / maxHp) * 100);
-      const hpCls = hp <= 0 ? 'zero' : hpPct <= 40 ? 'low' : '';
+      const vs = c.verification_summary || {};
+      const vStatus = c.verification_status || vs.verification_status || 'unverified';
       const isDead = c.status === 'annihilated';
-      const dotCls = isDead ? 'annihilated' : c.status === 'breached' ? 'breached' : cAgents.some((a) => a.status === 'working') ? 'running' : 'active';
-      const showManualAnnih = Boolean(session?.allow_adversarial && !isDead && (c.metadata?.pending_annihilation || session.elimination_mode === 'manual_approval'));
+      const dotCls = isDead ? 'annihilated' : c.status === 'pending_disposition' ? 'pending_disposition' : vStatus === 'blocked' ? 'blocked' : vStatus === 'challenged' ? 'challenged' : vStatus === 'retesting' ? 'retesting' : cAgents.some((a) => a.status === 'working') ? 'running' : 'active';
+      const showManualAnnih = Boolean(session?.allow_adversarial && !isDead && (c.status === 'pending_disposition' || session.elimination_mode === 'manual_approval'));
       const showVoteBtns = Boolean(session?.allow_adversarial && !isDead && session.elimination_mode === 'vote_elimination');
+      const vLabel = isDead ? 'ANNIHILATED' : c.status === 'pending_disposition' ? 'PENDING DISPOSITION' : vStatus;
+      const vBadge = `<span class="o2-vbadge ${esc(isDead ? 'blocked' : vStatus)}">${esc(vLabel)}</span>`;
+      const fBadge = vs.open_findings > 0
+        ? `<span class="o2-pill ${vs.open_critical > 0 ? 'bad' : 'warn'}">◆ ${vs.open_critical || 0} crit · ${vs.open_major || 0} maj</span>`
+        : '';
+      const gBadge = vs.total_gates > 0
+        ? `<span class="o2-pill ${vs.failed_gates > 0 ? 'bad' : vs.passed_gates === vs.total_gates ? 'ok' : ''}">${vs.passed_gates}/${vs.total_gates} gates</span>`
+        : '';
 
       const teamBadges = cTeams.map((t) => {
         const lock = t.private_room_enabled ? '🔒 ' : '';
@@ -708,11 +800,13 @@
         </button>
         ${c.mission ? `<p class="o2-thg">${esc(c.mission)}</p>` : ''}
         <div class="o2-thmeta">
-          ${session?.allow_adversarial ? `<span class="o2-hpwrap" title="Integrity HP">HP ${hp}/${maxHp}<span class="o2-hpbar ${hpCls}"><i style="width:${hpPct}%"></i></span></span>` : ''}
+          ${vBadge}
+          ${fBadge}
+          ${gBadge}
           ${teamBadges}
           ${relText ? `<span class="o2-pill">${esc(relText)}</span>` : ''}
-          <button type="button" class="o2-btn ghost" data-open-channel="#cluster:${esc(c.cluster_id)}">#cluster:${esc(c.cluster_id)}</button>
-          ${showManualAnnih ? `<button type="button" class="o2-btn danger" data-act="annihilate" data-cid="${esc(c.cluster_id)}" data-disp="archive">Annihilate</button>` : ''}
+          <button type="button" class="o2-btn ghost" data-open-channel="#cluster:${esc(c.cluster_id)}">🔒 #cluster:${esc(c.name)}</button>
+          ${showManualAnnih ? `<button type="button" class="o2-btn danger" data-act="annihilate" data-confirm="1" data-cid="${esc(c.cluster_id)}" data-disp="archive">Annihilate</button>` : ''}
           ${showVoteBtns ? `<button type="button" class="o2-btn warn" data-act="vote-elim" data-cid="${esc(c.cluster_id)}" data-vote="eliminate">Vote Elim</button><button type="button" class="o2-btn" data-act="vote-elim" data-cid="${esc(c.cluster_id)}" data-vote="spare">Spare</button>` : ''}
         </div>
         ${memberList}
@@ -773,9 +867,30 @@
       <div class="o2-crew">${allTile}${crewTiles}</div>
     </section>`;
 
-    el.innerHTML = `<div class="pane embedded"><div class="o2">${alertsHtml.join('')}${goalHtml}${runHtml}${progHtml}${threadsSection}${teamHtml}</div></div>`;
+    el.innerHTML = `<div class="pane embedded"><div class="o2">${alertsHtml.join('')}${goalHtml}${runHtml}${findingsHtml}${progHtml}${threadsSection}${teamHtml}</div></div>`;
     paintSprites(el);
     snapBees(el);
+
+    const _armConfirm = (btn) => {
+      if (btn.dataset.confirm !== '1') return true;
+      if (btn.dataset.armed !== '1') {
+        btn.dataset.armed = '1';
+        const orig = btn.textContent;
+        btn.classList.add('armed');
+        btn.textContent = `Confirm ${orig}?`;
+        setTimeout(() => {
+          if (btn.isConnected && btn.dataset.armed === '1') {
+            btn.dataset.armed = '';
+            btn.classList.remove('armed');
+            btn.textContent = orig;
+          }
+        }, 4000);
+        return false;
+      }
+      btn.dataset.armed = '';
+      btn.classList.remove('armed');
+      return true;
+    };
 
     // Wire events
     el.querySelectorAll('[data-act="select-session"]').forEach((sel) => {
@@ -786,12 +901,21 @@
       if (!btn) return;
       const act = btn.dataset.act;
       if (act === 'resolve-reset') {
+        if (!_armConfirm(btn)) return;
         hooks.onResolveReset?.(btn.dataset.req || '', btn.dataset.scope);
         return;
       }
       if (act === 'revoke-reset') { hooks.onRevokeReset?.(); return; }
-      if (act === 'session-ctrl') { hooks.onSessionControl?.(btn.dataset.op); return; }
-      if (act === 'annihilate') { hooks.onAnnihilate?.(btn.dataset.cid, btn.dataset.disp || 'archive'); return; }
+      if (act === 'session-ctrl') {
+        if (!_armConfirm(btn)) return;
+        hooks.onSessionControl?.(btn.dataset.op);
+        return;
+      }
+      if (act === 'annihilate') {
+        if (!_armConfirm(btn)) return;
+        hooks.onAnnihilate?.(btn.dataset.cid, btn.dataset.disp || 'archive');
+        return;
+      }
       if (act === 'vote-elim') { hooks.onVoteCluster?.(btn.dataset.cid, btn.dataset.vote); return; }
       if (act === 'toggle-prog') { uiState.progOpen = !uiState.progOpen; renderOverview(snap, el, hooks); return; }
       if (act === 'toggle-cluster') {
@@ -1127,26 +1251,32 @@
     const cells = [];
     const homed = new Set();
     for (const c of snap.clusters || []) {
-      const cst = rs.clusters.get(c.cluster_id) || { status: 'active', hp: 100, maxHp: 100 };
+      const cst = rs.clusters.get(c.cluster_id) || { status: 'active', verificationStatus: 'unverified', openFindings: 0, openCritical: 0, passedGates: 0, totalGates: 0 };
       const bees = workers.filter((a) => a.cluster_id === c.cluster_id).map((a) => a.agent_id);
       bees.forEach((id) => homed.add(id));
       const aliveBees = bees.filter((id) => rs.agents.get(id)?.alive !== false).length;
-      const frac = snap.session?.allow_adversarial
-        ? (cst.status === 'annihilated' ? 0 : cst.hp / cst.maxHp)
-        : (bees.length ? aliveBees / bees.length : 1);
+      const vs = cst.verificationStatus || 'unverified';
+      const subLabel = cst.status === 'annihilated'
+        ? 'ANNIHILATED'
+        : cst.status === 'pending_disposition'
+          ? 'PENDING'
+          : cst.openCritical > 0
+            ? `◆ ${cst.openCritical} crit`
+            : cst.totalGates > 0
+              ? `${cst.passedGates}/${cst.totalGates} gates`
+              : vs !== 'unverified'
+                ? vs
+                : `${aliveBees}/${bees.length} live`;
       cells.push({
         id: c.cluster_id,
         kind: 'cluster',
         title: c.name,
-        goal: c.mission || `${c.posture_mode} · ${cst.status}`,
+        goal: c.mission || `${c.posture_mode} · ${vs} · ${cst.status}`,
         status: cst.status,
-        hp: cst.hp,
-        maxHp: cst.maxHp,
+        verificationStatus: vs,
         bees,
-        frac,
-        subLabel: snap.session?.allow_adversarial
-          ? (cst.status === 'annihilated' ? 'ANNIHILATED' : `HP ${cst.hp}/${cst.maxHp}`)
-          : `${aliveBees}/${bees.length} live`,
+        frac: cst.status === 'annihilated' ? 0 : (cst.totalGates > 0 ? cst.passedGates / cst.totalGates : (bees.length ? aliveBees / bees.length : 1)),
+        subLabel,
       });
     }
     for (const t of (snap.teams || []).filter((x) => !x.cluster_id)) {
@@ -1244,9 +1374,10 @@
       const [q, r] = slots[k], x = ox + ux(q) * G, y = oy + uy(q, r) * G;
       cellCenter.set(c.id, { x, y });
       const dead = c.status === 'annihilated';
-      const breached = c.status === 'breached';
-      const cellCls = [dead ? 'annihilated' : breached ? 'breached' : (c.frac >= 1 ? 'full' : ''), c === selC ? 'sel' : ''].filter(Boolean).join(' ');
-      const progCls = dead ? 'zero' : (c.frac <= 0.4 ? 'low' : '');
+      const pendingDisp = c.status === 'pending_disposition';
+      const vSt = c.verificationStatus || 'unverified';
+      const cellCls = [dead ? 'annihilated' : pendingDisp ? 'pending_disposition' : vSt === 'blocked' ? 'blocked' : vSt === 'challenged' ? 'challenged' : (vSt === 'verified' ? 'full' : ''), c === selC ? 'sel' : ''].filter(Boolean).join(' ');
+      const progCls = dead || vSt === 'blocked' ? 'zero' : (vSt === 'challenged' || pendingDisp ? 'low' : '');
       const tip = `${c.title} · ${c.subLabel} · ${c.bees.map((id) => '@' + (agentById.get(id)?.display_name || id)).join(', ')}`;
       drawCell(x, y, c.frac, cellCls, progCls, tip, k, c.status, c.id);
       if (c === selC) selSvg = `<path class="hv-selring" d="${hex(x, y, R + 1.5, 0)}"/>`;
@@ -1261,6 +1392,7 @@
       }
       if (mode === 'mid') {
         const ty = y - K * R + 15;
+        const breached = vSt === 'challenged' || vSt === 'blocked' || pendingDisp;
         textSvg += `<text class="hv-t sm${dead ? ' dead' : ''}" x="${x.toFixed(1)}" y="${ty.toFixed(1)}">${esc(clip(c.title, Math.max(6, Math.floor((R + 8) / 6.2))))}</text>` +
           `<text class="hv-n sm${dead ? ' bad' : breached ? ' warn' : ''}" x="${x.toFixed(1)}" y="${(ty + 12).toFixed(1)}">${esc(c.subLabel)}</text>`;
         const show = c.bees.length > 3 ? c.bees.slice(0, 2) : c.bees, by = y + R * 0.34;
@@ -1274,6 +1406,7 @@
         return;
       }
       const ty = y - K * R + 24;
+      const breached = vSt === 'challenged' || vSt === 'blocked' || pendingDisp;
       textSvg += `<text class="hv-t${dead ? ' dead' : ''}" x="${x.toFixed(1)}" y="${ty.toFixed(1)}">${esc(clip(c.title, 15))}</text>` +
         `<text class="hv-n${dead ? ' bad' : breached ? ' warn' : ''}" x="${x.toFixed(1)}" y="${(ty + 14).toFixed(1)}">${esc(c.subLabel)}</text>`;
       const per = Math.max(2, Math.min(3, Math.floor((1.6 * R) / 50))), cap = per * 2;
@@ -1336,9 +1469,10 @@
     };
 
     let lines = '';
-    for (const atk of rs.openAttacks.values()) {
-      const a = cellCenter.get(atk.attacker_cluster_id), b = cellCenter.get(atk.target_cluster_id);
-      if (a && b) lines += link({ ...a, cellEdge: true }, { ...b, cellEdge: true }, 'attack');
+    for (const fnd of (rs.openFindings || new Map()).values()) {
+      const a = fnd.reporter_cluster_id && cellCenter.get(fnd.reporter_cluster_id);
+      const b = fnd.target_cluster_id && cellCenter.get(fnd.target_cluster_id);
+      if (a && b && fnd.reporter_cluster_id !== fnd.target_cluster_id) lines += link({ ...a, cellEdge: true }, { ...b, cellEdge: true }, 'attack');
     }
     if (curPost) {
       const fromPos = pos[curPost.author_agent_id] || pos[coord.agent_id];
@@ -1393,7 +1527,7 @@
       const queen = isCoordAgent(a);
       const ast = queen ? { status: snap.session?.status === 'active' ? 'working' : 'idle', alive: true, eliminated: false, retired: false }
         : (rs.agents.get(aid) || { status: 'idle', alive: true, eliminated: false, retired: false });
-      const hvSt = ast.eliminated ? 'eliminated' : ast.retired ? 'retired' : ast.status === 'working' ? 'working' : ast.status === 'waiting' ? 'wait' : 'idle';
+      const hvSt = !ast.born ? 'unborn' : ast.eliminated ? 'eliminated' : ast.retired ? 'retired' : ast.status === 'working' ? 'working' : ast.status === 'waiting' ? 'wait' : 'idle';
       const art = hvSt === 'working' ? 'working' : hvSt === 'wait' ? 'waiting_on' : 'landed';
       const size = pos[aid].size;
       let b = have.get(aid);
@@ -1458,7 +1592,7 @@
         `<button type="button" class="icon-btn" data-hvz="in" title="Zoom in" aria-label="Zoom in"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h9M8 3.5v9"/></svg></button>` +
         `<button type="button" class="icon-btn" data-hvz="fit" title="Fit Hive" aria-label="Fit Hive"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6V3h3M10 3h3v3M13 10v3h-3M6 13H3v-3"/></svg></button></div></div>` +
         `<div class="hv-view"><div class="hv-stage"><svg class="hv-svg" role="img" aria-label="Agora Hive honeycomb"></svg><div class="hv-bees"></div></div></div>` +
-        `<div class="hv-key" aria-hidden="true"><span><i class="hv-kd"></i>Integrity / Alive</span><span><i></i>Mention beam</span><span><i class="hv-ka"></i>Adversarial attack</span></div>` +
+        `<div class="hv-key" aria-hidden="true"><span><i class="hv-kd"></i>Verified / Alive</span><span><i></i>Mention beam</span><span><i class="hv-ka"></i>Open Finding</span></div>` +
         `<section class="hv-card" aria-live="polite" hidden></section></div></div>`;
       Object.assign(HV, { host: el, root: el.firstElementChild, key: '', sessionId: sid, beam: null, zoom: 1, zmax: 1, focus: null, geo: null, lastZoom: 1, dragged: false, sel: null, cellIds: [], cardHtml: null });
       const view = HV.root.querySelector('.hv-view');

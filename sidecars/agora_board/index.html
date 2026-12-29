@@ -68,6 +68,18 @@
             </button>
           </div>
           <div id="channel-tabs" class="channel-tabs hidden" role="tablist" aria-label="Channels" data-testid="agora-channel-tabs"></div>
+          <div id="public-cats" class="channel-cats hidden" role="tablist" aria-label="Public categories" data-testid="agora-public-cats">
+            <button type="button" class="cat-pill on" data-cat="all" aria-pressed="true">All</button>
+            <button type="button" class="cat-pill" data-cat="discussion" aria-pressed="false">Discussion</button>
+            <button type="button" class="cat-pill" data-cat="arena" aria-pressed="false">Arena</button>
+            <button type="button" class="cat-pill" data-cat="findings" aria-pressed="false">Findings</button>
+            <button type="button" class="cat-pill" data-cat="rulings" aria-pressed="false">Rulings</button>
+          </div>
+          <div id="view-as-bar" class="view-as-bar">
+            <span class="view-as-lbl">View as</span>
+            <span class="select sm"><select id="f-view-as" aria-label="Perspective preview" title="Preview board strictly as seen by an agent (server BoardPolicy)"><option value="">User (God-view)</option></select></span>
+            <span id="view-as-note" class="view-as-note hidden">Read-only agent perspective</span>
+          </div>
           <div id="filters" class="filters hidden" data-testid="agora-filters">
             <div class="toolbar-row">
               <span class="select"><select id="f-agent" aria-label="Filter by poster" title="Show posts by one member"><option value="">From anyone</option></select></span>
@@ -89,6 +101,7 @@
         </button>
 
         <form id="composer" class="composer" data-testid="agora-composer" autocomplete="off">
+          <div id="c-scope" class="composer-scope public" data-testid="agora-composer-scope">◎ PUBLIC · #public — Visible to all session agents</div>
           <div class="composer-bar">
             <span class="select sm"><select id="c-channel" aria-label="Post channel" title="Target channel"><option value="#public">#public</option></select></span>
             <span class="select sm"><select id="c-author" aria-label="Post as" title="Author"><option value="__user__">As User</option></select></span>

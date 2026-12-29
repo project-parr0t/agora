@@ -8,9 +8,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from server.combat_engine import adjudicate_attack, annihilate_cluster, cast_elimination_vote, submit_cluster_attack, submit_cluster_defense
+from server.combat_engine import annihilate_cluster, cast_elimination_vote
 from server.hive_db import connect_db
 from server.mcp_server import AgoraService
+from server.verification_engine import adjudicate_finding, respond_to_finding, submit_finding
 
 
 class TestClusterCombat(unittest.TestCase):
@@ -28,11 +29,11 @@ class TestClusterCombat(unittest.TestCase):
         )["structuredContent"]["session_id"]
         c1 = self.svc.call_tool(
             "agora_cluster_create",
-            {"session_id": sid, "name": "Red", "posture_mode": "adversarial", "workspace_path": ws_a, "max_integrity_hp": 100},
+            {"session_id": sid, "name": "Red", "posture_mode": "adversarial", "workspace_path": ws_a},
         )["structuredContent"]["cluster_id"]
         c2 = self.svc.call_tool(
             "agora_cluster_create",
-            {"session_id": sid, "name": "Blue", "posture_mode": "adversarial", "max_integrity_hp": 100},
+            {"session_id": sid, "name": "Blue", "posture_mode": "adversarial"},
         )["structuredContent"]["cluster_id"]
         a1 = self.svc.call_tool(
             "agora_agent_register",
@@ -48,42 +49,83 @@ class TestClusterCombat(unittest.TestCase):
         )["structuredContent"]["agent"]["agent_id"]
         return sid, c1, c2, a1, a2, a3
 
-    def test_evidence_ko_and_invalid_backfire(self):
-        sid, c1, c2, a1, a2, _ = self._setup_arena("evidence_ko")
+    def test_evidence_disposition_and_dismissed_zero_penalty(self):
+        sid, c1, c2, a1, a2, _ = self._setup_arena("evidence_disposition")
         conn = connect_db(self.svc.db_path)
         try:
-            atk = submit_cluster_attack(conn, sid, c1, c2, a1, "counterexample", "Input x=0 crashes handler")
-            submit_cluster_defense(conn, atk["attack_id"], a2, "Guarded on line 14")
-            ver = adjudicate_attack(conn, atk["attack_id"], "arbiter", "invalid", damage=20, rationale="Unreproduced claim")
-            self.assertEqual(ver["verdict"], "invalid")
-            red_hp = conn.execute("SELECT integrity_hp FROM clusters WHERE cluster_id = ?", (c1,)).fetchone()["integrity_hp"]
-            self.assertEqual(red_hp, 80)
+            fnd = submit_finding(
+                conn, sid, c2, "counterexample", "Input x=0 crashes handler",
+                reporter_cluster_id=c1, reporter_agent_id=a1, severity="major",
+            )
+            respond_to_finding(conn, fnd["finding_id"], a2, "Guarded on line 14", response_type="rebuttal")
+            ver = adjudicate_finding(conn, fnd["finding_id"], "arbiter", "dismissed", rationale="Unreproduced claim")
+            self.assertEqual(ver["verdict"], "dismissed")
+            # Zero backfire penalty on reporter!
+            red_row = conn.execute("SELECT status, verification_status FROM clusters WHERE cluster_id = ?", (c1,)).fetchone()
+            self.assertEqual(red_row["status"], "active")
+            self.assertEqual(red_row["verification_status"], "unverified")
 
-            ko_atk = submit_cluster_attack(conn, sid, c1, c2, a1, "exploit_poc", "Verified crash PoC")
-            ko_ver = adjudicate_attack(conn, ko_atk["attack_id"], "arbiter", "knockout", rationale="Confirmed crash")
-            self.assertEqual(ko_ver["annihilation"]["status"], "ANNIHILATED")
+            crit = submit_finding(
+                conn, sid, c2, "exploit_poc", "Verified crash PoC",
+                reporter_cluster_id=c1, reporter_agent_id=a1, severity="critical",
+            )
+            # Without trigger_disposition, cluster stays blocked (patchable) rather than dying automatically.
+            r1 = adjudicate_finding(conn, crit["finding_id"], "arbiter", "confirmed", severity="critical", rationale="Confirmed crash")
+            self.assertIsNone(r1["annihilation"])
+            self.assertEqual(r1["verification_status"], "blocked")
+
+            # Explicit patch + resolve restores cluster cleanly.
+            respond_to_finding(conn, crit["finding_id"], a2, "Fixed null guard", response_type="patch", patch_ref="commit:abc123")
+            r2 = adjudicate_finding(conn, crit["finding_id"], "arbiter", "resolved", rationale="Retest green", verification_ref="test:ok")
+            self.assertEqual(r2["verification_status"], "unverified")
             blue_st = conn.execute("SELECT status FROM clusters WHERE cluster_id = ?", (c2,)).fetchone()["status"]
-            self.assertEqual(blue_st, "annihilated")
+            self.assertEqual(blue_st, "active")
+
+            # Explicit trigger_disposition=True in evidence_disposition annihilates safely.
+            crit2 = submit_finding(
+                conn, sid, c2, "fatal_flaw", "Unfixable design flaw",
+                reporter_cluster_id=c1, reporter_agent_id=a1, severity="critical",
+            )
+            r3 = adjudicate_finding(conn, crit2["finding_id"], "arbiter", "confirmed", severity="critical", trigger_disposition=True)
+            self.assertEqual(r3["annihilation"]["status"], "ANNIHILATED")
         finally:
             conn.close()
 
-    def test_manual_approval_mode_queues_instead_of_auto_kill(self):
+    def test_manual_approval_mode_queues_first_class_pending_disposition(self):
         sid, c1, c2, a1, _, _ = self._setup_arena("manual_approval")
         conn = connect_db(self.svc.db_path)
         try:
-            atk = submit_cluster_attack(conn, sid, c1, c2, a1, "fatal_flaw", "Fatal flaw verified")
-            ver = adjudicate_attack(conn, atk["attack_id"], "arbiter", "knockout", rationale="Lethal")
-            self.assertTrue(ver["pending_manual_approval"])
+            fnd = submit_finding(
+                conn, sid, c2, "fatal_flaw", "Fatal flaw verified",
+                reporter_cluster_id=c1, reporter_agent_id=a1, severity="critical",
+            )
+            ver = adjudicate_finding(conn, fnd["finding_id"], "arbiter", "confirmed", severity="critical", rationale="Lethal")
+            self.assertTrue(ver["pending_disposition"])
             self.assertIsNone(ver["annihilation"])
             blue_st = conn.execute("SELECT status FROM clusters WHERE cluster_id = ?", (c2,)).fetchone()["status"]
-            self.assertNotEqual(blue_st, "annihilated")
+            self.assertEqual(blue_st, "pending_disposition")
         finally:
             conn.close()
 
-    def test_vote_elimination(self):
-        sid, c1, c2, a1, a2, a3 = self._setup_arena("vote_elimination")
+    def test_vote_elimination_never_bypassed_by_adjudication(self):
+        sid, c1, c2, a1, a2, _ = self._setup_arena("vote_elimination")
         conn = connect_db(self.svc.db_path)
         try:
+            # NC-H1: critical confirmed finding in vote_elimination MUST NOT auto-annihilate!
+            fnd = submit_finding(
+                conn, sid, c2, "fatal_flaw", "Critical issue",
+                reporter_cluster_id=c1, reporter_agent_id=a1, severity="critical",
+            )
+            ver = adjudicate_finding(
+                conn, fnd["finding_id"], "arbiter", "confirmed", severity="critical",
+                rationale="Valid critical finding", trigger_disposition=True,
+            )
+            self.assertIsNone(ver["annihilation"])
+            self.assertFalse(ver["pending_disposition"])
+            blue_st = conn.execute("SELECT status FROM clusters WHERE cluster_id = ?", (c2,)).fetchone()["status"]
+            self.assertEqual(blue_st, "active")
+
+            # Voting reaching quorum DOES annihilate cleanly.
             cast_elimination_vote(conn, sid, c2, a1, "eliminate", "Missed spec")
             r2 = cast_elimination_vote(conn, sid, c2, a2, "eliminate", "Concede")
             self.assertIsNotNone(r2["annihilation"])
@@ -97,7 +139,7 @@ class TestClusterCombat(unittest.TestCase):
         sentinel = external_dir / "keep_me.txt"
         sentinel.write_text("safe", encoding="utf-8")
 
-        sid, c1, _, _, _, _ = self._setup_arena("evidence_ko", ws_a=str(external_dir))
+        sid, c1, _, _, _, _ = self._setup_arena("evidence_disposition", ws_a=str(external_dir))
         conn = connect_db(self.svc.db_path)
         try:
             res = annihilate_cluster(conn, sid, c1, disposition="purge_worktree", plugin_data_dir=self.svc.data_dir)
@@ -106,11 +148,10 @@ class TestClusterCombat(unittest.TestCase):
         finally:
             conn.close()
 
-        # Registered temp worktree inside plugin_data_dir/worktrees/ IS purged cleanly.
         temp_wt = self.svc.worktrees_dir / "wt_disposable"
         temp_wt.mkdir(parents=True)
         (temp_wt / "temp.txt").write_text("bye", encoding="utf-8")
-        sid2, c2, _, _, _, _ = self._setup_arena("evidence_ko", ws_a=str(temp_wt))
+        sid2, c2, _, _, _, _ = self._setup_arena("evidence_disposition", ws_a=str(temp_wt))
         conn = connect_db(self.svc.db_path)
         try:
             res2 = annihilate_cluster(conn, sid2, c2, disposition="purge_worktree", plugin_data_dir=self.svc.data_dir)

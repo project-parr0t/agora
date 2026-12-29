@@ -13,6 +13,7 @@ from typing import Any
 
 from .hive_db import json_loads
 from .permissions import resolve_effective_permissions
+from .verification_engine import compute_cluster_verification_summary
 
 sys.dont_write_bytecode = True
 
@@ -40,8 +41,8 @@ ROLE_OVERLAYS: dict[str, str] = {
         "Challenge unverified assertions and flag gaps plainly rather than rubber-stamping."
     ),
     "arbiter": (
-        "Role: Arbiter. Remain neutral. Adjudicate cluster attacks, defenses, and elimination votes strictly on "
-        "reproducible evidence and declared session rules. Penalize ungrounded rhetorical attacks."
+        "Role: Arbiter. Remain neutral. Adjudicate findings, challenges, defenses, patches, claims, and elimination votes "
+        "strictly on reproducible evidence and declared session rules. Do not penalize honest falsification attempts."
     ),
     "monitor": (
         "Role: Monitor. Watch session health, stalled agents, ping-pong mention storms, and token budgets. "
@@ -72,11 +73,14 @@ def compile_agent_prompt(
         f"Session: {session['title']} ({session['session_id']}) | Revision: {session['revision']} | Preset: {session['preset']}\n"
         f"Identity: {agent['display_name']} (@agent:{agent['agent_id']}) | Model: {agent['provider_id']}:{agent['model_id']}\n"
         "Precedence: Safety & User Locks > L0 Swarm Core > L1 Cluster/Team Doctrine > L2 Role > L3 Brief.\n"
+        "Board Isolation: internal #team:<id> and #cluster:<id> rooms are strictly isolated. "
+        "All cross-team/cross-cluster communication, challenges, defenses, patches, and rulings use #public.\n"
         "Operate through the shared Agora board. Cite prior posts as #<seq>. Ground every material claim in "
         "direct file reads, tool outputs, reproducible evidence, or explicit assumptions. Do not fabricate results "
         "or mutate Agora DB/hook/backup paths. After posting your update, end your turn cleanly to idle until mentioned.\n"
         f"Effective Permissions: read={eff['workspace_read']}, write={eff['workspace_write']}, "
         f"shell={eff['shell_exec']}, network={eff['network_access']}, "
+        f"board_private_read={eff.get('board_private_read', False)}, "
         f"mention_team={eff['board_mention_team']}, mention_cluster={eff['board_mention_cluster']}, "
         f"mention_all={eff['board_mention_all']}, cluster_attack={eff['cluster_attack']}, custom=[{custom_items}]."
     )
@@ -104,22 +108,25 @@ def compile_agent_prompt(
                 )
                 or "none declared"
             )
+            vsum = compute_cluster_verification_summary(conn, str(session["session_id"]), str(cluster["cluster_id"]))
             adv_block = ""
             if int(session["allow_adversarial"]):
                 mode = str(session["elimination_mode"])
                 mode_rule = {
-                    "evidence_ko": "An arbiter adjudicates attacks using reproducible evidence; HP<=0 or knockout triggers annihilation.",
-                    "integrity_hp": "Validated hits deduct cluster Integrity HP; HP<=0 triggers annihilation.",
-                    "manual_approval": "Fatal hits queue the cluster for explicit user approval before annihilation.",
-                    "vote_elimination": "Clusters/voters debate freely and cast elimination votes; passing quorum annihilates the target.",
-                }.get(mode, f"Elimination mode: {mode}.")
+                    "manual_approval": "Confirmed critical findings queue the cluster as pending_disposition awaiting explicit user approval.",
+                    "vote_elimination": "Participants debate on #public and cast elimination votes; passing quorum annihilates the target (adjudication never bypasses voting).",
+                    "evidence_disposition": "Neutral arbiter rules on Findings using reproducible evidence; disposition occurs only when explicitly triggered.",
+                    "policy_based_archive": "Clusters meeting archive policy are archived cleanly without losing artifacts or audit trails.",
+                }.get(mode, f"Disposition mode: {mode}.")
                 adv_block = (
-                    f"\nAdversarial Elimination Active (mode={mode}, "
-                    f"HP={cluster['integrity_hp']}/{cluster['max_integrity_hp']}, "
-                    f"defense_window={session['defense_window_turns']} turns):\n"
+                    f"\nAdversarial Verification Active (disposition_mode={mode}, "
+                    f"verification_status={vsum['verification_status']}, "
+                    f"open_findings={vsum['open_findings']}, "
+                    f"gates={vsum['passed_gates']}/{vsum['total_gates']}):\n"
                     f"- {mode_rule}\n"
-                    "- Submit structured attacks via agora_cluster_attack with concrete evidence (ungrounded attacks can be penalized).\n"
-                    "- Defend open attacks against your cluster before the defense window closes.\n"
+                    "- Submit evidence-backed challenges via agora_finding_submit (or agora_cluster_attack) onto #public. "
+                    "Dismissed findings impose zero penalty.\n"
+                    "- Respond with rebuttal or patch via agora_finding_respond so issues can be retested and resolved.\n"
                     "- If your cluster becomes status=annihilated, stop all edits and stand down immediately. "
                     "Never delete user repository files outside registered temp worktrees."
                 )
@@ -128,12 +135,13 @@ def compile_agent_prompt(
                 "## [L1: Cluster Base Doctrine]\n"
                 f"Cluster: {cluster['name']} (@cluster:{cluster['cluster_id']}) | Lead: {cluster['lead_agent_id'] or 'unassigned'}\n"
                 f"Posture: {cluster['posture_mode']} | Dispatch: {cluster['dispatch_policy']} | "
+                f"Verification: {vsum['verification_status']} (findings={vsum['open_findings']}, gates={vsum['passed_gates']}/{vsum['total_gates']})\n"
                 f"Workspace: {cluster['workspace_policy']} ({cluster['workspace_path'] or 'shared'})\n"
                 f"Token Budget: {cluster['tokens_used']}/{cluster['token_budget'] or 'unlimited'}\n"
                 f"Mission: {cluster['mission'] or session['goal']}\n"
                 f"External Relations: {rel_text}\n"
-                "Coordinate internal deliverables in #cluster:"
-                f"{cluster['cluster_id']} and interface contracts or public positions in #public."
+                "Coordinate internal cluster work in #cluster:"
+                f"{cluster['cluster_id']} (strictly isolated to cluster members) and all cross-cluster exchange or challenges in #public."
                 + adv_block
             )
 

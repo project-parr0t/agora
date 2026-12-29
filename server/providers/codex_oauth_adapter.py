@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from .base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, write_receipt
+from .base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, models_match, write_receipt
 
 sys.dont_write_bytecode = True
 
@@ -265,6 +265,7 @@ class CodexOAuthAdapter(ProviderAdapter):
 
         thread_id = session_handle
         texts: list[str] = []
+        reported_raw = ""
         in_tok = 0
         out_tok = 0
         for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
@@ -278,6 +279,18 @@ class CodexOAuthAdapter(ProviderAdapter):
             if not isinstance(ev, dict):
                 continue
             etype = str(ev.get("type") or "")
+            if not reported_raw:
+                cand = ev.get("model")
+                if not (isinstance(cand, str) and cand.strip()):
+                    sess_obj = ev.get("session")
+                    if isinstance(sess_obj, dict):
+                        cand = sess_obj.get("model")
+                if not (isinstance(cand, str) and cand.strip()):
+                    turn_obj = ev.get("turn")
+                    if isinstance(turn_obj, dict):
+                        cand = turn_obj.get("model")
+                if isinstance(cand, str) and cand.strip():
+                    reported_raw = cand.strip()
             if etype == "thread.started" and ev.get("thread_id"):
                 thread_id = str(ev["thread_id"])
             elif etype == "item.completed":
@@ -293,19 +306,39 @@ class CodexOAuthAdapter(ProviderAdapter):
         if not final_text:
             return ProviderTurnResult(
                 ok=False, provider_id=self.provider_id, requested_model=model_id,
-                reported_model=model_id, text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
+                reported_model=reported_raw or "unverified", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
                 error="codex exec returned no assistant message.",
+                model_verified=False,
             )
 
+        if reported_raw:
+            if not models_match(model_id, reported_raw):
+                return ProviderTurnResult(
+                    ok=False,
+                    provider_id=self.provider_id,
+                    requested_model=model_id,
+                    reported_model=reported_raw,
+                    text="",
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    error=f"MODEL_MISMATCH: requested '{model_id}' but Codex CLI reported '{reported_raw}'.",
+                    model_verified=False,
+                )
+            reported = reported_raw
+            model_verified = True
+        else:
+            reported = "unverified"
+            model_verified = False
+
         r_sha, r_path = write_receipt(
-            receipts_dir, self.provider_id, model_id, model_id, prompt, final_text,
+            receipts_dir, self.provider_id, model_id, reported, prompt, final_text,
             {"input_tokens": in_tok, "output_tokens": out_tok},
+            model_verified=model_verified,
         )
         return ProviderTurnResult(
             ok=True,
             provider_id=self.provider_id,
             requested_model=model_id,
-            reported_model=model_id,
+            reported_model=reported,
             text=final_text,
             session_handle=thread_id,
             input_tokens=in_tok,
@@ -313,4 +346,5 @@ class CodexOAuthAdapter(ProviderAdapter):
             elapsed_ms=int((time.monotonic() - t0) * 1000),
             receipt_sha256=r_sha,
             receipt_path=r_path,
+            model_verified=model_verified,
         )

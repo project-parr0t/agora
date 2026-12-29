@@ -12,7 +12,7 @@ import tempfile
 import time
 from typing import Any
 
-from .base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, write_receipt
+from .base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, models_match, write_receipt
 
 sys.dont_write_bytecode = True
 
@@ -25,14 +25,7 @@ DEFAULT_CLAUDE_MODELS: list[tuple[str, str]] = [
 ]
 
 
-def _models_match(requested: str, reported: str) -> bool:
-    req = requested.strip().lower()
-    rep = reported.strip().lower()
-    if not rep or req == rep:
-        return True
-    if req in ("sonnet", "opus", "haiku"):
-        return f"-{req}-" in rep or rep.startswith(f"claude-{req}") or rep == req
-    return rep.startswith(req + "-")
+_models_match = models_match
 
 
 def _reserve_isolated_dir(parent_dir: Path | None = None) -> Path:
@@ -276,20 +269,41 @@ class ClaudeCliAdapter(ProviderAdapter):
                 error="claude CLI returned an empty result.",
             )
 
-        reported = str(data.get("model") or "")
-        if not reported and isinstance(data.get("modelUsage"), dict) and len(data["modelUsage"]) == 1:
-            reported = str(next(iter(data["modelUsage"])))
-        if reported and not _models_match(model_id, reported):
-            return ProviderTurnResult(
-                ok=False,
-                provider_id=self.provider_id,
-                requested_model=model_id,
-                reported_model=reported,
-                text="",
-                elapsed_ms=int((time.monotonic() - t0) * 1000),
-                error=f"MODEL_MISMATCH: requested '{model_id}' but Claude CLI reported '{reported}'.",
-            )
-        reported = reported or model_id
+        reported_raw = str(data.get("model") or "").strip()
+        model_verified = False
+        if reported_raw:
+            if not models_match(model_id, reported_raw):
+                return ProviderTurnResult(
+                    ok=False,
+                    provider_id=self.provider_id,
+                    requested_model=model_id,
+                    reported_model=reported_raw,
+                    text="",
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    error=f"MODEL_MISMATCH: requested '{model_id}' but Claude CLI reported '{reported_raw}'.",
+                    model_verified=False,
+                )
+            reported = reported_raw
+            model_verified = True
+        elif isinstance(data.get("modelUsage"), dict) and data["modelUsage"]:
+            keys = [str(k).strip() for k in data["modelUsage"].keys() if str(k).strip()]
+            matched = [k for k in keys if models_match(model_id, k)]
+            if not matched:
+                return ProviderTurnResult(
+                    ok=False,
+                    provider_id=self.provider_id,
+                    requested_model=model_id,
+                    reported_model=",".join(sorted(keys)),
+                    text="",
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    error=f"MODEL_MISMATCH: requested '{model_id}' but Claude CLI modelUsage reported {sorted(keys)}.",
+                    model_verified=False,
+                )
+            reported = matched[0]
+            model_verified = True
+        else:
+            reported = "unverified"
+            model_verified = False
 
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         in_tok = int(usage.get("input_tokens") or 0)
@@ -299,6 +313,7 @@ class ClaudeCliAdapter(ProviderAdapter):
         r_sha, r_path = write_receipt(
             receipts_dir, self.provider_id, model_id, reported, prompt, text,
             {"input_tokens": in_tok, "output_tokens": out_tok},
+            model_verified=model_verified,
         )
         return ProviderTurnResult(
             ok=True,
@@ -312,4 +327,5 @@ class ClaudeCliAdapter(ProviderAdapter):
             elapsed_ms=int((time.monotonic() - t0) * 1000),
             receipt_sha256=r_sha,
             receipt_path=r_path,
+            model_verified=model_verified,
         )

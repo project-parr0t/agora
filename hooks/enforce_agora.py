@@ -28,11 +28,16 @@ from server.hive_db import connect_db, db_path_for_dir, get_default_data_dir, in
 
 PROTECTED_MARKERS = (
     "agora.sqlite3",
+    "agora.sqlite3-wal",
+    "agora.sqlite3-shm",
     "enforce_agora.py",
+    "hooks.json",
     "hive_reset_grants",
+    "/agora/backups/",
+    "agora/backups",
 )
 MUTATING_SHELL_RE = re.compile(
-    r"(?:\b(?:rm|del|erase|rmdir|mv|move|cp|copy|touch|Remove-Item|Set-Content|Add-Content|Out-File|Clear-Content|Move-Item|Copy-Item|New-Item|sed\s+-i|tee)\b|(?:^|[^0-9&])>>?(?!=)\s*\S+)",
+    r"(?:\b(?:rm|del|erase|rmdir|mv|move|cp|copy|touch|truncate|Remove-Item|Set-Content|Add-Content|Out-File|Clear-Content|Move-Item|Copy-Item|New-Item|sed\s+-i|tee|python|python3|py|sqlite3|node|powershell|pwsh|cmd|bash|sh|icacls|chmod|chown|attrib)\b|(?:^|[^0-9&])>>?(?!=)\s*\S+)",
     re.IGNORECASE,
 )
 NEGATION_RE = re.compile(
@@ -117,9 +122,13 @@ def _extract_cmd(args: dict[str, Any]) -> str:
 def _resolve_mcp_tool(tool_name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     tn = tool_name.lower()
     if tn == "call_mcp_tool":
-        inner = str(args.get("ToolName") or args.get("toolName") or "").lower()
-        inner_args = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else {}
-        return inner, inner_args
+        raw_inner = args.get("ToolName") if "ToolName" in args else args.get("toolName")
+        if not isinstance(raw_inner, str) or not raw_inner.strip():
+            raise ValueError("call_mcp_tool requires a non-empty string ToolName.")
+        raw_inner_args = args.get("Arguments") if "Arguments" in args else args.get("arguments")
+        if raw_inner_args is not None and not isinstance(raw_inner_args, dict):
+            raise ValueError("call_mcp_tool Arguments must be an object.")
+        return raw_inner.strip().lower(), (raw_inner_args if raw_inner_args is not None else {})
     return tn, args
 
 
@@ -195,13 +204,33 @@ def _handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
 def _handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
-        return {"decision": "allow"}
-    tool_name = str(tool_call.get("name") or "")
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+        return {
+            "decision": "deny",
+            "reason": "AGORA ENFORCER: Invalid PreToolUse toolCall.",
+        }
+    raw_name = tool_call.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return {
+            "decision": "deny",
+            "reason": "AGORA ENFORCER: Tool name must be a non-empty string.",
+        }
+    tool_name = raw_name.strip()
+    raw_args = tool_call.get("args")
+    if raw_args is not None and not isinstance(raw_args, dict):
+        return {
+            "decision": "deny",
+            "reason": "AGORA ENFORCER: toolCall.args must be an object.",
+        }
+    args: dict[str, Any] = raw_args if raw_args is not None else {}
     conv = str(payload.get("conversationId") or "default")
     user_input = str(payload.get("lastUserInput") or "")
 
     tn_lower = tool_name.lower()
+    if tn_lower == "call_mcp_tool" and not isinstance(raw_args, dict):
+        return {
+            "decision": "deny",
+            "reason": "AGORA ENFORCER: call_mcp_tool requires an args object.",
+        }
 
     # 1. Hard block file edits targeting immutable Agora DB / hook / grant paths.
     if tn_lower in ("write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"):
@@ -212,18 +241,26 @@ def _handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 "reason": "AGORA ANTI-TAMPERING: Direct edits to Agora SQLite DB, backups, or hook guards are forbidden.",
             }
 
-    # 2. Hard block shell mutations targeting Agora DB / hook paths.
+    # 2. Hard block shell mutations targeting Agora DB / hook / backup paths.
+    #    Match against raw command (not quote-stripped) so `python -c "...sqlite3..."`
+    #    and `sqlite3 agora.sqlite3 "DELETE ..."` cannot bypass the check.
     if tn_lower == "run_command":
         cmd = _extract_cmd(args)
-        cmd_lower = cmd.lower()
-        if any(m in cmd_lower for m in PROTECTED_MARKERS) and MUTATING_SHELL_RE.search(_strip_quoted(cmd)):
+        cmd_norm = cmd.replace("\\", "/").lower()
+        if any(m in cmd_norm for m in PROTECTED_MARKERS) and MUTATING_SHELL_RE.search(cmd):
             return {
                 "decision": "deny",
-                "reason": "AGORA ANTI-TAMPERING: Shell mutation against Agora DB/hooks/grants is forbidden.",
+                "reason": "AGORA ANTI-TAMPERING: Shell mutation against Agora DB/hooks/backups/grants is forbidden.",
             }
 
     # 3. Block LLM access to app-only MCP tools + enforce Hive Reset grant gate.
-    inner_name, inner_args = _resolve_mcp_tool(tool_name, args)
+    try:
+        inner_name, inner_args = _resolve_mcp_tool(tool_name, args)
+    except ValueError as exc:
+        return {
+            "decision": "deny",
+            "reason": f"AGORA ENFORCER: {exc}",
+        }
     if inner_name.startswith("agora_app_") or inner_name.endswith("__agora_app_sync") or "__agora_app_" in inner_name:
         return {
             "decision": "deny",

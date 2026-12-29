@@ -1,46 +1,38 @@
 /**
- * Agora Hive & Swarm Board sidecar backend.
+ * Agora Hive & Swarm Board Sidecar server.
  *
- * Serves static UI files (Swarm-parity monochrome pane + pixel bees) and
- * bridges /api/agora + /api/agora/action to ../../server/sidecar_api.py.
- * Zero npm dependencies; imports SidecarApp/Response from AGY's sidecar_sdk.
+ * Uses a persistent Python JSON-line bridge (`server/sidecar_api.py serve`)
+ * so background polling never spawns cold Python processes per tick.
  */
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SidecarApp, Response } from 'sidecar_sdk';
+import { Response, SidecarApp } from '@antigravity/sidecar';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const BRIDGE_TIMEOUT_MS = 25000;
 
 const STATIC = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
   '/hive.css': ['hive.css', 'text/css; charset=utf-8'],
-  '/hive.js': ['hive.js', 'application/javascript; charset=utf-8'],
-  '/mcp_bridge.js': ['mcp_bridge.js', 'application/javascript; charset=utf-8'],
-  '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
+  '/hive.js': ['hive.js', 'text/javascript; charset=utf-8'],
+  '/mcp_bridge.js': ['mcp_bridge.js', 'text/javascript; charset=utf-8'],
+  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
 };
-
-const BRIDGE_TIMEOUT_MS = 30_000;
-
-function resolvePythonBin() {
-  const custom = (process.env.AGORA_PYTHON || '').trim();
-  if (custom) return custom;
-  return process.platform === 'win32' ? 'python' : 'python3';
-}
 
 function resolveSidecarApiPath() {
   const candidates = [
     resolve(__dirname, '..', '..', 'server', 'sidecar_api.py'),
-  ];
-  const pluginRoot = (process.env.AGORA_PLUGIN_ROOT || '').trim();
-  if (pluginRoot) {
-    candidates.push(resolve(pluginRoot, 'server', 'sidecar_api.py'));
-  }
-  for (const cand of candidates) {
-    if (existsSync(cand)) return cand;
-  }
-  return candidates[0];
+    process.env.PLUGIN_ROOT ? resolve(process.env.PLUGIN_ROOT, 'server', 'sidecar_api.py') : '',
+  ].filter(Boolean);
+  return candidates.find((p) => existsSync(p)) || candidates[0];
+}
+
+function resolvePythonBin() {
+  const envPy = (process.env.AGORA_PYTHON || process.env.PYTHON || '').trim();
+  if (envPy) return envPy;
+  return process.platform === 'win32' ? 'python' : 'python3';
 }
 
 function resolveDataDir() {
@@ -51,15 +43,25 @@ function resolveDataDir() {
   );
 }
 
-function runBridge(cliArgs, stdinPayload = null) {
-  const pyBin = resolvePythonBin();
-  const scriptPath = resolveSidecarApiPath();
-  if (!existsSync(scriptPath)) {
-    return Promise.reject(new Error(`Agora sidecar_api.py not found at ${scriptPath}`));
+class PersistentBridge {
+  constructor() {
+    this.child = null;
+    this.dataDir = '';
+    this.nextId = 1;
+    this.pending = new Map();
+    this.closed = false;
   }
 
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(pyBin, ['-B', scriptPath, ...cliArgs], {
+  _spawn(dataDir) {
+    const pyBin = resolvePythonBin();
+    const scriptPath = resolveSidecarApiPath();
+    if (!existsSync(scriptPath)) {
+      throw new Error(`Agora sidecar_api.py not found at ${scriptPath}`);
+    }
+    const args = ['-B', scriptPath, 'serve'];
+    if (dataDir) args.push('--data-dir', dataDir);
+
+    const child = spawn(pyBin, args, {
       cwd: dirname(dirname(scriptPath)),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -67,57 +69,104 @@ function runBridge(cliArgs, stdinPayload = null) {
         ...process.env,
         PYTHONUTF8: '1',
         PYTHONIOENCODING: 'utf-8',
+        PYTHONUNBUFFERED: '1',
       },
     });
+    this.child = child;
+    this.dataDir = dataDir;
+    let buf = '';
+    child.stdout.setEncoding('utf8');
 
-    const stdoutChunks = [];
-    const stderrChunks = [];
-    let settled = false;
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try { child.kill(); } catch {}
-      rejectPromise(new Error(`sidecar_api.py timed out after ${BRIDGE_TIMEOUT_MS}ms`));
-    }, BRIDGE_TIMEOUT_MS);
-
-    child.stdout.on('data', (chunk) => stdoutChunks.push(chunk));
-    child.stderr.on('data', (chunk) => stderrChunks.push(chunk));
-
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      rejectPromise(new Error(`Failed to spawn ${pyBin}: ${err.message}`));
-    });
-
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      const stdout = Buffer.concat(stdoutChunks).toString('utf-8').trim();
-      const stderr = Buffer.concat(stderrChunks).toString('utf-8').trim();
-      if (stdout) {
+    child.stdout.on('data', (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
         try {
-          const parsed = JSON.parse(stdout);
-          resolvePromise(parsed);
-          return;
-        } catch (parseErr) {
-          rejectPromise(new Error(`Invalid JSON from sidecar_api.py (exit ${code}): ${parseErr.message}`));
-          return;
+          msg = JSON.parse(line);
+        } catch {
+          continue;
         }
+        const entry = this.pending.get(msg.id);
+        if (!entry || entry.child !== child) continue;
+        this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.ok) entry.resolve(msg.result);
+        else entry.reject(new Error(msg.error || msg.result?.summary || 'Bridge error'));
       }
-      rejectPromise(
-        new Error(stderr || `sidecar_api.py exited with code ${code} without output`),
-      );
     });
 
-    if (stdinPayload !== null) {
-      child.stdin.write(JSON.stringify(stdinPayload));
+    child.stderr.on('data', () => {
+      // Drain stderr so child never blocks on a full pipe.
+    });
+
+    const onExit = (reason) => {
+      if (this.child === child) this.child = null;
+      for (const [id, entry] of this.pending.entries()) {
+        if (entry.child !== child) continue;
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        entry.reject(new Error(reason));
+      }
+    };
+    child.on('error', (err) => onExit(`Failed to spawn ${pyBin}: ${err.message}`));
+    child.on('close', (code) => onExit(`sidecar_api.py bridge exited (${code})`));
+  }
+
+  _ensure(dataDir) {
+    if (this.closed) throw new Error('Bridge closed');
+    if (this.child && this.child.exitCode === null && !this.child.killed && this.dataDir === dataDir) {
+      return;
     }
-    child.stdin.end();
-  });
+    if (this.child) {
+      try { this.child.kill(); } catch {}
+      this.child = null;
+    }
+    this._spawn(dataDir);
+  }
+
+  request(cmd, params, dataDir = '') {
+    try {
+      this._ensure(dataDir);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const id = this.nextId++;
+    const child = this.child;
+    return new Promise((resolvePromise, rejectPromise) => {
+      const timer = setTimeout(() => {
+        const cur = this.pending.get(id);
+        if (!cur || cur.child !== child) return;
+        this.pending.delete(id);
+        rejectPromise(new Error(`sidecar_api.py '${cmd}' timed out after ${BRIDGE_TIMEOUT_MS}ms`));
+      }, BRIDGE_TIMEOUT_MS);
+      this.pending.set(id, { child, resolve: resolvePromise, reject: rejectPromise, timer });
+      try {
+        child.stdin.write(JSON.stringify({ id, cmd, params }) + '\n');
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        rejectPromise(err);
+      }
+    });
+  }
+
+  shutdown() {
+    this.closed = true;
+    if (this.child) {
+      try { this.child.kill(); } catch {}
+      this.child = null;
+    }
+  }
 }
+
+const bridge = new PersistentBridge();
+process.on('exit', () => bridge.shutdown());
+process.on('SIGINT', () => { bridge.shutdown(); process.exit(0); });
+process.on('SIGTERM', () => { bridge.shutdown(); process.exit(0); });
 
 const app = new SidecarApp();
 
@@ -139,24 +188,21 @@ app.api(
     const sinceEventSeq = Number.parseInt(String(data.sinceEventSeq || data.since_event_seq || '0'), 10) || 0;
     const refreshProviders = data.refreshProviders === '1' || data.refreshProviders === 'true' || data.refreshProviders === true;
     const reqEtag = String(data.etag || '').trim();
+    const viewAs = String(data.viewAs || data.view_as_agent_id || '').trim();
     const dataDir = resolveDataDir();
 
-    const args = ['snapshot'];
-    if (sessionId) args.push('--session-id', sessionId);
-    if (conv) args.push('--conversation-id', conv);
-    if (sinceEventSeq > 0) args.push('--since-event-seq', String(sinceEventSeq));
-    if (refreshProviders) args.push('--refresh-providers');
-    if (dataDir) args.push('--data-dir', dataDir);
-
-    const snap = await runBridge(args);
-    if (reqEtag && snap && typeof snap.etag === 'string' && snap.etag === reqEtag) {
-      return {
-        unchanged: true,
-        etag: snap.etag,
-        conversation_id: snap.conversation_id || conv,
-      };
-    }
-    return snap;
+    return bridge.request(
+      'snapshot',
+      {
+        session_id: sessionId,
+        conversation_id: conv,
+        since_event_seq: sinceEventSeq,
+        refresh_providers: refreshProviders,
+        etag: reqEtag,
+        view_as_agent_id: viewAs,
+      },
+      dataDir,
+    );
   },
   'GET',
 );
@@ -174,13 +220,9 @@ app.api(
     const toolArgs = data.args && typeof data.args === 'object' && !Array.isArray(data.args) ? data.args : {};
     const conv = String(data.conversation_id || data.conversationId || app.config.conversationId || '').trim();
     const dataDir = resolveDataDir();
-
-    const cliArgs = ['action'];
-    if (dataDir) cliArgs.push('--data-dir', dataDir);
-
-    return runBridge(cliArgs, { tool, args: toolArgs, conversation_id: conv });
+    return bridge.request('action', { tool, args: toolArgs, conversation_id: conv }, dataDir);
   },
   'POST',
 );
 
-app.run();
+app.start();

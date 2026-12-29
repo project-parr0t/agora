@@ -22,6 +22,9 @@ sys.dont_write_bytecode = True
 VALID_GRANT_SCOPES = ("one_time", "session", "deny")
 RESET_CLEAR_TABLES = (
     "elimination_votes",
+    "findings",
+    "quality_gates",
+    "claims",
     "attacks",
     "mentions",
     "posts",
@@ -110,32 +113,45 @@ def resolve_reset_request(
 ) -> dict[str, Any]:
     if scope not in VALID_GRANT_SCOPES:
         raise ValueError(f"scope must be one of {VALID_GRANT_SCOPES}")
-    req = conn.execute(
-        "SELECT * FROM hive_reset_requests WHERE request_id = ?",
-        (request_id,),
-    ).fetchone()
-    if not req:
-        raise ValueError(f"Reset request not found: {request_id}")
 
     now = utc_now()
     if scope == "deny":
-        bound_conv = str(req["conversation_id"] or "").strip()
-        if not bound_conv:
-            raise ValueError(f"Reset request {request_id} has empty conversation_id.")
-        conn.execute(
-            """
-            UPDATE hive_reset_requests
-            SET status = 'denied', resolved_scope = 'deny', resolved_via = ?, resolved_at = ?
-            WHERE request_id = ?
-            """,
-            (granted_via, now, request_id),
-        )
-        append_event(
-            conn,
-            "",
-            "reset_grant_updated",
-            {"request_id": request_id, "conversation_id": bound_conv, "scope": "deny", "via": granted_via},
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            locked_req = conn.execute(
+                "SELECT * FROM hive_reset_requests WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if not locked_req:
+                raise ValueError(f"Reset request not found: {request_id}")
+            if str(locked_req["status"]) != "pending":
+                raise ValueError(
+                    f"Reset request {request_id} is already {locked_req['status']} and cannot be resolved again."
+                )
+            bound_conv = str(locked_req["conversation_id"] or "").strip()
+            if not bound_conv:
+                raise ValueError(f"Reset request {request_id} has empty conversation_id.")
+            cur = conn.execute(
+                """
+                UPDATE hive_reset_requests
+                SET status = 'denied', resolved_scope = 'deny', resolved_via = ?, resolved_at = ?
+                WHERE request_id = ? AND status = 'pending'
+                """,
+                (granted_via, now, request_id),
+            )
+            if cur.rowcount != 1:
+                raise ValueError(f"Reset request {request_id} could not be transitioned from pending.")
+            append_event(
+                conn,
+                "",
+                "reset_grant_updated",
+                {"request_id": request_id, "conversation_id": bound_conv, "scope": "deny", "via": granted_via},
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
         return {"request_id": request_id, "conversation_id": bound_conv, "scope": "deny", "grant_id": ""}
 
     grant_id = new_id("grt")
@@ -148,9 +164,23 @@ def resolve_reset_request(
         ).fetchone()
         if not locked_req:
             raise ValueError(f"Reset request not found: {request_id}")
+        if str(locked_req["status"]) != "pending":
+            raise ValueError(
+                f"Reset request {request_id} is already {locked_req['status']} and cannot be resolved again."
+            )
         bound_conv = str(locked_req["conversation_id"] or "").strip()
         if not bound_conv:
             raise ValueError(f"Reset request {request_id} has empty conversation_id.")
+        cur = conn.execute(
+            """
+            UPDATE hive_reset_requests
+            SET status = 'approved', resolved_scope = ?, resolved_via = ?, resolved_at = ?
+            WHERE request_id = ? AND status = 'pending'
+            """,
+            (scope, granted_via, now, request_id),
+        )
+        if cur.rowcount != 1:
+            raise ValueError(f"Reset request {request_id} could not be transitioned from pending.")
         conn.execute(
             """
             INSERT INTO hive_reset_grants
@@ -158,14 +188,6 @@ def resolve_reset_request(
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (grant_id, bound_conv, request_id, scope, granted_via, now, expires),
-        )
-        conn.execute(
-            """
-            UPDATE hive_reset_requests
-            SET status = 'approved', resolved_scope = ?, resolved_via = ?, resolved_at = ?
-            WHERE request_id = ?
-            """,
-            (scope, granted_via, now, request_id),
         )
         append_event(
             conn,
@@ -182,7 +204,8 @@ def resolve_reset_request(
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
 
     return {
@@ -386,12 +409,12 @@ def execute_hive_reset(
 
             if request_id:
                 conn.execute(
-                    "UPDATE hive_reset_requests SET status = 'executed' WHERE request_id = ?",
+                    "UPDATE hive_reset_requests SET status = 'executed' WHERE request_id = ? AND status = 'approved'",
                     (request_id,),
                 )
             elif grant_used.get("request_id"):
                 conn.execute(
-                    "UPDATE hive_reset_requests SET status = 'executed' WHERE request_id = ?",
+                    "UPDATE hive_reset_requests SET status = 'executed' WHERE request_id = ? AND status = 'approved'",
                     (grant_used["request_id"],),
                 )
 

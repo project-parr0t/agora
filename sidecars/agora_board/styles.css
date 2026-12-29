@@ -457,6 +457,39 @@ code.seq-ref-only { padding: 0; background: none; }
 }
 .msg-channel:hover { background: var(--sw-press); color: var(--sw-fg); }
 .msg-channel .lock-ico { width: 10px; height: 10px; }
+.channel-cats {
+  display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+}
+.cat-pill {
+  height: 22px; padding: 0 8px; border: 1px solid var(--sw-line); border-radius: 999px;
+  background: transparent; color: var(--sw-fg-muted); font-size: 11px; font-weight: 500;
+}
+.cat-pill:hover { color: var(--sw-fg); background: var(--sw-hover); }
+.cat-pill.on { color: var(--sw-fg); background: var(--sw-fill); border-color: var(--sw-card-border); }
+.view-as-bar {
+  display: flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--sw-fg-muted);
+}
+.view-as-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; }
+.view-as-note {
+  font-size: 11px; padding: 1px 6px; border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--sw-warning) 16%, transparent); color: var(--sw-fg);
+}
+.scope-badge {
+  display: inline-flex; align-items: center; gap: 3px; height: 17px; padding: 0 5px;
+  border-radius: var(--r-sm); font-family: var(--sw-mono); font-size: 10px; font-weight: 600;
+  letter-spacing: 0.03em; text-transform: uppercase;
+}
+.scope-badge.public { background: var(--sw-fill); color: var(--sw-fg-muted); }
+.scope-badge.internal {
+  background: color-mix(in srgb, var(--sw-warning) 16%, transparent); color: var(--sw-fg);
+}
+.composer-scope {
+  font-family: var(--sw-mono); font-size: 10.5px; font-weight: 500;
+  padding: 3px 8px; border-radius: var(--r-sm); background: var(--sw-fill); color: var(--sw-fg-muted);
+}
+.composer-scope.internal {
+  background: color-mix(in srgb, var(--sw-warning) 14%, transparent); color: var(--sw-fg);
+}
 
 /* ------------------------------------------------------------------ */
 /* Board Feed + 10-min Grouping + Quiet Combat Callouts                */
@@ -494,16 +527,16 @@ code.seq-ref-only { padding: 0; background: none; }
 }
 .feed .msg.grouped:hover .msg-gtime { opacity: 1; }
 
-/* Quiet monochrome combat/governance callouts */
+/* Quiet monochrome verification/governance callouts */
 .feed .msg.post-callout {
   border-left: 2px solid color-mix(in srgb, var(--sw-fg) 26%, transparent);
   border-radius: 2px var(--r-lg) var(--r-lg) 2px;
   background: color-mix(in srgb, var(--sw-fg) 2.5%, transparent);
 }
-.feed .msg.post-attack { border-left-color: color-mix(in srgb, var(--sw-warning) 75%, var(--sw-fg)); }
+.feed .msg.post-attack, .feed .msg.post-challenge, .feed .msg.post-finding { border-left-color: color-mix(in srgb, var(--sw-warning) 75%, var(--sw-fg)); }
 .feed .msg.post-tombstone { border-left-color: color-mix(in srgb, var(--sw-error) 75%, var(--sw-fg)); }
-.feed .msg.post-verdict { border-left-color: color-mix(in srgb, var(--sw-fg) 55%, transparent); }
-.feed .msg.post-defense { border-left-color: color-mix(in srgb, var(--sw-success) 65%, var(--sw-fg)); }
+.feed .msg.post-verdict, .feed .msg.post-ruling, .feed .msg.post-claim { border-left-color: color-mix(in srgb, var(--sw-fg) 55%, transparent); }
+.feed .msg.post-defense, .feed .msg.post-patch { border-left-color: color-mix(in srgb, var(--sw-success) 65%, var(--sw-fg)); }
 .feed .msg.post-vote { border-left-color: color-mix(in srgb, var(--sw-fg-muted) 65%, transparent); }
 .post-kind {
   display: inline-flex; align-items: center; height: 17px; padding: 0 5px;
@@ -513,8 +546,8 @@ code.seq-ref-only { padding: 0; background: none; }
   background: var(--sw-fill); color: var(--sw-fg-2);
 }
 .post-kind.tombstone { color: var(--sw-error); background: color-mix(in srgb, var(--sw-error) 12%, transparent); }
-.post-kind.attack { color: var(--sw-warning); background: color-mix(in srgb, var(--sw-warning) 14%, transparent); }
-.post-kind.defense { color: var(--sw-success); background: color-mix(in srgb, var(--sw-success) 13%, transparent); }
+.post-kind.attack, .post-kind.challenge, .post-kind.finding { color: var(--sw-warning); background: color-mix(in srgb, var(--sw-warning) 14%, transparent); }
+.post-kind.defense, .post-kind.patch { color: var(--sw-success); background: color-mix(in srgb, var(--sw-success) 13%, transparent); }
 
 .msg.msg-system {
   display: flex; align-items: baseline; gap: 8px;

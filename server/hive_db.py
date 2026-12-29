@@ -1,6 +1,7 @@
 """ACID SQLite WAL storage layer for the Agora Hive plugin."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import datetime as _dt
 import json
 import os
@@ -8,11 +9,11 @@ from pathlib import Path
 import secrets
 import sqlite3
 import sys
-from typing import Any
+from typing import Any, Iterator
 
 sys.dont_write_bytecode = True
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS hive_meta (
@@ -32,7 +33,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     max_concurrent_active INTEGER NOT NULL DEFAULT 6,
     max_mentions_per_post INTEGER NOT NULL DEFAULT 6,
     allow_adversarial INTEGER NOT NULL DEFAULT 0,
-    elimination_mode TEXT NOT NULL DEFAULT 'evidence_ko',
+    verification_mode TEXT NOT NULL DEFAULT 'findings_gates',
+    elimination_mode TEXT NOT NULL DEFAULT 'manual_approval',
     defense_window_turns INTEGER NOT NULL DEFAULT 2,
     vote_quorum_ratio REAL NOT NULL DEFAULT 0.66,
     read_only INTEGER NOT NULL DEFAULT 0,
@@ -55,8 +57,7 @@ CREATE TABLE IF NOT EXISTS clusters (
     workspace_path TEXT NOT NULL DEFAULT '',
     posture_mode TEXT NOT NULL DEFAULT 'isolated',
     dispatch_policy TEXT NOT NULL DEFAULT 'lead_only',
-    integrity_hp INTEGER NOT NULL DEFAULT 100,
-    max_integrity_hp INTEGER NOT NULL DEFAULT 100,
+    verification_status TEXT NOT NULL DEFAULT 'unverified',
     token_budget INTEGER NOT NULL DEFAULT 0,
     tokens_used INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active',
@@ -176,6 +177,65 @@ CREATE TABLE IF NOT EXISTS attacks (
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS findings (
+    finding_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    target_cluster_id TEXT NOT NULL,
+    reporter_cluster_id TEXT NOT NULL DEFAULT '',
+    reporter_agent_id TEXT NOT NULL DEFAULT '',
+    target_artifact_id TEXT NOT NULL DEFAULT '',
+    target_revision TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'major',
+    title TEXT NOT NULL DEFAULT '',
+    evidence_ref TEXT NOT NULL,
+    reproduction_ref TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    defense_text TEXT NOT NULL DEFAULT '',
+    defender_agent_id TEXT NOT NULL DEFAULT '',
+    patch_ref TEXT NOT NULL DEFAULT '',
+    arbiter_id TEXT NOT NULL DEFAULT '',
+    rationale TEXT NOT NULL DEFAULT '',
+    verification_ref TEXT NOT NULL DEFAULT '',
+    post_seq INTEGER,
+    defense_post_seq INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS quality_gates (
+    gate_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    cluster_id TEXT NOT NULL,
+    gate_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    required INTEGER NOT NULL DEFAULT 1,
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    producer_agent_id TEXT NOT NULL DEFAULT '',
+    verifier_agent_id TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE (session_id, cluster_id, gate_name),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS claims (
+    claim_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    cluster_id TEXT NOT NULL,
+    author_agent_id TEXT NOT NULL DEFAULT '',
+    statement TEXT NOT NULL,
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'proposed',
+    reviewer_id TEXT NOT NULL DEFAULT '',
+    rationale TEXT NOT NULL DEFAULT '',
+    post_seq INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS elimination_votes (
     vote_id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -203,6 +263,7 @@ CREATE TABLE IF NOT EXISTS provider_runs (
     agent_id TEXT NOT NULL,
     provider_id TEXT NOT NULL,
     model_id TEXT NOT NULL,
+    model_verified INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL,
     receipt_sha256 TEXT NOT NULL DEFAULT '',
     receipt_path TEXT NOT NULL DEFAULT '',
@@ -262,6 +323,9 @@ CREATE INDEX IF NOT EXISTS idx_posts_session_seq ON posts(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_mentions_target_status ON mentions(target_agent_id, status);
 CREATE INDEX IF NOT EXISTS idx_agents_session ON agents(session_id, status);
 CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, event_seq);
+CREATE INDEX IF NOT EXISTS idx_findings_session_target ON findings(session_id, target_cluster_id, status);
+CREATE INDEX IF NOT EXISTS idx_quality_gates_session_cluster ON quality_gates(session_id, cluster_id);
+CREATE INDEX IF NOT EXISTS idx_claims_session_cluster ON claims(session_id, cluster_id, status);
 """
 
 DEFAULT_PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
@@ -356,16 +420,71 @@ def connect_db(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def write_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Run a multi-statement DB mutation atomically (supports safe nesting via SAVEPOINT)."""
+    nested = bool(conn.in_transaction)
+    sp_name = f"agora_sp_{secrets.token_hex(4)}" if nested else ""
+    if nested:
+        conn.execute(f"SAVEPOINT {sp_name}")
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        if nested:
+            conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        else:
+            conn.execute("COMMIT")
+    except Exception:
+        if nested:
+            try:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except sqlite3.Error:
+                pass
+        elif conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """Idempotent schema migrations for pre-existing Agora SQLite databases."""
+    s_cols = _table_columns(conn, "sessions")
+    if "verification_mode" not in s_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN verification_mode TEXT NOT NULL DEFAULT 'findings_gates'")
+
+    c_cols = _table_columns(conn, "clusters")
+    if "verification_status" not in c_cols:
+        conn.execute("ALTER TABLE clusters ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'unverified'")
+
+    pr_cols = _table_columns(conn, "provider_runs")
+    if "model_verified" not in pr_cols:
+        # Legacy rows lack verification proof; default conservatively to 0 (unverified).
+        conn.execute("ALTER TABLE provider_runs ADD COLUMN model_verified INTEGER NOT NULL DEFAULT 0")
+
+    conn.execute(
+        """
+        INSERT INTO hive_meta (key, value, updated_at) VALUES ('schema_version', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (str(SCHEMA_VERSION), utc_now()),
+    )
+
+
 def init_db(db_path: str | Path) -> Path:
     p = Path(db_path).resolve()
     conn = connect_db(p)
     try:
         conn.executescript(SCHEMA_SQL)
+        _migrate_schema(conn)
         now = utc_now()
-        conn.execute(
-            "INSERT OR IGNORE INTO hive_meta (key, value, updated_at) VALUES (?, ?, ?)",
-            ("schema_version", str(SCHEMA_VERSION), now),
-        )
         conn.execute(
             "INSERT OR IGNORE INTO hive_meta (key, value, updated_at) VALUES (?, ?, ?)",
             ("reset_epoch", "1", now),

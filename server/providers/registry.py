@@ -239,7 +239,7 @@ class ProviderRegistry:
         auto_post: bool = True,
     ) -> list[dict[str, Any]]:
         """Execute external provider workers in bounded parallel with No Silent Fallback."""
-        from ..topology import can_agent_view_channel, post_message
+        from ..topology import authorize_channel_access, can_agent_view_channel, post_message
 
         session = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         if not session:
@@ -265,6 +265,14 @@ class ProviderRegistry:
                     {"agent_id": aid, "ok": False, "error": "Use invoke_subagent/send_message for agy-native agents."}
                 )
                 continue
+            if auto_post:
+                can_w, deny_reason, _ = authorize_channel_access(
+                    conn, session_id, aid, "agent", channel, action="write"
+                )
+                if not can_w:
+                    results.append({"agent_id": aid, "ok": False, "provider_id": pid, "error": f"PERMISSION_DENIED: {deny_reason}"})
+                    continue
+
             try:
                 st = self.assert_model_available(conn, pid, str(agent["model_id"]))
             except ProviderUnavailableError as exc:
@@ -366,9 +374,9 @@ class ProviderRegistry:
                 conn.execute(
                     """
                     INSERT INTO provider_runs
-                        (run_id, session_id, agent_id, provider_id, model_id, status,
+                        (run_id, session_id, agent_id, provider_id, model_id, model_verified, status,
                          receipt_sha256, receipt_path, input_tokens, output_tokens, elapsed_ms, error, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         run_id,
@@ -376,6 +384,7 @@ class ProviderRegistry:
                         job["agent_id"],
                         job["provider_id"],
                         res.reported_model or job["model_id"],
+                        1 if res.model_verified else 0,
                         "ok" if res.ok else "error",
                         res.receipt_sha256,
                         res.receipt_path,
@@ -462,6 +471,7 @@ class ProviderRegistry:
                             metadata={
                                 "provider_id": job["provider_id"],
                                 "model_id": res.reported_model,
+                                "model_verified": res.model_verified,
                                 "receipt_sha256": res.receipt_sha256,
                                 "run_id": run_id,
                             },
@@ -473,6 +483,7 @@ class ProviderRegistry:
                             "ok": True,
                             "provider_id": job["provider_id"],
                             "model_id": res.reported_model,
+                            "model_verified": res.model_verified,
                             "post_seq": post_seq,
                             "receipt_sha256": res.receipt_sha256,
                             "tokens": total_tok,

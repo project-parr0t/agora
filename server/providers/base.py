@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 import sys
 from typing import Any
@@ -14,6 +15,37 @@ sys.dont_write_bytecode = True
 
 class ProviderUnavailableError(RuntimeError):
     """Raised when a requested provider/model is disconnected or disabled (No Silent Fallback)."""
+
+
+_CLAUDE_ALIAS_RE_MAP = {
+    "sonnet": re.compile(r"^claude-sonnet(?:-\d+(?:-\d+)*)?(?:-\d{8})?$"),
+    "opus": re.compile(r"^claude-opus(?:-\d+(?:-\d+)*)?(?:-\d{8})?$"),
+    "haiku": re.compile(r"^claude-haiku(?:-\d+(?:-\d+)*)?(?:-\d{8})?$"),
+}
+_DATED_SNAPSHOT_RE = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+
+
+def models_match(requested: str, reported: str) -> bool:
+    """Return True iff reported model matches requested model strictly.
+
+    Exact match is required except for:
+    - Claude shorthand aliases (sonnet / opus / haiku) matching Claude's versioned IDs
+    - Dated snapshot suffixes (-YYYY-MM-DD or -YYYYMMDD) on the exact same base model ID
+    Distinct model families like gpt-5 vs gpt-5-mini / gpt-5-nano / gpt-5-codex return False.
+    """
+    req = (requested or "").strip().lower()
+    rep = (reported or "").strip().lower()
+    if not req or not rep:
+        return False
+    if req == rep:
+        return True
+    alias_re = _CLAUDE_ALIAS_RE_MAP.get(req)
+    if alias_re is not None:
+        return bool(alias_re.fullmatch(rep))
+    if rep.startswith(req + "-"):
+        suffix = rep[len(req):]
+        return bool(_DATED_SNAPSHOT_RE.fullmatch(suffix))
+    return False
 
 
 @dataclass
@@ -84,6 +116,7 @@ class ProviderTurnResult:
     receipt_sha256: str = ""
     receipt_path: str = ""
     error: str = ""
+    model_verified: bool = True
 
 
 def write_receipt(
@@ -94,6 +127,8 @@ def write_receipt(
     prompt_text: str,
     answer_text: str,
     usage: dict[str, Any] | None = None,
+    *,
+    model_verified: bool = True,
 ) -> tuple[str, str]:
     receipts_dir.mkdir(parents=True, exist_ok=True)
     run_tag = secrets.token_hex(6)
@@ -103,6 +138,7 @@ def write_receipt(
         "provider_id": provider_id,
         "requested_model": requested_model,
         "reported_model": reported_model,
+        "model_verified": bool(model_verified),
         "prompt_sha256": prompt_sha,
         "answer_sha256": answer_sha,
         "usage": {k: v for k, v in (usage or {}).items() if isinstance(v, int)},

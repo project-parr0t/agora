@@ -28,12 +28,23 @@ from server.auth_gate import (  # noqa: E402
     resolve_reset_request,
     revoke_session_grants,
 )
-from server.combat_engine import (  # noqa: E402
-    adjudicate_attack,
+from server.verification_engine import (  # noqa: E402
+    VALID_CLAIM_STATUSES,
+    VALID_ELIMINATION_MODES,
+    VALID_FINDING_CATEGORIES,
+    VALID_FINDING_VERDICTS,
+    VALID_GATE_STATUSES,
+    VALID_SEVERITIES,
+    adjudicate_finding,
     annihilate_cluster,
     cast_elimination_vote,
-    submit_cluster_attack,
-    submit_cluster_defense,
+    compute_cluster_verification_summary,
+    normalize_elimination_mode,
+    respond_to_finding,
+    review_claim,
+    set_quality_gate,
+    submit_claim,
+    submit_finding,
 )
 from server.hive_db import (  # noqa: E402
     append_event,
@@ -58,6 +69,7 @@ from server.prompt_compiler import compile_agent_prompt  # noqa: E402
 from server.providers.base import ProviderUnavailableError  # noqa: E402
 from server.providers.registry import ProviderRegistry  # noqa: E402
 from server.topology import (  # noqa: E402
+    authorize_channel_access,
     can_agent_view_channel,
     compute_wakeup_plan,
     mark_mentions_acknowledged,
@@ -228,8 +240,10 @@ class AgoraService:
         conversation_id: str = "",
         since_event_seq: int = 0,
         refresh_providers: bool = False,
+        view_as_agent_id: str = "",
     ) -> dict[str, Any]:
         conv = self._default_conversation_id(conversation_id)
+        view_as = (view_as_agent_id or "").strip()
         conn = self._conn()
         try:
             sessions = [
@@ -247,7 +261,9 @@ class AgoraService:
             teams: list[dict[str, Any]] = []
             agents: list[dict[str, Any]] = []
             posts: list[dict[str, Any]] = []
-            attacks: list[dict[str, Any]] = []
+            findings: list[dict[str, Any]] = []
+            quality_gates: list[dict[str, Any]] = []
+            claims: list[dict[str, Any]] = []
             votes: list[dict[str, Any]] = []
             events: list[dict[str, Any]] = []
             wakeup_plan: dict[str, Any] = {}
@@ -262,9 +278,14 @@ class AgoraService:
                         "SELECT * FROM clusters WHERE session_id = ? ORDER BY created_at ASC", (active_sid,)
                     ).fetchall():
                         cd = dict(cr)
+                        cd.pop("integrity_hp", None)
+                        cd.pop("max_integrity_hp", None)
                         cd["permissions"] = json_loads(cd.pop("permissions_json", "{}"), {})
                         cd["artifacts"] = json_loads(cd.pop("artifacts_json", "[]"), [])
                         cd["metadata"] = json_loads(cd.pop("metadata_json", "{}"), {})
+                        vsum = compute_cluster_verification_summary(conn, active_sid, str(cd["cluster_id"]))
+                        cd["verification_status"] = vsum["verification_status"]
+                        cd["verification_summary"] = vsum
                         clusters.append(cd)
                     relations = [
                         dict(r)
@@ -309,6 +330,8 @@ class AgoraService:
                     for pr in conn.execute(
                         "SELECT * FROM posts WHERE session_id = ? ORDER BY seq ASC LIMIT 400", (active_sid,)
                     ).fetchall():
+                        if view_as and not can_agent_view_channel(conn, active_sid, view_as, str(pr["channel"])):
+                            continue
                         pd = dict(pr)
                         pd["citations"] = json_loads(pd.pop("citations_json", "[]"), [])
                         pd["metadata"] = json_loads(pd.pop("metadata_json", "{}"), {})
@@ -318,10 +341,22 @@ class AgoraService:
                         ).fetchall()
                         pd["mentions"] = [dict(m) for m in mrows]
                         posts.append(pd)
-                    attacks = [
+                    findings = [
                         dict(r)
                         for r in conn.execute(
-                            "SELECT * FROM attacks WHERE session_id = ? ORDER BY created_at DESC", (active_sid,)
+                            "SELECT * FROM findings WHERE session_id = ? ORDER BY created_at DESC", (active_sid,)
+                        ).fetchall()
+                    ]
+                    quality_gates = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM quality_gates WHERE session_id = ? ORDER BY cluster_id, gate_name", (active_sid,)
+                        ).fetchall()
+                    ]
+                    claims = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM claims WHERE session_id = ? ORDER BY created_at DESC", (active_sid,)
                         ).fetchall()
                     ]
                     votes = [
@@ -331,19 +366,25 @@ class AgoraService:
                             (active_sid,),
                         ).fetchall()
                     ]
-                    events = [
-                        {
-                            "event_seq": int(r["event_seq"]),
-                            "session_id": r["session_id"],
-                            "event_type": r["event_type"],
-                            "payload": json_loads(r["payload_json"], {}),
-                            "created_at": r["created_at"],
-                        }
-                        for r in conn.execute(
-                            "SELECT * FROM events WHERE (session_id = ? OR session_id = '') AND event_seq > ? ORDER BY event_seq ASC LIMIT 500",
-                            (active_sid, int(since_event_seq or 0)),
-                        ).fetchall()
-                    ]
+                    raw_events = conn.execute(
+                        "SELECT * FROM events WHERE (session_id = ? OR session_id = '') AND event_seq > ? ORDER BY event_seq ASC LIMIT 500",
+                        (active_sid, int(since_event_seq or 0)),
+                    ).fetchall()
+                    for r in raw_events:
+                        epayload = json_loads(r["payload_json"], {})
+                        if view_as and r["event_type"] == "post_created":
+                            ech = str(epayload.get("channel") or "#public")
+                            if not can_agent_view_channel(conn, active_sid, view_as, ech):
+                                continue
+                        events.append(
+                            {
+                                "event_seq": int(r["event_seq"]),
+                                "session_id": r["session_id"],
+                                "event_type": r["event_type"],
+                                "payload": epayload,
+                                "created_at": r["created_at"],
+                            }
+                        )
                     wakeup_plan = compute_wakeup_plan(conn, active_sid)
                     perm_audit = [
                         {
@@ -381,6 +422,7 @@ class AgoraService:
                     "backups": list_hive_backups(self.backup_dir),
                 },
                 "conversation_id": conv,
+                "view_as_agent_id": view_as,
                 "reset_auth": get_active_grant_status(conn, conv),
                 "sessions": sessions,
                 "active_session_id": active_sid,
@@ -390,7 +432,9 @@ class AgoraService:
                 "teams": teams,
                 "agents": agents,
                 "posts": posts,
-                "attacks": attacks,
+                "findings": findings,
+                "quality_gates": quality_gates,
+                "claims": claims,
                 "votes": votes,
                 "events": events,
                 "wakeup_plan": wakeup_plan,
@@ -459,9 +503,10 @@ class AgoraService:
                         "max_concurrent_active": {"type": "integer"},
                         "max_mentions_per_post": {"type": "integer"},
                         "allow_adversarial": {"type": "boolean"},
+                        "verification_mode": {"type": "string", "enum": ["findings_gates", "claims_findings"]},
                         "elimination_mode": {
                             "type": "string",
-                            "enum": ["evidence_ko", "integrity_hp", "manual_approval", "vote_elimination"],
+                            "enum": list(VALID_ELIMINATION_MODES),
                         },
                         "defense_window_turns": {"type": "integer"},
                         "vote_quorum_ratio": {"type": "number"},
@@ -521,7 +566,6 @@ class AgoraService:
                         "workspace_policy": {"type": "string", "enum": ["inherit", "share", "worktree"]},
                         "workspace_root": {"type": "string"},
                         "workspace_path": {"type": "string"},
-                        "max_integrity_hp": {"type": "integer"},
                         "token_budget": {"type": "integer"},
                         "permissions": {"type": "object"},
                     },
@@ -643,6 +687,7 @@ class AgoraService:
                         "since_seq": {"type": "integer", "default": 0},
                         "limit": {"type": "integer", "default": 50},
                         "viewer_agent_id": {"type": "string"},
+                        "viewer_kind": {"type": "string", "enum": ["agent", "user"]},
                         "ack_agent_id": {"type": "string"},
                     },
                     ["session_id"],
@@ -668,18 +713,112 @@ class AgoraService:
                 ),
             },
             {
+                "name": "agora_finding_submit",
+                "description": "Submit an evidence-backed Finding (defect, counterexample, design_refutation, security, etc.) against a cluster onto #public.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "target_cluster_id": {"type": "string"},
+                        "reporter_cluster_id": {"type": "string"},
+                        "reporter_agent_id": {"type": "string"},
+                        "category": {"type": "string", "enum": list(VALID_FINDING_CATEGORIES)},
+                        "severity": {"type": "string", "enum": list(VALID_SEVERITIES), "default": "major"},
+                        "title": {"type": "string"},
+                        "target_artifact_id": {"type": "string"},
+                        "target_revision": {"type": "string"},
+                        "evidence_ref": {"type": "string"},
+                        "reproduction_ref": {"type": "string"},
+                    },
+                    ["session_id", "target_cluster_id", "category", "evidence_ref"],
+                ),
+            },
+            {
+                "name": "agora_finding_respond",
+                "description": "Respond to an open Finding with a rebuttal or a patch reference on #public.",
+                "inputSchema": _schema(
+                    {
+                        "finding_id": {"type": "string"},
+                        "defender_agent_id": {"type": "string"},
+                        "response_type": {"type": "string", "enum": ["rebuttal", "patch"], "default": "rebuttal"},
+                        "response_text": {"type": "string"},
+                        "patch_ref": {"type": "string"},
+                    },
+                    ["finding_id", "response_text"],
+                ),
+            },
+            {
+                "name": "agora_finding_adjudicate",
+                "description": "Adjudicate a Finding (confirmed, dismissed, resolved, retest_failed) with neutral arbiter verification and decoupled disposition.",
+                "inputSchema": _schema(
+                    {
+                        "finding_id": {"type": "string"},
+                        "arbiter_id": {"type": "string"},
+                        "verdict": {"type": "string", "enum": list(VALID_FINDING_VERDICTS)},
+                        "severity": {"type": "string", "enum": list(VALID_SEVERITIES)},
+                        "rationale": {"type": "string"},
+                        "verification_ref": {"type": "string"},
+                        "trigger_disposition": {"type": "boolean", "default": False},
+                    },
+                    ["finding_id", "verdict"],
+                ),
+            },
+            {
+                "name": "agora_quality_gate_set",
+                "description": "Set or update a Quality Gate on a cluster (enforces no-self-approval when marking passed).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "cluster_id": {"type": "string"},
+                        "gate_name": {"type": "string"},
+                        "status": {"type": "string", "enum": list(VALID_GATE_STATUSES)},
+                        "required": {"type": "boolean", "default": True},
+                        "evidence_ref": {"type": "string"},
+                        "producer_agent_id": {"type": "string"},
+                        "verifier_agent_id": {"type": "string"},
+                        "notes": {"type": "string"},
+                    },
+                    ["session_id", "cluster_id", "gate_name", "status"],
+                ),
+            },
+            {
+                "name": "agora_claim_submit",
+                "description": "Submit a hypothesis/Claim for N-way design/research evaluation on #public.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "cluster_id": {"type": "string"},
+                        "author_agent_id": {"type": "string"},
+                        "statement": {"type": "string"},
+                        "evidence_ref": {"type": "string"},
+                    },
+                    ["session_id", "cluster_id", "statement"],
+                ),
+            },
+            {
+                "name": "agora_claim_review",
+                "description": "Update a Claim status (under_review, supported, inconclusive, refuted, revised).",
+                "inputSchema": _schema(
+                    {
+                        "claim_id": {"type": "string"},
+                        "status": {"type": "string", "enum": list(VALID_CLAIM_STATUSES)},
+                        "reviewer_id": {"type": "string"},
+                        "rationale": {"type": "string"},
+                        "evidence_ref": {"type": "string"},
+                    },
+                    ["claim_id", "status"],
+                ),
+            },
+            {
                 "name": "agora_cluster_attack",
-                "description": "Submit an evidence-backed adversarial attack from one cluster to another (requires allow_adversarial=true).",
+                "description": "Alias for agora_finding_submit: submit an evidence-backed challenge from one cluster to another onto #public.",
                 "inputSchema": _schema(
                     {
                         "session_id": {"type": "string"},
                         "attacker_cluster_id": {"type": "string"},
                         "target_cluster_id": {"type": "string"},
                         "attacker_agent_id": {"type": "string"},
-                        "attack_type": {
-                            "type": "string",
-                            "enum": ["fatal_flaw", "exploit_poc", "counterexample", "benchmark_defeat", "design_refutation"],
-                        },
+                        "attack_type": {"type": "string", "enum": list(VALID_FINDING_CATEGORIES)},
+                        "severity": {"type": "string", "enum": list(VALID_SEVERITIES), "default": "major"},
                         "target_ref": {"type": "string"},
                         "evidence": {"type": "string"},
                     },
@@ -688,28 +827,33 @@ class AgoraService:
             },
             {
                 "name": "agora_cluster_defend",
-                "description": "Submit a defense/rebuttal for an open cluster attack.",
+                "description": "Alias for agora_finding_respond: submit a defense/rebuttal or patch for an open Finding.",
                 "inputSchema": _schema(
                     {
                         "attack_id": {"type": "string"},
+                        "finding_id": {"type": "string"},
                         "defender_agent_id": {"type": "string"},
+                        "response_type": {"type": "string", "enum": ["rebuttal", "patch"], "default": "rebuttal"},
                         "defense_text": {"type": "string"},
+                        "patch_ref": {"type": "string"},
                     },
-                    ["attack_id", "defense_text"],
+                    ["defense_text"],
                 ),
             },
             {
                 "name": "agora_adjudicate_attack",
-                "description": "Adjudicate an open cluster attack (hit, critical, knockout, blocked, invalid).",
+                "description": "Alias for agora_finding_adjudicate: rule on an open Finding/challenge (confirmed, dismissed, resolved, retest_failed).",
                 "inputSchema": _schema(
                     {
                         "attack_id": {"type": "string"},
+                        "finding_id": {"type": "string"},
                         "arbiter_id": {"type": "string"},
-                        "verdict": {"type": "string", "enum": ["hit", "critical", "knockout", "blocked", "invalid"]},
-                        "damage": {"type": "integer"},
+                        "verdict": {"type": "string", "enum": list(VALID_FINDING_VERDICTS)},
+                        "severity": {"type": "string", "enum": list(VALID_SEVERITIES)},
                         "rationale": {"type": "string"},
+                        "trigger_disposition": {"type": "boolean", "default": False},
                     },
-                    ["attack_id", "verdict"],
+                    ["verdict"],
                 ),
             },
             {
@@ -774,6 +918,7 @@ class AgoraService:
                         "conversation_id": {"type": "string"},
                         "since_event_seq": {"type": "integer"},
                         "refresh_providers": {"type": "boolean"},
+                        "view_as_agent_id": {"type": "string"},
                     }
                 ),
                 "_meta": APP_ONLY_META,
@@ -882,6 +1027,7 @@ class AgoraService:
                 conversation_id=str(p.get("conversation_id") or ""),
                 since_event_seq=int(p.get("since_event_seq") or 0),
                 refresh_providers=bool(p.get("refresh_providers", False)),
+                view_as_agent_id=str(p.get("view_as_agent_id") or ""),
             )
             return _tool_result("ok", snap)
 
@@ -935,14 +1081,16 @@ class AgoraService:
                 now = utc_now()
                 preset = str(p.get("preset") or "freeform")
                 allow_adv = 1 if p.get("allow_adversarial", preset == "cluster_warfare") else 0
+                elim_mode = normalize_elimination_mode(str(p.get("elimination_mode") or "manual_approval"))
+                ver_mode = str(p.get("verification_mode") or ("claims_findings" if preset == "nway_competition" else "findings_gates"))
                 conn.execute(
                     """
                     INSERT INTO sessions
                         (session_id, title, goal, preset, status, revision, workspace_root,
                          max_concurrent_active, max_mentions_per_post, allow_adversarial,
-                         elimination_mode, defense_window_turns, vote_quorum_ratio, read_only,
+                         verification_mode, elimination_mode, defense_window_turns, vote_quorum_ratio, read_only,
                          token_budget, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         sid,
@@ -953,7 +1101,8 @@ class AgoraService:
                         int(p.get("max_concurrent_active") or 6),
                         int(p.get("max_mentions_per_post") or 6),
                         allow_adv,
-                        str(p.get("elimination_mode") or "evidence_ko"),
+                        ver_mode,
+                        elim_mode,
                         int(p.get("defense_window_turns") or 2),
                         float(p.get("vote_quorum_ratio") or 0.66),
                         1 if p.get("read_only") else 0,
@@ -984,12 +1133,14 @@ class AgoraService:
                     upd = p.get("updates") or {}
                     allowed = {
                         "title", "goal", "revision", "max_concurrent_active", "max_mentions_per_post",
-                        "allow_adversarial", "elimination_mode", "defense_window_turns", "vote_quorum_ratio",
+                        "allow_adversarial", "verification_mode", "elimination_mode", "defense_window_turns", "vote_quorum_ratio",
                         "read_only", "token_budget",
                     }
                     cols, vals = [], []
                     for k, v in upd.items():
                         if k in allowed:
+                            if k == "elimination_mode":
+                                v = normalize_elimination_mode(str(v))
                             cols.append(f"{k} = ?")
                             vals.append(int(v) if isinstance(v, bool) else v)
                     if cols:
@@ -1075,10 +1226,13 @@ class AgoraService:
                         (now, sid),
                     )
                 if scope == "full_session":
+                    conn.execute("DELETE FROM findings WHERE session_id = ?", (sid,))
+                    conn.execute("DELETE FROM quality_gates WHERE session_id = ?", (sid,))
+                    conn.execute("DELETE FROM claims WHERE session_id = ?", (sid,))
                     conn.execute("DELETE FROM attacks WHERE session_id = ?", (sid,))
                     conn.execute("DELETE FROM elimination_votes WHERE session_id = ?", (sid,))
                     conn.execute("DELETE FROM provider_runs WHERE session_id = ?", (sid,))
-                    conn.execute("UPDATE clusters SET status = 'active', integrity_hp = max_integrity_hp, updated_at = ? WHERE session_id = ?", (now, sid))
+                    conn.execute("UPDATE clusters SET status = 'active', verification_status = 'unverified', updated_at = ? WHERE session_id = ?", (now, sid))
                     conn.execute("UPDATE teams SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
                     conn.execute("UPDATE agents SET status = 'idle', tokens_used = 0, updated_at = ? WHERE session_id = ?", (now, sid))
                     conn.execute("UPDATE sessions SET tokens_used = 0, status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
@@ -1096,7 +1250,6 @@ class AgoraService:
                 sid = str(p["session_id"])
                 cid = str(p.get("cluster_id") or new_id("cls")).strip()
                 now = utc_now()
-                max_hp = int(p.get("max_integrity_hp") or 100)
                 ws_policy = str(p.get("workspace_policy") or "inherit")
                 ws_path = str(p.get("workspace_path") or "").strip()
                 if ws_policy == "worktree" and not ws_path:
@@ -1114,9 +1267,9 @@ class AgoraService:
                     """
                     INSERT INTO clusters
                         (cluster_id, session_id, name, mission, workspace_policy, workspace_path,
-                         posture_mode, dispatch_policy, integrity_hp, max_integrity_hp,
+                         posture_mode, dispatch_policy, verification_status,
                          token_budget, status, permissions_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?, 'active', ?, ?, ?)
                     ON CONFLICT(cluster_id) DO UPDATE SET
                         name = excluded.name,
                         mission = excluded.mission,
@@ -1136,8 +1289,6 @@ class AgoraService:
                         ws_path,
                         str(p.get("posture_mode") or "isolated"),
                         str(p.get("dispatch_policy") or "lead_only"),
-                        max_hp,
-                        max_hp,
                         int(p.get("token_budget") or 0),
                         json_dumps(p.get("permissions") or {}),
                         now,
@@ -1145,10 +1296,10 @@ class AgoraService:
                     ),
                 )
                 append_event(conn, sid, "cluster_created", {"cluster_id": cid, "name": p["name"]})
-                return _tool_result(
-                    f"Cluster {cid} ({p['name']}) ready.",
-                    dict(conn.execute("SELECT * FROM clusters WHERE cluster_id = ?", (cid,)).fetchone()),
-                )
+                crow = dict(conn.execute("SELECT * FROM clusters WHERE cluster_id = ?", (cid,)).fetchone())
+                crow.pop("integrity_hp", None)
+                crow.pop("max_integrity_hp", None)
+                return _tool_result(f"Cluster {cid} ({p['name']}) ready.", crow)
             finally:
                 conn.close()
 
@@ -1348,14 +1499,14 @@ class AgoraService:
                 limit = max(1, min(200, int(p.get("limit") or 50)))
                 ch = str(p.get("channel") or "").strip()
                 viewer = str(p.get("viewer_agent_id") or p.get("ack_agent_id") or "").strip()
-                if ch and not can_agent_view_channel(conn, sid, viewer, ch):
-                    raise PermissionError(
-                        f"PERMISSION_DENIED: viewer '{viewer}' cannot access private room '{ch}'."
-                    )
+                viewer_kind = str(p.get("viewer_kind") or ("agent" if viewer else "user")).strip().lower()
                 if ch:
+                    ok_ch, deny_reason, ch_info = authorize_channel_access(conn, sid, viewer, viewer_kind, ch, action="read")
+                    if not ok_ch:
+                        raise PermissionError(f"PERMISSION_DENIED: {deny_reason}")
                     rows = conn.execute(
                         "SELECT * FROM posts WHERE session_id = ? AND channel = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-                        (sid, ch, since, limit),
+                        (sid, ch_info["canonical"], since, limit),
                     ).fetchall()
                 else:
                     rows = conn.execute(
@@ -1364,7 +1515,8 @@ class AgoraService:
                     ).fetchall()
                 posts = []
                 for r in rows:
-                    if not can_agent_view_channel(conn, sid, viewer, str(r["channel"])):
+                    ok_r, _, _ = authorize_channel_access(conn, sid, viewer, viewer_kind, str(r["channel"]), action="read")
+                    if not ok_r:
                         continue
                     pd = dict(r)
                     pd["citations"] = json_loads(pd.pop("citations_json", "[]"), [])
@@ -1418,49 +1570,158 @@ class AgoraService:
             finally:
                 conn.close()
 
+        if name == "agora_finding_submit":
+            conn = self._conn()
+            try:
+                res = submit_finding(
+                    conn,
+                    session_id=str(p["session_id"]),
+                    target_cluster_id=str(p["target_cluster_id"]),
+                    category=str(p["category"]),
+                    evidence_ref=str(p["evidence_ref"]),
+                    reporter_cluster_id=str(p.get("reporter_cluster_id") or ""),
+                    reporter_agent_id=str(p.get("reporter_agent_id") or ""),
+                    severity=str(p.get("severity") or "major"),
+                    title=str(p.get("title") or ""),
+                    target_artifact_id=str(p.get("target_artifact_id") or ""),
+                    target_revision=str(p.get("target_revision") or ""),
+                    reproduction_ref=str(p.get("reproduction_ref") or ""),
+                )
+                return _tool_result(f"Finding {res['finding_id']} submitted against {res['target_cluster_id']} ({res['severity']}).", res)
+            finally:
+                conn.close()
+
+        if name == "agora_finding_respond":
+            conn = self._conn()
+            try:
+                res = respond_to_finding(
+                    conn,
+                    finding_id=str(p["finding_id"]),
+                    defender_agent_id=str(p.get("defender_agent_id") or ""),
+                    response_text=str(p["response_text"]),
+                    response_type=str(p.get("response_type") or "rebuttal"),
+                    patch_ref=str(p.get("patch_ref") or ""),
+                )
+                return _tool_result(f"Response ({res['status']}) recorded for finding {res['finding_id']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_finding_adjudicate":
+            conn = self._conn()
+            try:
+                res = adjudicate_finding(
+                    conn,
+                    finding_id=str(p["finding_id"]),
+                    arbiter_id=str(p.get("arbiter_id") or "arbiter"),
+                    verdict=str(p["verdict"]),
+                    severity=p.get("severity"),
+                    rationale=str(p.get("rationale") or ""),
+                    verification_ref=str(p.get("verification_ref") or ""),
+                    trigger_disposition=bool(p.get("trigger_disposition", False)),
+                    plugin_data_dir=self.data_dir,
+                )
+                return _tool_result(f"Finding {res['finding_id']} adjudicated: {res['verdict']} (verification={res['verification_status']}).", res)
+            finally:
+                conn.close()
+
+        if name == "agora_quality_gate_set":
+            conn = self._conn()
+            try:
+                res = set_quality_gate(
+                    conn,
+                    session_id=str(p["session_id"]),
+                    cluster_id=str(p["cluster_id"]),
+                    gate_name=str(p["gate_name"]),
+                    status=str(p["status"]),
+                    required=bool(p.get("required", True)),
+                    evidence_ref=str(p.get("evidence_ref") or ""),
+                    producer_agent_id=str(p.get("producer_agent_id") or ""),
+                    verifier_agent_id=str(p.get("verifier_agent_id") or ""),
+                    notes=str(p.get("notes") or ""),
+                )
+                return _tool_result(f"Quality gate {res['gate_name']}={res['status']} on {res['cluster_id']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_claim_submit":
+            conn = self._conn()
+            try:
+                res = submit_claim(
+                    conn,
+                    session_id=str(p["session_id"]),
+                    cluster_id=str(p["cluster_id"]),
+                    statement=str(p["statement"]),
+                    author_agent_id=str(p.get("author_agent_id") or ""),
+                    evidence_ref=str(p.get("evidence_ref") or ""),
+                )
+                return _tool_result(f"Claim {res['claim_id']} submitted for {res['cluster_id']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_claim_review":
+            conn = self._conn()
+            try:
+                res = review_claim(
+                    conn,
+                    claim_id=str(p["claim_id"]),
+                    status=str(p["status"]),
+                    reviewer_id=str(p.get("reviewer_id") or ""),
+                    rationale=str(p.get("rationale") or ""),
+                    evidence_ref=str(p.get("evidence_ref") or ""),
+                )
+                return _tool_result(f"Claim {res['claim_id']} -> {res['status']}.", res)
+            finally:
+                conn.close()
+
         if name == "agora_cluster_attack":
             conn = self._conn()
             try:
-                res = submit_cluster_attack(
+                res = submit_finding(
                     conn,
                     session_id=str(p["session_id"]),
-                    attacker_cluster_id=str(p["attacker_cluster_id"]),
                     target_cluster_id=str(p["target_cluster_id"]),
-                    attacker_agent_id=str(p.get("attacker_agent_id") or ""),
-                    attack_type=str(p["attack_type"]),
-                    evidence=str(p["evidence"]),
-                    target_ref=str(p.get("target_ref") or ""),
+                    reporter_cluster_id=str(p["attacker_cluster_id"]),
+                    reporter_agent_id=str(p.get("attacker_agent_id") or ""),
+                    category=str(p["attack_type"]),
+                    severity=str(p.get("severity") or "major"),
+                    target_artifact_id=str(p.get("target_ref") or ""),
+                    evidence_ref=str(p["evidence"]),
                 )
-                return _tool_result(f"Attack {res['attack_id']} submitted against {res['target_cluster_id']}.", res)
+                return _tool_result(f"Challenge finding {res['finding_id']} submitted against {res['target_cluster_id']}.", res)
             finally:
                 conn.close()
 
         if name == "agora_cluster_defend":
             conn = self._conn()
             try:
-                res = submit_cluster_defense(
+                fid = str(p.get("finding_id") or p.get("attack_id") or "")
+                res = respond_to_finding(
                     conn,
-                    attack_id=str(p["attack_id"]),
+                    finding_id=fid,
                     defender_agent_id=str(p.get("defender_agent_id") or ""),
-                    defense_text=str(p["defense_text"]),
+                    response_text=str(p["defense_text"]),
+                    response_type=str(p.get("response_type") or "rebuttal"),
+                    patch_ref=str(p.get("patch_ref") or ""),
                 )
-                return _tool_result(f"Defense recorded for attack {res['attack_id']}.", res)
+                return _tool_result(f"Response recorded for finding {res['finding_id']}.", res)
             finally:
                 conn.close()
 
         if name == "agora_adjudicate_attack":
             conn = self._conn()
             try:
-                res = adjudicate_attack(
+                fid = str(p.get("finding_id") or p.get("attack_id") or "")
+                res = adjudicate_finding(
                     conn,
-                    attack_id=str(p["attack_id"]),
+                    finding_id=fid,
                     arbiter_id=str(p.get("arbiter_id") or "arbiter"),
                     verdict=str(p["verdict"]),
-                    damage=p.get("damage"),
+                    severity=p.get("severity"),
                     rationale=str(p.get("rationale") or ""),
+                    trigger_disposition=bool(p.get("trigger_disposition", False)),
                     plugin_data_dir=self.data_dir,
                 )
-                return _tool_result(f"Attack {res['attack_id']} adjudicated: {res['verdict']} (damage={res['damage']}).", res)
+                return _tool_result(f"Finding {res['finding_id']} adjudicated: {res['verdict']} (verification={res['verification_status']}).", res)
             finally:
                 conn.close()
 

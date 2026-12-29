@@ -23,6 +23,7 @@ DEFAULT_PERMISSIONS: dict[str, Any] = {
     "shell_exec": False,
     "network_access": False,
     "board_post": True,
+    "board_private_read": False,
     "board_mention_team": True,
     "board_mention_cluster": True,
     "board_mention_all": False,
@@ -96,9 +97,20 @@ def resolve_effective_permissions(conn: sqlite3.Connection, agent_id: str) -> di
     sources = {k: "default" for k in BUILTIN_PERMISSION_KEYS}
 
     srow = conn.execute(
-        "SELECT read_only, allow_adversarial FROM sessions WHERE session_id = ?",
+        "SELECT read_only, allow_adversarial, preset FROM sessions WHERE session_id = ?",
         (row["session_id"],),
     ).fetchone()
+
+    role_lower = str(row["role"] or "worker").strip().lower()
+    if role_lower == "coordinator":
+        if srow and int(srow["allow_adversarial"]):
+            # In adversarial/annihilation sessions, Coordinator relays via #public and
+            # does NOT read private cluster/team boards unless explicitly granted.
+            effective["board_private_read"] = False
+            sources["board_private_read"] = "adversarial_coordinator_default"
+        else:
+            effective["board_private_read"] = True
+            sources["board_private_read"] = "coordinator_default"
 
     cluster_id = row["cluster_id"]
     crow = None

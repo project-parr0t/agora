@@ -19,7 +19,7 @@ class TestPromptCompiler(unittest.TestCase):
         self.svc = AgoraService(self.tmp.name)
         self.sid = self.svc.call_tool(
             "agora_session_create",
-            {"title": "Prompts", "allow_adversarial": True, "elimination_mode": "evidence_ko"},
+            {"title": "Prompts", "allow_adversarial": True, "elimination_mode": "evidence_disposition"},
         )["structuredContent"]["session_id"]
         self.cid = self.svc.call_tool(
             "agora_cluster_create",
@@ -69,7 +69,9 @@ class TestPromptCompiler(unittest.TestCase):
             self.assertIn("Team Base Charter", team["layers"]["L1"])
             self.assertIn("consensus", team["layers"]["L1"])
             self.assertIn("Cluster Base Doctrine", clus["layers"]["L1"])
-            self.assertIn("Adversarial Elimination Active", clus["layers"]["L1"])
+            self.assertIn("Adversarial Verification Active", clus["layers"]["L1"])
+            self.assertNotIn("HP=", clus["layers"]["L1"])
+            self.assertNotIn("integrity_hp", clus["compiled_prompt"])
             self.assertIn("skeptical-redteam", clus["layers"]["L1"])
             self.assertIn("Deliver parser", clus["layers"]["L1"])
         finally:

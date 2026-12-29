@@ -12,7 +12,8 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
-from .base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, write_receipt
+from ..worktree import is_strictly_inside
+from .base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, models_match, write_receipt
 
 sys.dont_write_bytecode = True
 
@@ -25,8 +26,10 @@ DEFAULT_SHELL_TIMEOUT_SEC = 30.0
 MAX_SHELL_TIMEOUT_SEC = 120.0
 BLOCKED_TARGET_MARKERS = (
     "agora.sqlite3",
+    ".sqlite3",
     "enforcer_state.sqlite3",
     "enforce_agora.py",
+    "hooks.json",
     "backups/",
     "hive_reset_grants",
 )
@@ -132,21 +135,42 @@ def _is_blocked_command(command: str) -> bool:
     return any(marker in norm for marker in BLOCKED_TARGET_MARKERS)
 
 
+def _resolve_contained_path(rel: str, root: Path) -> Path | None:
+    root_resolved = root.resolve()
+    raw_path = Path(rel)
+    target = (root_resolved / raw_path).resolve() if not raw_path.is_absolute() else raw_path.resolve()
+    if target == root_resolved or is_strictly_inside(target, root_resolved):
+        return target
+    return None
+
+
 def _execute_local_tool(name: str, args: dict[str, Any], root: Path, permissions: dict[str, Any]) -> str:
+    root_resolved = root.resolve()
     if name == "read_file":
         if not permissions.get("workspace_read", True):
             return "ERROR: workspace_read permission revoked."
         rel = str(args.get("path") or "").strip()
-        target = (root / rel).resolve() if not Path(rel).is_absolute() else Path(rel).resolve()
+        if not rel:
+            return "ERROR: empty file path."
+        target = _resolve_contained_path(rel, root_resolved)
+        if target is None:
+            return "ERROR: path escapes authorized workspace root."
+        if _is_blocked_path(target):
+            return "ERROR: blocked immutable Agora safety target."
         if not target.is_file():
             return f"ERROR: file not found: {rel}"
-        raw = target.read_bytes()[:MAX_FILE_BYTES]
+        with target.open("rb") as fh:
+            raw = fh.read(MAX_FILE_BYTES)
         return raw.decode("utf-8", errors="replace")
     if name == "write_file":
         if not permissions.get("workspace_write", True):
             return "ERROR: workspace_write permission revoked."
         rel = str(args.get("path") or "").strip()
-        target = (root / rel).resolve() if not Path(rel).is_absolute() else Path(rel).resolve()
+        if not rel:
+            return "ERROR: empty file path."
+        target = _resolve_contained_path(rel, root_resolved)
+        if target is None:
+            return "ERROR: path escapes authorized workspace root."
         if _is_blocked_path(target):
             return "ERROR: blocked immutable Agora safety target."
         content = str(args.get("content") or "")
@@ -154,8 +178,17 @@ def _execute_local_tool(name: str, args: dict[str, Any], root: Path, permissions
         target.write_text(content, encoding="utf-8")
         return f"OK: wrote {len(content)} chars to {target}"
     if name == "run_shell":
+        # Security contract: shell_exec is an explicit opt-in host-command capability (default False).
+        # It is NOT an OS filesystem sandbox, so it is blocked when workspace_isolated=True,
+        # when workspace_write is revoked, or when workspace_root is missing/invalid.
         if not permissions.get("shell_exec", False):
             return "ERROR: shell_exec permission revoked."
+        if permissions.get("workspace_isolated", False):
+            return "ERROR: run_shell disabled in isolated workspace mode."
+        if not permissions.get("workspace_write", True):
+            return "ERROR: run_shell requires workspace_write permission."
+        if not root_resolved.is_dir():
+            return "ERROR: invalid or missing workspace root."
         command = str(args.get("command") or "").strip()
         if not command:
             return "ERROR: empty shell command."
@@ -167,12 +200,11 @@ def _execute_local_tool(name: str, args: dict[str, Any], root: Path, permissions
         except (TypeError, ValueError):
             cmd_timeout = DEFAULT_SHELL_TIMEOUT_SEC
         cmd_timeout = max(1.0, min(MAX_SHELL_TIMEOUT_SEC, cmd_timeout))
-        cwd = str(root) if root.is_dir() else None
         try:
             proc = subprocess.run(
                 command,
                 shell=True,
-                cwd=cwd,
+                cwd=str(root_resolved),
                 capture_output=True,
                 timeout=cmd_timeout,
                 check=False,
@@ -204,7 +236,7 @@ class OpenCodexAdapter(ProviderAdapter):
         caps = {
             "can_read_workspace": True,
             "can_edit_workspace": True,
-            "can_run_shell": False,
+            "can_run_shell": True,
             "supports_vision": True,
             "native_subagent": False,
         }
@@ -397,10 +429,18 @@ class OpenCodexAdapter(ProviderAdapter):
 
         try:
             text = ""
-            reported = model_id
+            reported = ""
+            reported_raw = ""
+            model_verified = False
             in_tok = 0
             out_tok = 0
             new_handle = cache_key
+
+            def _accumulate_usage(payload_obj: dict[str, Any]) -> None:
+                nonlocal in_tok, out_tok
+                u = payload_obj.get("usage") if isinstance(payload_obj.get("usage"), dict) else {}
+                in_tok += int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
+                out_tok += int(u.get("output_tokens") or u.get("completion_tokens") or 0)
 
             if use_responses:
                 status_code, data = _call_responses()
@@ -415,6 +455,7 @@ class OpenCodexAdapter(ProviderAdapter):
                 else:
                     # Handle optional function_call tool loop for authorized workspace access.
                     cur_data = data
+                    _accumulate_usage(cur_data)
                     turns = 0
                     while turns < MAX_TOOL_TURNS:
                         calls = [
@@ -450,12 +491,10 @@ class OpenCodexAdapter(ProviderAdapter):
                         sc2, cur_data = _http_json("POST", f"{base}/v1/responses", body=follow_payload, timeout=timeout)
                         if sc2 != 200:
                             break
+                        _accumulate_usage(cur_data)
                     text = _extract_responses_text(cur_data)
-                    reported = str(cur_data.get("model") or model_id)
+                    reported_raw = str(cur_data.get("model") or data.get("model") or "").strip()
                     new_handle = str(cur_data.get("id") or cache_key)
-                    usage = cur_data.get("usage") if isinstance(cur_data.get("usage"), dict) else {}
-                    in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-                    out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
 
             if not use_responses:
                 status_code, data = _call_chat()
@@ -468,22 +507,40 @@ class OpenCodexAdapter(ProviderAdapter):
                 choices = data.get("choices") or []
                 msg = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
                 text = str(msg.get("content") or "").strip()
-                reported = str(data.get("model") or model_id)
-                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-                in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-                out_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+                reported_raw = str(data.get("model") or "").strip()
+                _accumulate_usage(data)
+
+            if reported_raw:
+                if not models_match(model_id, reported_raw):
+                    return ProviderTurnResult(
+                        ok=False,
+                        provider_id=self.provider_id,
+                        requested_model=model_id,
+                        reported_model=reported_raw,
+                        text="",
+                        elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        error=f"MODEL_MISMATCH: requested '{model_id}' but OpenCodex reported '{reported_raw}'.",
+                        model_verified=False,
+                    )
+                reported = reported_raw
+                model_verified = True
+            else:
+                reported = "unverified"
+                model_verified = False
 
             if not text:
                 return ProviderTurnResult(
                     ok=False, provider_id=self.provider_id, requested_model=model_id,
                     reported_model=reported, text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
                     error="OpenCodex returned an empty response.",
+                    model_verified=model_verified,
                 )
 
             r_sha, r_path = write_receipt(
                 receipts_dir, self.provider_id, model_id, reported,
                 f"{system_prompt}\n\n{user_prompt}", text,
                 {"input_tokens": in_tok, "output_tokens": out_tok},
+                model_verified=model_verified,
             )
             return ProviderTurnResult(
                 ok=True,
@@ -497,6 +554,7 @@ class OpenCodexAdapter(ProviderAdapter):
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
                 receipt_sha256=r_sha,
                 receipt_path=r_path,
+                model_verified=model_verified,
             )
         except Exception as exc:
             return ProviderTurnResult(

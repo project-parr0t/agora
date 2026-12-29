@@ -233,14 +233,16 @@
 .pane .o2 .o2-threads { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
 .pane .o2 .o2-threads > .o2-h { margin-bottom: 2px; }
 .pane .o2-th { padding: 10px 12px 12px; border-radius: 10px; background: var(--o2-card); border: 1px solid var(--o2-border); margin: 0; min-width: 0; }
-.pane .o2-th.breached { border-color: color-mix(in srgb, var(--o2-warn) 45%, var(--o2-border)); }
+.pane .o2-th.breached, .pane .o2-th.pending_disposition { border-color: color-mix(in srgb, var(--o2-warn) 55%, var(--o2-border)); border-style: dashed; }
 .pane .o2-th.annihilated { background: transparent; opacity: 0.72; border-style: dashed; }
 .pane .o2-thh { all: unset; box-sizing: border-box; width: 100%; display: flex; align-items: center; gap: 8px; min-height: 26px; border-radius: 6px; min-width: 0; }
 .pane button.o2-thh { cursor: pointer; }
 .pane .o2-thd { width: 8px; height: 8px; border-radius: 999px; flex: none; background: var(--o2-faint); }
 .pane .o2-thd.active { background: var(--o2-ok); }
 .pane .o2-thd.running { background: var(--o2-info); }
-.pane .o2-thd.breached { background: var(--o2-warn); }
+.pane .o2-thd.breached, .pane .o2-thd.pending_disposition, .pane .o2-thd.challenged { background: var(--o2-warn); }
+.pane .o2-thd.blocked { background: var(--o2-bad); }
+.pane .o2-thd.retesting, .pane .o2-thd.validating { background: var(--o2-info); }
 .pane .o2-thd.annihilated, .pane .o2-thd.error { background: var(--o2-bad); }
 .pane .o2-tht { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; }
 .pane .o2-tht b { font-size: 14px; font-weight: 600; color: var(--o2-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
@@ -249,12 +251,22 @@
 .pane .o2-thc { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--o2-muted); font-variant-numeric: tabular-nums; flex: none; }
 .pane .o2-th.open .o2-chev { transform: rotate(45deg); margin-top: -4px; }
 .pane .o2-thg { margin: 4px 0 0 16px; font-size: 12.5px; color: var(--o2-fg2); overflow-wrap: anywhere; }
+.pane .o2-btn.armed {
+  background: var(--o2-bad);
+  color: #fff;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--o2-bad) 35%, transparent);
+}
 .pane .o2-thmeta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 6px 0 0 16px; }
-.pane .o2-hpwrap { display: inline-flex; align-items: center; gap: 6px; font-family: var(--sw-mono); font-size: 11px; color: var(--o2-muted); }
-.pane .o2-hpbar { width: 54px; height: 5px; border-radius: 999px; background: var(--o2-secondary); overflow: hidden; display: inline-block; }
-.pane .o2-hpbar > i { display: block; height: 100%; border-radius: 999px; background: var(--o2-ok); }
-.pane .o2-hpbar.low > i { background: var(--o2-warn); }
-.pane .o2-hpbar.zero > i { background: var(--o2-bad); }
+.pane .o2-vbadge {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 19px; padding: 0 7px; border-radius: 999px;
+  font-family: var(--sw-mono); font-size: 10.5px; font-weight: 600;
+  background: var(--sw-fill); color: var(--o2-fg2);
+}
+.pane .o2-vbadge.verified { color: var(--o2-ok); background: color-mix(in srgb, var(--o2-ok) 14%, transparent); }
+.pane .o2-vbadge.blocked { color: var(--o2-bad); background: color-mix(in srgb, var(--o2-bad) 14%, transparent); }
+.pane .o2-vbadge.challenged { color: var(--o2-warn); background: color-mix(in srgb, var(--o2-warn) 16%, transparent); }
+.pane .o2-vbadge.retesting, .pane .o2-vbadge.validating { color: var(--o2-info); background: color-mix(in srgb, var(--o2-info) 14%, transparent); }
 .pane .o2-tasks { list-style: none; margin: 10px 0 0 16px; padding: 8px 0 0; border-top: 1px solid var(--o2-border); display: flex; flex-direction: column; gap: 6px; }
 .pane .o2-tasks li { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--o2-fg2); min-height: 22px; min-width: 0; }
 .pane .o2-tt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -423,7 +435,9 @@
 .pane .hv-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
 .pane .hv-cell { fill: var(--o2-card); stroke: var(--o2-border); stroke-width: 1.2; }
 .pane .hv-cell.full { fill: color-mix(in srgb, var(--o2-ok) 8%, var(--o2-card)); }
-.pane .hv-cell.breached { fill: color-mix(in srgb, var(--o2-warn) 10%, var(--o2-card)); }
+.pane .hv-cell.breached, .pane .hv-cell.challenged { fill: color-mix(in srgb, var(--o2-warn) 10%, var(--o2-card)); stroke: color-mix(in srgb, var(--o2-warn) 60%, var(--o2-border)); }
+.pane .hv-cell.blocked { fill: color-mix(in srgb, var(--o2-bad) 9%, var(--o2-card)); stroke: color-mix(in srgb, var(--o2-bad) 60%, var(--o2-border)); }
+.pane .hv-cell.pending_disposition { fill: color-mix(in srgb, var(--o2-warn) 8%, var(--o2-card)); stroke: var(--o2-warn); stroke-dasharray: 4 2; stroke-width: 2; }
 .pane .hv-cell.annihilated { fill: color-mix(in srgb, var(--o2-bad) 6%, var(--sw-bg)); stroke: color-mix(in srgb, var(--o2-bad) 45%, var(--o2-border)); stroke-dasharray: 5 3; }
 .pane .hv-prog { fill: none; stroke: var(--o2-ok); stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
 .pane .hv-prog.low { stroke: var(--o2-warn); }
