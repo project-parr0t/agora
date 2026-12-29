@@ -23,6 +23,90 @@ _CLAUDE_ALIAS_RE_MAP = {
     "haiku": re.compile(r"^claude-haiku(?:-\d+(?:-\d+)*)?(?:-\d{8})?$"),
 }
 _DATED_SNAPSHOT_RE = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+_SECRET_KEY_RE = re.compile(
+    r"(?i)^(?:api[_-]?key|access[_-]?token|auth[_-]?token|authorization|secret|password|bearer|token)$"
+)
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)((?:['\"]?authorization['\"]?\s*[:=]\s*['\"]?)(?:bearer|basic|token)\s+)[^\s'\",;}{]+"
+)
+_BEARER_RE = re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._\-+/=]+")
+_CRED_DQUOTED_RE = re.compile(
+    r"(?i)((?:['\"]?(?:api[_-]?key|access[_-]?token|auth[_-]?token|authorization|secret|password|token)['\"]?)\s*[:=]\s*\")(?:\\.|[^\"\\])*(\")"
+)
+_CRED_SQUOTED_RE = re.compile(
+    r"(?i)((?:['\"]?(?:api[_-]?key|access[_-]?token|auth[_-]?token|authorization|secret|password|token)['\"]?)\s*[:=]\s*')(?:\\.|[^'\\])*(')"
+)
+_CRED_UNQUOTED_RE = re.compile(
+    r"(?i)((?:api[_-]?key|access[_-]?token|auth[_-]?token|authorization|secret|password|token)\s*[:=]\s*)[^\s'\",;}{]+"
+)
+_SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}")
+
+
+def _redact_str(s: str) -> str:
+    """Redact credentials in free text regardless of value length or spaces inside quotes."""
+    if not s:
+        return s
+    out = _CRED_DQUOTED_RE.sub(lambda m: f"{m.group(1)}[REDACTED]{m.group(2)}", s)
+    out = _CRED_SQUOTED_RE.sub(lambda m: f"{m.group(1)}[REDACTED]{m.group(2)}", out)
+    out = _AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", out)
+    out = _BEARER_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", out)
+    out = _CRED_UNQUOTED_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", out)
+    out = _SK_TOKEN_RE.sub("[REDACTED]", out)
+    return out
+
+
+def sanitize_diagnostic_obj(obj: Any, _depth: int = 0) -> Any:
+    """Recursively redact credential-bearing keys and string patterns in diagnostics."""
+    if _depth > 8:
+        return "[TRUNCATED_DEPTH]"
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if _SECRET_KEY_RE.match(str(k).strip()):
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = sanitize_diagnostic_obj(v, _depth + 1)
+        return out
+    if isinstance(obj, list):
+        return [sanitize_diagnostic_obj(x, _depth + 1) for x in obj]
+    if isinstance(obj, tuple):
+        return [sanitize_diagnostic_obj(x, _depth + 1) for x in obj]
+    if isinstance(obj, str):
+        return _redact_str(obj)
+    return obj
+
+
+def redact_diagnostic_text(text: Any, max_bytes: int = 1024) -> str:
+    """Redact potential credentials and bound diagnostic text by UTF-8 bytes."""
+    if isinstance(text, (dict, list, tuple)):
+        s = json.dumps(sanitize_diagnostic_obj(text), ensure_ascii=False)
+    else:
+        raw_s = str(text or "")
+        stripped = raw_s.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                s = json.dumps(sanitize_diagnostic_obj(parsed), ensure_ascii=False)
+            else:
+                s = _redact_str(raw_s)
+        else:
+            s = _redact_str(raw_s)
+    enc = s.encode("utf-8", errors="replace")
+    if len(enc) <= max_bytes:
+        return s
+    return enc[: max(0, max_bytes - 3)].decode("utf-8", errors="ignore") + "..."
+
+
+def truncate_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool]:
+    """Truncate text cleanly on UTF-8 boundaries to at most max_bytes."""
+    raw = (text or "").encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text or "", False
+    cut = raw[: max(0, max_bytes)].decode("utf-8", errors="ignore")
+    return cut, True
 
 
 def models_match(requested: str, reported: str) -> bool:

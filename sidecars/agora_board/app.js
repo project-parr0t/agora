@@ -446,12 +446,12 @@
       state.dfFaction = cid || '';
       if (state.snap) { renderSideFeed(); if (state.tab === 'feed') renderFeed(); }
     },
-    onDogfightSpotlight(seq) {
+    onDogfightSpotlight(seq, isLive) {
       state.dfActiveSeq = seq || null;
       $('df-side-feed')?.querySelectorAll('.df-bcard').forEach((c) => {
         c.classList.toggle('active-blow', Number(c.dataset.seq) === state.dfActiveSeq);
       });
-      if (replay.idx === null && state.tab === 'graph' && state.snap) {
+      if (isLive && state.tab === 'graph' && state.snap) {
         const p = seq ? state.msgBySeq.get(Number(seq)) : null;
         if (p) renderCombatCaption(p, { isLive: true });
       }
@@ -1249,7 +1249,8 @@
       lbl.innerHTML = `<b>${upto}</b> of ${total}` + (current ? ` · #${current.seq} at ${esc(fmtClock(postMs(current)))}` : ' · start');
     }
 
-    renderCombatCaption(current, { isLive: replay.idx === null, allPosts: all });
+    const isLiveNow = replay.idx === null && (window.AgoraHive?.isLive ? window.AgoraHive.isLive() : true);
+    renderCombatCaption(current, { isLive: isLiveNow, allPosts: all });
   }
 
   const _DF_LBL = { attack: '⚔ ATTACK', defense: '🛡 DEFENSE', counter: '↺ COUNTER', proposal: '★ PROPOSAL', agreement: '✓ AGREE', surrender: '⚑ SURRENDER', elimination: '✕ OUT', conclusion: '★ CONCLUDED' };

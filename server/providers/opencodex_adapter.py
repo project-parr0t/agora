@@ -9,12 +9,21 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from ..worktree import is_strictly_inside
-from .base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, models_match, write_receipt
+from .base import (
+    ModelInfo,
+    ProviderAdapter,
+    ProviderStatus,
+    ProviderTurnResult,
+    models_match,
+    redact_diagnostic_text,
+    write_receipt,
+)
 
 sys.dont_write_bytecode = True
 
@@ -341,6 +350,8 @@ class OpenCodexAdapter(ProviderAdapter):
         receipts_dir: Path,
         extra_tools: list[dict[str, Any]] | None = None,
         extra_tool_executor: Callable[[str, dict[str, Any]], str] | None = None,
+        cancel_event: threading.Event | None = None,
+        deadline_monotonic: float | None = None,
     ) -> ProviderTurnResult:
         t0 = time.monotonic()
         try:
@@ -348,7 +359,7 @@ class OpenCodexAdapter(ProviderAdapter):
         except ValueError as exc:
             return ProviderTurnResult(
                 ok=False, provider_id=self.provider_id, requested_model=model_id,
-                reported_model="", text="", error=str(exc),
+                reported_model="", text="", error=redact_diagnostic_text(exc),
             )
 
         timeout = float(config.get("timeout_sec") or 180)
@@ -356,6 +367,25 @@ class OpenCodexAdapter(ProviderAdapter):
         root = Path(workspace_root).resolve() if workspace_root else Path.cwd()
         use_responses = api_mode in ("auto", "responses")
         cache_key = session_handle or f"agora-{model_id}"
+        irreversible_tools = {"agora_dogfight_concede", "agora_dogfight_agree"}
+
+        def _check_abort() -> str:
+            if cancel_event is not None and cancel_event.is_set():
+                return "CANCELLED: autonomous runner stopped."
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return "DEADLINE_EXCEEDED: max_runtime_sec reached."
+            return ""
+
+        def _http_checked(method: str, full_url: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+            if cancel_event is not None and cancel_event.is_set():
+                return 0, {"_abort": "CANCELLED: autonomous runner stopped."}
+            eff_t = timeout
+            if deadline_monotonic is not None:
+                rem = deadline_monotonic - time.monotonic()
+                if rem <= 0:
+                    return 0, {"_abort": "DEADLINE_EXCEEDED: max_runtime_sec reached."}
+                eff_t = min(timeout, rem)
+            return _http_json(method, full_url, body=body, timeout=eff_t)
 
         tools_spec: list[dict[str, Any]] = []
         if permissions.get("workspace_read", True):
@@ -438,7 +468,7 @@ class OpenCodexAdapter(ProviderAdapter):
                 payload["reasoning"] = {"effort": effort}
             if tools_spec:
                 payload["tools"] = tools_spec
-            return _http_json("POST", f"{base}/v1/responses", body=payload, timeout=timeout)
+            return _http_checked("POST", f"{base}/v1/responses", body=payload)
 
         def _call_chat(messages: list[dict[str, Any]]) -> tuple[int, dict[str, Any]]:
             payload: dict[str, Any] = {
@@ -450,7 +480,7 @@ class OpenCodexAdapter(ProviderAdapter):
                 payload["reasoning_effort"] = effort
             if chat_tools_spec:
                 payload["tools"] = chat_tools_spec
-            return _http_json("POST", f"{base}/v1/chat/completions", body=payload, timeout=timeout)
+            return _http_checked("POST", f"{base}/v1/chat/completions", body=payload)
 
         try:
             text = ""
@@ -461,6 +491,7 @@ class OpenCodexAdapter(ProviderAdapter):
             out_tok = 0
             tool_calls_executed = 0
             new_handle = cache_key
+            loop_err = ""
 
             def _accumulate_usage(payload_obj: dict[str, Any]) -> None:
                 nonlocal in_tok, out_tok
@@ -468,31 +499,85 @@ class OpenCodexAdapter(ProviderAdapter):
                 in_tok += int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
                 out_tok += int(u.get("output_tokens") or u.get("completion_tokens") or 0)
 
-            def _run_chat_tool_loop(messages: list[dict[str, Any]], cur_fb: dict[str, Any], start_turns: int) -> tuple[str, int]:
-                nonlocal reported_raw, tool_calls_executed
+            def _verify_response_model(payload_obj: dict[str, Any]) -> str:
+                """Verify reported model on every response before executing any tool call."""
+                nonlocal reported_raw, model_verified
+                rep = str(payload_obj.get("model") or "").strip()
+                if rep:
+                    if not models_match(model_id, rep):
+                        reported_raw = rep
+                        model_verified = False
+                        return f"MODEL_MISMATCH: requested '{model_id}' but OpenCodex reported '{rep}'."
+                    reported_raw = rep
+                    model_verified = True
+                    return ""
+                # Missing model identity on a response: keep unverified (do not mask prior mismatch).
+                model_verified = False
+                return ""
+
+            def _parse_tool_args(raw_args: Any) -> tuple[dict[str, Any] | None, str]:
+                if isinstance(raw_args, dict):
+                    return raw_args, ""
+                if isinstance(raw_args, str):
+                    s = raw_args.strip()
+                    if not s:
+                        return None, "ERROR: INVALID_TOOL_ARGUMENTS: empty argument string."
+                    try:
+                        parsed = json.loads(s)
+                    except ValueError as exc:
+                        return None, f"ERROR: INVALID_TOOL_ARGUMENTS: invalid JSON ({exc})."
+                    if not isinstance(parsed, dict):
+                        return None, "ERROR: INVALID_TOOL_ARGUMENTS: expected JSON object."
+                    return parsed, ""
+                return None, "ERROR: INVALID_TOOL_ARGUMENTS: expected JSON object."
+
+            def _strip_tool_artifacts(raw_text: str) -> str:
+                if not raw_text:
+                    return ""
+                out = raw_text
+                # Iteratively remove balanced <tool_call>...</tool_call> blocks cleanly.
+                prev = None
+                while prev != out:
+                    prev = out
+                    out = re.sub(r"<tool_call[^>]*>(?:(?!<tool_call).)*?</tool_call>", "", out, flags=re.IGNORECASE | re.DOTALL)
+                out = re.sub(r"<\|tool_call\|>.*?<\|/tool_call\|>", "", out, flags=re.IGNORECASE | re.DOTALL)
+                return out.strip()
+
+            def _run_chat_tool_loop(messages: list[dict[str, Any]], cur_fb: dict[str, Any], start_turns: int) -> tuple[str, int, str]:
+                nonlocal tool_calls_executed
                 turns = start_turns
                 out_text = ""
-                while turns < MAX_TOOL_TURNS:
+                while True:
+                    abort_err = _check_abort()
+                    if abort_err:
+                        return "", turns, abort_err
+                    mv_err = _verify_response_model(cur_fb)
+                    if mv_err:
+                        return "", turns, mv_err
                     choices = cur_fb.get("choices") or []
                     msg = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
                     tcalls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
                     if not tcalls:
                         out_text = str(msg.get("content") or "").strip()
-                        break
+                        return out_text, turns, ""
+                    if turns >= MAX_TOOL_TURNS:
+                        return "", turns, f"TOOL_DEPTH_EXHAUSTED: exceeded MAX_TOOL_TURNS={MAX_TOOL_TURNS}."
                     turns += 1
                     messages.append(msg)
                     for tc in tcalls:
+                        abort_err = _check_abort()
+                        if abort_err:
+                            return "", turns, abort_err
                         fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                         fname = str(fn.get("name") or "")
-                        raw_args = fn.get("arguments")
-                        try:
-                            fargs = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args if isinstance(raw_args, dict) else {})
-                            if not isinstance(fargs, dict):
-                                fargs = {}
-                        except ValueError:
-                            fargs = {}
-                        res_text = _dispatch_tool_call(fname, fargs)
-                        tool_calls_executed += 1
+                        fargs, arg_err = _parse_tool_args(fn.get("arguments"))
+                        if arg_err or fargs is None:
+                            res_text = arg_err or "ERROR: INVALID_TOOL_ARGUMENTS"
+                        elif fname in irreversible_tools and not model_verified:
+                            res_text = "ERROR: MODEL_UNVERIFIED: refusing irreversible action without verified reported model."
+                        else:
+                            res_text = _dispatch_tool_call(fname, fargs)
+                            tool_calls_executed += 1
                         messages.append(
                             {
                                 "role": "tool",
@@ -500,27 +585,39 @@ class OpenCodexAdapter(ProviderAdapter):
                                 "content": res_text,
                             }
                         )
+                    abort_err = _check_abort()
+                    if abort_err:
+                        return "", turns, abort_err
                     sc_next, cur_fb = _call_chat(messages)
+                    if sc_next == 0 and isinstance(cur_fb.get("_abort"), str):
+                        return "", turns, str(cur_fb["_abort"])
                     if sc_next != 200:
-                        return "", turns
+                        return "", turns, f"OpenCodex /v1/chat/completions follow-up HTTP {sc_next}: {redact_diagnostic_text(cur_fb, 300)}"
                     _accumulate_usage(cur_fb)
-                    if not reported_raw:
-                        reported_raw = str(cur_fb.get("model") or "").strip()
-                else:
-                    choices = cur_fb.get("choices") or []
-                    msg = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
-                    out_text = str(msg.get("content") or "").strip()
-                return out_text, turns
+
+            abort_err = _check_abort()
+            if abort_err:
+                return ProviderTurnResult(
+                    ok=False, provider_id=self.provider_id, requested_model=model_id,
+                    reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    error=abort_err,
+                )
 
             if use_responses:
                 status_code, data = _call_responses()
+                if status_code == 0 and isinstance(data.get("_abort"), str):
+                    return ProviderTurnResult(
+                        ok=False, provider_id=self.provider_id, requested_model=model_id,
+                        reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        error=str(data["_abort"]),
+                    )
                 if status_code in (404, 405, 501) and api_mode == "auto":
                     use_responses = False
                 elif status_code != 200:
                     return ProviderTurnResult(
                         ok=False, provider_id=self.provider_id, requested_model=model_id,
                         reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
-                        error=f"OpenCodex /v1/responses HTTP {status_code}",
+                        error=f"OpenCodex /v1/responses HTTP {status_code}: {redact_diagnostic_text(data, 300)}",
                     )
                 else:
                     # Stateless full-history function_call loop (no previous_response_id dependency).
@@ -531,37 +628,64 @@ class OpenCodexAdapter(ProviderAdapter):
                     ]
                     cur_data = data
                     _accumulate_usage(cur_data)
-                    follow_err = ""
-                    reported_raw = str(data.get("model") or "").strip()
                     new_handle = str(data.get("id") or cache_key)
                     turns = 0
-                    while turns < MAX_TOOL_TURNS:
-                        calls = [
-                            it for it in (cur_data.get("output") or [])
-                            if isinstance(it, dict) and it.get("type") == "function_call"
-                        ]
+                    while True:
+                        abort_err = _check_abort()
+                        if abort_err:
+                            loop_err = abort_err
+                            cur_data = {}
+                            break
+                        mv_err = _verify_response_model(cur_data)
+                        if mv_err:
+                            loop_err = mv_err
+                            cur_data = {}
+                            break
+                        out_items = [it for it in (cur_data.get("output") or []) if isinstance(it, dict)]
+                        calls = [it for it in out_items if it.get("type") == "function_call"]
                         if not calls:
                             break
+                        if turns >= MAX_TOOL_TURNS:
+                            loop_err = f"TOOL_DEPTH_EXHAUSTED: exceeded MAX_TOOL_TURNS={MAX_TOOL_TURNS}."
+                            cur_data = {}
+                            break
                         turns += 1
+                        # Preserve all continuation-relevant output items in exact protocol order.
+                        for it in out_items:
+                            if it.get("type") in ("reasoning", "message", "function_call"):
+                                resp_input.append(it)
+                        prior_asst_text = _extract_responses_text(cur_data).strip()
                         chat_tcalls: list[dict[str, Any]] = []
                         chat_tool_results: list[dict[str, Any]] = []
                         for idx, fc in enumerate(calls):
+                            abort_err = _check_abort()
+                            if abort_err:
+                                loop_err = abort_err
+                                break
                             cid = str(fc.get("call_id") or f"call_{turns}_{idx}")
                             fname = str(fc.get("name") or "")
-                            farg_str = str(fc.get("arguments") or "{}")
-                            try:
-                                fargs = json.loads(farg_str)
-                                if not isinstance(fargs, dict):
-                                    fargs = {}
-                            except ValueError:
-                                fargs = {}
-                            res_text = _dispatch_tool_call(fname, fargs)
-                            tool_calls_executed += 1
-                            resp_input.append({"type": "function_call", "call_id": cid, "name": fname, "arguments": farg_str})
+                            farg_str = fc.get("arguments") if isinstance(fc.get("arguments"), str) else json.dumps(fc.get("arguments") if fc.get("arguments") is not None else {})
+                            fargs, arg_err = _parse_tool_args(fc.get("arguments"))
+                            if arg_err or fargs is None:
+                                res_text = arg_err or "ERROR: INVALID_TOOL_ARGUMENTS"
+                            elif fname in irreversible_tools and not model_verified:
+                                res_text = "ERROR: MODEL_UNVERIFIED: refusing irreversible action without verified reported model."
+                            else:
+                                res_text = _dispatch_tool_call(fname, fargs)
+                                tool_calls_executed += 1
                             resp_input.append({"type": "function_call_output", "call_id": cid, "output": res_text})
                             chat_tcalls.append({"id": cid, "type": "function", "function": {"name": fname, "arguments": farg_str}})
                             chat_tool_results.append({"role": "tool", "tool_call_id": cid, "content": res_text})
-                        chat_fallback_msgs.append({"role": "assistant", "content": None, "tool_calls": chat_tcalls})
+                        if loop_err:
+                            cur_data = {}
+                            break
+                        chat_fallback_msgs.append(
+                            {
+                                "role": "assistant",
+                                "content": prior_asst_text if prior_asst_text else None,
+                                "tool_calls": chat_tcalls,
+                            }
+                        )
                         chat_fallback_msgs.extend(chat_tool_results)
                         follow_payload: dict[str, Any] = {
                             "model": model_id,
@@ -574,49 +698,84 @@ class OpenCodexAdapter(ProviderAdapter):
                             follow_payload["reasoning"] = {"effort": effort}
                         if tools_spec:
                             follow_payload["tools"] = tools_spec
-                        sc2, cur_data = _http_json("POST", f"{base}/v1/responses", body=follow_payload, timeout=timeout)
+                        abort_err = _check_abort()
+                        if abort_err:
+                            loop_err = abort_err
+                            cur_data = {}
+                            break
+                        sc2, cur_data = _http_checked("POST", f"{base}/v1/responses", body=follow_payload)
+                        if sc2 == 0 and isinstance(cur_data.get("_abort"), str):
+                            loop_err = str(cur_data["_abort"])
+                            cur_data = {}
+                            break
                         if sc2 != 200:
-                            follow_err = f"OpenCodex /v1/responses follow-up HTTP {sc2}: {str(cur_data)[:300]}"
+                            loop_err = f"OpenCodex /v1/responses follow-up HTTP {sc2}: {redact_diagnostic_text(cur_data, 300)}"
                             if api_mode == "auto":
                                 sc_fb, fb_data = _call_chat(chat_fallback_msgs)
-                                if sc_fb == 200:
-                                    follow_err = ""
-                                    _accumulate_usage(fb_data)
-                                    if not reported_raw:
-                                        reported_raw = str(fb_data.get("model") or "").strip()
-                                    text, turns = _run_chat_tool_loop(chat_fallback_msgs, fb_data, turns)
+                                if sc_fb == 0 and isinstance(fb_data.get("_abort"), str):
+                                    loop_err = str(fb_data["_abort"])
                                     cur_data = {}
+                                    break
+                                if sc_fb == 200:
+                                    _accumulate_usage(fb_data)
+                                    text, turns, loop_err = _run_chat_tool_loop(chat_fallback_msgs, fb_data, turns)
+                                    cur_data = {}
+                                else:
+                                    loop_err = (
+                                        f"{loop_err}; fallback /v1/chat/completions HTTP {sc_fb}: "
+                                        f"{redact_diagnostic_text(fb_data, 300)}"
+                                    )
+                                    cur_data = {}
+                            else:
+                                cur_data = {}
                             break
                         _accumulate_usage(cur_data)
-                        if not reported_raw:
-                            reported_raw = str(cur_data.get("model") or "").strip()
                         new_handle = str(cur_data.get("id") or new_handle)
-                    if cur_data:
-                        text = _extract_responses_text(cur_data) if not follow_err else ""
-                        reported_raw = str(cur_data.get("model") or reported_raw or "").strip()
+                    if cur_data and not loop_err:
+                        text = _extract_responses_text(cur_data)
                         new_handle = str(cur_data.get("id") or new_handle)
-                    if follow_err and not text and tool_calls_executed == 0:
-                        return ProviderTurnResult(
-                            ok=False, provider_id=self.provider_id, requested_model=model_id,
-                            reported_model=reported_raw, text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
-                            error=follow_err,
-                        )
 
             if not use_responses:
+                abort_err = _check_abort()
+                if abort_err:
+                    return ProviderTurnResult(
+                        ok=False, provider_id=self.provider_id, requested_model=model_id,
+                        reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        error=abort_err,
+                    )
                 messages: list[dict[str, Any]] = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ]
                 status_code, data = _call_chat(messages)
+                if status_code == 0 and isinstance(data.get("_abort"), str):
+                    return ProviderTurnResult(
+                        ok=False, provider_id=self.provider_id, requested_model=model_id,
+                        reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        error=str(data["_abort"]),
+                    )
                 if status_code != 200:
                     return ProviderTurnResult(
                         ok=False, provider_id=self.provider_id, requested_model=model_id,
                         reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
-                        error=f"OpenCodex /v1/chat/completions HTTP {status_code}",
+                        error=f"OpenCodex /v1/chat/completions HTTP {status_code}: {redact_diagnostic_text(data, 300)}",
                     )
                 _accumulate_usage(data)
-                reported_raw = str(data.get("model") or "").strip()
-                text, _ = _run_chat_tool_loop(messages, data, 0)
+                text, _, loop_err = _run_chat_tool_loop(messages, data, 0)
+
+            if loop_err:
+                return ProviderTurnResult(
+                    ok=False,
+                    provider_id=self.provider_id,
+                    requested_model=model_id,
+                    reported_model=reported_raw or "unverified",
+                    text="",
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    error=loop_err,
+                    model_verified=model_verified,
+                )
 
             if reported_raw:
                 if not models_match(model_id, reported_raw):
@@ -626,6 +785,8 @@ class OpenCodexAdapter(ProviderAdapter):
                         requested_model=model_id,
                         reported_model=reported_raw,
                         text="",
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
                         elapsed_ms=int((time.monotonic() - t0) * 1000),
                         error=f"MODEL_MISMATCH: requested '{model_id}' but OpenCodex reported '{reported_raw}'.",
                         model_verified=False,
@@ -636,13 +797,14 @@ class OpenCodexAdapter(ProviderAdapter):
                 reported = "unverified"
                 model_verified = False
 
-            if text and "<tool_call" in text.lower():
-                text = re.sub(r"<tool_call[^>]*>.*?</tool_call>", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
+            text = _strip_tool_artifacts(text)
 
             if not text and tool_calls_executed == 0:
                 return ProviderTurnResult(
                     ok=False, provider_id=self.provider_id, requested_model=model_id,
-                    reported_model=reported, text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    reported_model=reported, text="",
+                    input_tokens=in_tok, output_tokens=out_tok,
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
                     error="OpenCodex returned an empty response.",
                     model_verified=model_verified,
                 )
@@ -671,5 +833,5 @@ class OpenCodexAdapter(ProviderAdapter):
             return ProviderTurnResult(
                 ok=False, provider_id=self.provider_id, requested_model=model_id,
                 reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
-                error=f"OpenCodex call failed: {type(exc).__name__}: {exc}",
+                error=f"OpenCodex call failed: {type(exc).__name__}: {redact_diagnostic_text(exc)}",
             )

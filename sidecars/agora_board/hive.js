@@ -1511,9 +1511,16 @@
   const _dfPill=(x,y,a)=>{const t=_dfLbl(a),w=Math.max(64,Math.round(t.length*6.5+14));return`<g class="df-fx-pill ${esc(a)}" transform="translate(${x.toFixed(1)},${y.toFixed(1)})"><rect class="df-fx-pill-bg ${esc(a)}" x="${(-w/2).toFixed(1)}" y="-10" width="${w}" height="20" rx="10"/><text class="df-fx-pill-tx ${esc(a)}" x="0" y=".5">${esc(t)}</text></g>`;};
   const _dfCancel=()=>{DF.generation++;if(DF.timerId){clearTimeout(DF.timerId);DF.timerId=0;}DF.queue.length=0;};
   const _dfStill=()=>typeof window.matchMedia==='function'&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const _dfPlacePill=(fx,a,cands,avoid)=>{
+    const t=_dfLbl(a),w=Math.max(64,Math.round(t.length*6.5+14)),vb=(fx.ownerSVGElement?.getAttribute('viewBox')||'').split(/\s+/).map(Number),vw=vb[2]||9999,vh=vb[3]||9999;
+    for(const[cx,cy]of cands){const bx={x:cx-w/2,y:cy-10,w,h:20};if(bx.x>=4&&bx.x+bx.w<=vw-4&&bx.y>=4&&bx.y+bx.h<=vh-4&&!avoid.some((o)=>_rectsOverlap(bx,o,4)))return _dfPill(cx,cy,a);}
+    return'';
+  };
   const _dfDrawFx=()=>{
     const fx=HV.root?.querySelector('.df-effects');if(!fx)return;const ev=DF.activeEvent;if(!ev){fx.innerHTML='';return;}
     const still=_dfStill(),ga=ev.srcCluster?DF.geomById[ev.srcCluster]:null,gb=ev.dstCluster?DF.geomById[ev.dstCluster]:null;let h='';
+    const hulls=Object.values(DF.geomById||{}).map((g)=>({x:g.bounds.minX,y:g.bounds.minY,w:g.bounds.maxX-g.bounds.minX,h:g.bounds.maxY-g.bounds.minY})),avoid=(DF.badgeBoxes||[]).concat(hulls);
+    const nodeCands=(g)=>[[g.cx,Math.max(14,g.bounds.minY-14)],[g.cx,g.bounds.maxY+26],[g.cx,g.bounds.minY-30]];
     if((ev.action==='attack'||ev.action==='counter')&&ga&&gb&&ga!==gb){
       const p1=_pickPortEdge(ga,gb.cx,gb.cy,4),p2=_pickPortEdge(gb,ga.cx,ga.cy,8),dx=p2.x-p1.x,dy=p2.y-p1.y,l=Math.hypot(dx,dy)||1,bow=Math.min(20,l*.16);
       const mx=(p1.x+p2.x)/2-(dy/l)*bow,my=(p1.y+p2.y)/2+(dx/l)*bow,d=`M${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q${mx.toFixed(1)} ${my.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
@@ -1522,24 +1529,23 @@
       h+=`<path class="df-shot ${ev.action}" pathLength="1" style="--df-delay:${dl}ms" d="${d}"/>`+(still?'':`<path class="df-spark" pathLength="1" style="--df-delay:${dl}ms" d="${d}"/>`);
       const tx=p2.x-mx,ty=p2.y-my,tl=Math.hypot(tx,ty)||1,ux=tx/tl,uy=ty/tl,bx=p2.x-ux*9,by=p2.y-uy*9;
       h+=`<path class="df-head ${ev.action}" style="--df-head-delay:${hd}ms" d="M${p2.x.toFixed(1)} ${p2.y.toFixed(1)}L${(bx-uy*4.5).toFixed(1)} ${(by+ux*4.5).toFixed(1)}L${(bx+uy*4.5).toFixed(1)} ${(by-ux*4.5).toFixed(1)}Z"/>`+(still?'':`<path class="df-impact ${ev.action}" style="--df-head-delay:${hd}ms" d="${gb.hullPath}"/>`);
-      const pl=_dfLbl(ev.action),pw=Math.max(64,Math.round(pl.length*6.5+14)),nx=-dy/l,ny=dx/l,bs=DF.badgeBoxes||[];
-      let px=.25*p1.x+.5*mx+.25*p2.x,py=.25*p1.y+.5*my+.25*p2.y-24,ok=false;
-      for(const off of[-24,24,-38,38,0]){for(const t of[.5,.32,.68]){const cx=(1-t)*(1-t)*p1.x+2*(1-t)*t*mx+t*t*p2.x+nx*off,cy=(1-t)*(1-t)*p1.y+2*(1-t)*t*my+t*t*p2.y+ny*off,bx={x:cx-pw/2,y:cy-10,w:pw,h:20};if(!bs.some((o)=>_rectsOverlap(bx,o,5))){px=cx;py=cy;ok=true;break;}}if(ok)break;}
-      h+=_dfPill(px,py,ev.action);
-    }else if((ev.action==='attack'||ev.action==='counter')&&ga){h+=_dfPill(ga.cx,Math.max(14,ga.bounds.minY-12),ev.action);}
-    else if(ev.action==='defense'&&ga){if(gb&&gb!==ga){const sh=_buildHexShield(ga,gb.cx,gb.cy,7);if(sh.path)h+=`<path class="df-guard" pathLength="1" d="${sh.path}"/>`;}else h+=`<path class="df-guard" pathLength="1" d="${ga.hullPath}"/>`;h+=_dfPill(ga.cx,Math.max(14,ga.bounds.minY-12),'defense');}
-    else if(ev.action==='surrender'){const pos=(ev.srcAgent&&DF.agentPos[ev.srcAgent])||(ga?{x:ga.cx,y:ga.cy}:null);if(pos)h+=`<circle class="df-surrender-ring" cx="${pos.x.toFixed(1)}" cy="${pos.y.toFixed(1)}" r="16"/>`;if(ga)h+=_dfPill(ga.cx,Math.max(14,ga.bounds.minY-12),'surrender');}
-    else if(ev.action==='elimination'&&gb){if(!still){gb.exposedEdges.slice(0,6).forEach((e)=>{h+=`<line class="df-fragment" x1="${e.x1.toFixed(1)}" y1="${e.y1.toFixed(1)}" x2="${e.x2.toFixed(1)}" y2="${e.y2.toFixed(1)}" style="--dx:${(e.nx*18).toFixed(1)}px;--dy:${(e.ny*18).toFixed(1)}px"/>`;});}h+=_dfPill(gb.cx,Math.max(14,gb.bounds.minY-12),'elimination');}
-    else if(['proposal','agreement','conclusion'].includes(ev.action)&&ga){h+=_dfPill(ga.cx,Math.max(14,ga.bounds.minY-12),ev.action);}
+      const nx=-dy/l,ny=dx/l,cs=[];for(const off of[-26,26,-42,42,0])for(const t of[.5,.32,.68])cs.push([(1-t)*(1-t)*p1.x+2*(1-t)*t*mx+t*t*p2.x+nx*off,(1-t)*(1-t)*p1.y+2*(1-t)*t*my+t*t*p2.y+ny*off]);
+      h+=_dfPlacePill(fx,ev.action,cs,avoid);
+    }else if((ev.action==='attack'||ev.action==='counter')&&ga){h+=_dfPlacePill(fx,ev.action,nodeCands(ga),avoid);}
+    else if(ev.action==='defense'&&ga){if(gb&&gb!==ga){const sh=_buildHexShield(ga,gb.cx,gb.cy,7);if(sh.path)h+=`<path class="df-guard" pathLength="1" d="${sh.path}"/>`;}else h+=`<path class="df-guard" pathLength="1" d="${ga.hullPath}"/>`;h+=_dfPlacePill(fx,'defense',nodeCands(ga),avoid);}
+    else if(ev.action==='surrender'){const pos=(ev.srcAgent&&DF.agentPos[ev.srcAgent])||(ga?{x:ga.cx,y:ga.cy}:null);if(pos)h+=`<circle class="df-surrender-ring" cx="${pos.x.toFixed(1)}" cy="${pos.y.toFixed(1)}" r="16"/>`;if(ga)h+=_dfPlacePill(fx,'surrender',nodeCands(ga),avoid);}
+    else if(ev.action==='elimination'&&gb){if(!still){gb.exposedEdges.slice(0,6).forEach((e)=>{h+=`<line class="df-fragment" x1="${e.x1.toFixed(1)}" y1="${e.y1.toFixed(1)}" x2="${e.x2.toFixed(1)}" y2="${e.y2.toFixed(1)}" style="--dx:${(e.nx*18).toFixed(1)}px;--dy:${(e.ny*18).toFixed(1)}px"/>`;});}h+=_dfPlacePill(fx,'elimination',nodeCands(gb),avoid);}
+    else if(['proposal','agreement','conclusion'].includes(ev.action)&&ga){h+=_dfPlacePill(fx,ev.action,nodeCands(ga),avoid);}
     fx.innerHTML=h;
   };
+  const _dfIsLive=()=>HV.args?.replayIdx==null&&DF.inspectSeq==null;
   const _dfDrain=()=>{
-    DF.timerId=0;if(!DF.queue.length)return;const ev=DF.queue.shift(),gen=DF.generation;DF.activeEvent=ev;_dfDrawFx();_dfRenderHud();HV.args?.hooks?.onDogfightSpotlight?.(ev.seq);
+    DF.timerId=0;if(!DF.queue.length)return;const ev=DF.queue.shift(),gen=DF.generation;DF.activeEvent=ev;_dfDrawFx();_dfRenderHud();HV.args?.hooks?.onDogfightSpotlight?.(ev.seq,_dfIsLive());
     const dur=_dfStill()?180:(ev.action==='counter'?1800:1450);
     if(DF.queue.length)DF.timerId=setTimeout(()=>{DF.timerId=0;if(gen===DF.generation)_dfDrain();},dur);
   };
   const _dfEnqueue=(ev,imm=false)=>{
-    if(!ev)return;if(imm){_dfCancel();DF.activeEvent=ev;_dfDrawFx();_dfRenderHud();HV.args?.hooks?.onDogfightSpotlight?.(ev.seq);return;}
+    if(!ev)return;if(imm){_dfCancel();DF.activeEvent=ev;_dfDrawFx();_dfRenderHud();HV.args?.hooks?.onDogfightSpotlight?.(ev.seq,_dfIsLive());return;}
     const cr=['surrender','elimination','conclusion'];
     if(DF.queue.length>=6){const i=DF.queue.findIndex((x)=>!cr.includes(x.action));if(i>=0)DF.queue.splice(i,1);else if(!cr.includes(ev.action))return;}
     DF.queue.push(ev);if(!DF.timerId)_dfDrain();
@@ -3476,6 +3482,7 @@
     setDogfightFocus:(cid)=>{DF.focusFactionId=cid||null;hiveDraw();},
     getDogfightFocus:()=>DF.focusFactionId,
     resetDogfightLive:()=>{DF.inspectSeq=null;_dfCancelAnim();hiveDraw();},
+    isLive:_dfIsLive,
     dfFactionColor:_dfFC,
     dfExtractEvent:_dfEx,
   };

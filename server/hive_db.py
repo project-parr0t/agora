@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     read_only INTEGER NOT NULL DEFAULT 0,
     token_budget INTEGER NOT NULL DEFAULT 0,
     tokens_used INTEGER NOT NULL DEFAULT 0,
+    execution_generation INTEGER NOT NULL DEFAULT 1,
     summary TEXT NOT NULL DEFAULT '',
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
@@ -116,6 +117,7 @@ CREATE TABLE IF NOT EXISTS agents (
     permissions_json TEXT NOT NULL DEFAULT '{}',
     tokens_used INTEGER NOT NULL DEFAULT 0,
     last_read_seq INTEGER NOT NULL DEFAULT 0,
+    lease_id TEXT NOT NULL DEFAULT '',
     last_woken_at TEXT NOT NULL DEFAULT '',
     last_active_at TEXT NOT NULL DEFAULT '',
     metadata_json TEXT NOT NULL DEFAULT '{}',
@@ -669,6 +671,12 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     s_cols = _table_columns(conn, "sessions")
     if "verification_mode" not in s_cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN verification_mode TEXT NOT NULL DEFAULT 'findings_gates'")
+    if "execution_generation" not in s_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN execution_generation INTEGER NOT NULL DEFAULT 1")
+
+    a_cols = _table_columns(conn, "agents")
+    if "lease_id" not in a_cols:
+        conn.execute("ALTER TABLE agents ADD COLUMN lease_id TEXT NOT NULL DEFAULT ''")
 
     c_cols = _table_columns(conn, "clusters")
     if "verification_status" not in c_cols:

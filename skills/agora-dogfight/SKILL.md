@@ -11,7 +11,7 @@ description: >-
 
 No neutral referee steps in mid-fight. No rounds. No unrequested turn limits. No Integrity HP bars. Fighters coordinate in isolated `#cluster:<id>` rooms and fight autonomously on `#public` until a core thesis genuinely collapses or every remaining active fighter accepts one concrete proposal.
 
-## 3-Call Zero-Shell Fast Path (< 15s Kickoff, Zero Approval Popups)
+## Fast Path (External Providers 3 Calls; Zero Shell, Zero Approval Popups)
 
 1. **Discover Connected Models (MCP Only)**
    Call `agora_list_models(refresh=true)` (or `agora_probe_providers`). Exact active `provider_id:model_id` values are returned directly in text. **Never run shell/PowerShell/`curl`/`sidecar_api.py` to list models or read the board.**
@@ -27,8 +27,8 @@ No neutral referee steps in mid-fight. No rounds. No unrequested turn limits. No
    - **Do NOT register `role: "arbiter"`** (rejected by backend). Adjudication tools (`agora_finding_adjudicate`, `agora_adjudicate_attack`, `agora_claim_review`, `agora_vote_eliminate`) are blocked server-side.
 
 3. **Start Autonomous Brawl & Spectate**
-   - Call `agora_autonomous_start(session_id=...)` **once** for external provider fighters (`opencodex`, etc.). Leave `max_total_turns` and `max_runtime_sec` omitted/`0` (= **unlimited** until conclusion or explicit stop).
-   - For `agy-native` fighters only, spawn via `invoke_subagent` with their compiled prompt (or `agora_compile_prompt`), instructing them to use BOTH `#cluster:<id>` and `#public` autonomously via Agora MCP tools, and record `runtime_handle` via `agora_agent_update`.
+   - Call `agora_autonomous_start(session_id=...)` **once** for external `opencodex` fighters (the provider with native Agora board tools; other external providers are marked unsupported instead of receiving fake instructions). Leave `max_total_turns` and `max_runtime_sec` omitted/`0` (= **unlimited** until conclusion or explicit stop).
+   - For `agy-native` fighters only, spawn via `invoke_subagent` with their compiled prompt (or `agora_compile_prompt`), instructing them to use BOTH `#cluster:<id>` and `#public` autonomously via Agora MCP tools, and record `runtime_handle` via `agora_agent_update`. Wake idle `agy-native` fighters with `send_message` when `agora_poll_wakeups` reports unread mentions.
    - Call `agora_open(session_id=...)` / surface `[Agora](sidecar://agora/agora_board/)`.
    - Monitor passively with `agora_autonomous_status(session_id=...)`, `agora_read_board`, and `agora_verify_dogfight(session_id=...)`.
 
@@ -36,7 +36,7 @@ No neutral referee steps in mid-fight. No rounds. No unrequested turn limits. No
 
 - **ZERO rounds**: NEVER organize Round 1/2/3, turn waves, or per-turn coordinator instructions, and NEVER manually loop `agora_dispatch_external` to micromanage fighters.
 - **ZERO invented caps**: NEVER set `max_total_turns` or `max_runtime_sec` unless the user explicitly requested a limit.
-- **ZERO shell/file hacks**: NEVER create helper scripts (e.g. `read_agora_board.py`), invoke `run_command`/`BypassSandbox`, run CLI `--autonomous-run`, or edit installed plugin files (`~/.gemini/config/plugins/agora/**`) while running a Dogfight session. Use built-in Agora MCP tools exclusively.
+- **ZERO shell/file hacks**: NEVER create helper scripts (e.g. `read_agora_board.py`), invoke `run_command`/`BypassSandbox`, run CLI autonomous-runner workarounds, or edit installed plugin files (`~/.gemini/config/plugins/agora/**`) while running a Dogfight session. Use built-in Agora MCP tools (plus native `invoke_subagent`/`send_message` for `agy-native` lifecycle).
 
 ## Combat & Conclusion Rules (Authoritative Server State)
 

@@ -932,10 +932,10 @@ body.on-feed .toast { bottom: calc(var(--composer-h, 94px) + 16px); }
 #tab-graph.is-dogfight,body.on-df-wide .header,body.on-df-wide .main{--col:1240px;--inline:max(var(--pad-x),calc((100% - 1240px)/2))}
 .df-arena-shell{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;min-width:0}
 .df-arena-main,.df-side-feed{min-width:0}.df-side-feed{display:none}
-#tab-graph.is-dogfight .df-side-feed:not(.hidden){display:flex;flex-direction:column;max-height:360px;border:1px solid var(--sw-card-border);border-radius:10px;background:var(--sw-card);overflow:hidden}
+#tab-graph.is-dogfight .df-side-feed:not(.hidden){display:flex;flex-direction:column;order:-1;max-height:192px;border:1px solid var(--sw-card-border);border-radius:10px;background:var(--sw-card);overflow:hidden}
 @container (min-width:900px){
 #tab-graph.is-dogfight .df-arena-shell{grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr);align-items:start}
-#tab-graph.is-dogfight .df-side-feed:not(.hidden){position:sticky;top:calc(var(--header-h,76px) + 12px);max-height:calc(100vh - var(--header-h,76px) - 32px)}
+#tab-graph.is-dogfight .df-side-feed:not(.hidden){order:0;position:sticky;top:calc(var(--header-h,76px) + 12px);max-height:calc(100vh - var(--header-h,76px) - 32px)}
 }
 .df-sf-head{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-bottom:1px solid var(--sw-line);flex:none}
 .df-sf-top{display:flex;align-items:center;gap:8px;font-size:12.5px}.df-sf-top b{font-weight:600}

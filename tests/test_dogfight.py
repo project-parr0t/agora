@@ -767,6 +767,448 @@ class TestDogfightAndParity(unittest.TestCase):
         self.assertFalse(any("[completed 3 tool action(s)]" in b for b in bodies))
         self.assertFalse(any("<tool_call>" in b for b in bodies))
 
+    def test_ca01_generation_fence_blocks_stale_worker_after_clear(self):
+        import threading
+        from server.providers.base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult
+        from server.providers.registry import ProviderRegistry
+
+        started = threading.Event()
+        release = threading.Event()
+
+        class DelayedAdapter(ProviderAdapter):
+            provider_id = "opencodex"
+            display_name = "DelayedOC"
+
+            def probe(self, config, enabled=True):
+                return ProviderStatus(
+                    provider_id="opencodex", display_name="DelayedOC", status="connected", enabled=True,
+                    models=[ModelInfo(provider_id="opencodex", model_id="m1", display_name="M1")],
+                    capabilities={"can_read_workspace": False, "can_edit_workspace": False, "can_run_shell": False},
+                )
+
+            def run_turn(self, **kwargs):
+                started.set()
+                release.wait(timeout=5.0)
+                return ProviderTurnResult(
+                    ok=True, provider_id="opencodex", requested_model="m1", reported_model="m1",
+                    text="stale turn text", input_tokens=50, output_tokens=50, model_verified=True,
+                )
+
+        svc = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[DelayedAdapter()]))
+        svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "df-stale",
+                "title": "Stale Gen Test",
+                "preset": "dogfight",
+                "skip_model_check": True,
+                "clusters": [
+                    {"cluster_id": "sc-a", "name": "A", "members": [{"agent_id": "sa-1", "display_name": "A", "role": "vanguard", "provider_id": "opencodex", "model_id": "m1"}]},
+                    {"cluster_id": "sc-b", "name": "B", "members": [{"agent_id": "sb-1", "display_name": "B", "role": "defender", "provider_id": "opencodex", "model_id": "m1"}]},
+                ],
+            },
+        )
+        res_holder = {}
+        t = threading.Thread(
+            target=lambda: res_holder.setdefault(
+                "r",
+                svc.registry.dispatch_one_external_agent(
+                    svc.db_path, "df-stale", "sa-1", svc.receipts_dir, auto_post=False, enable_board_tools=True
+                ),
+            ),
+            daemon=True,
+        )
+        t.start()
+        self.assertTrue(started.wait(timeout=5.0))
+        # Reset session while worker is still in flight -> bumps execution_generation!
+        svc.call_tool("agora_session_clear", {"session_id": "df-stale", "scope": "full_session"})
+        release.set()
+        t.join(timeout=5.0)
+        self.assertTrue(res_holder["r"].get("stale_generation"), res_holder["r"])
+        self.assertFalse(res_holder["r"]["ok"])
+        conn = connect_db(svc.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM provider_runs WHERE session_id='df-stale'").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT tokens_used FROM sessions WHERE session_id='df-stale'").fetchone()[0], 0)
+        finally:
+            conn.close()
+
+    def test_ca02_native_post_requires_channel_and_no_public_fallback(self):
+        from server.providers.base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult
+        from server.providers.registry import ProviderRegistry, _build_agora_board_tools
+
+        svc = AgoraService(self.tmp.name)
+        svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "df-ca02",
+                "title": "CA02",
+                "preset": "dogfight",
+                "skip_model_check": True,
+                "clusters": [
+                    {"cluster_id": "c2a", "name": "A", "members": [{"agent_id": "a2", "display_name": "A", "role": "vanguard", "provider_id": "opencodex", "model_id": "m1"}]},
+                    {"cluster_id": "c2b", "name": "B", "members": [{"agent_id": "b2", "display_name": "B", "role": "defender", "provider_id": "opencodex", "model_id": "m1"}]},
+                ],
+            },
+        )
+        # Missing channel MUST be rejected (never silently routed to #public).
+        _, exec_fn, _ = _build_agora_board_tools(svc.db_path, "df-ca02", "a2", "c2a", True)
+        err = exec_fn("agora_post", {"body": "should fail without channel"})
+        self.assertIn("INVALID_TOOL_ARGUMENTS", err)
+        # Strict boolean validation for withdraw (CA-14).
+        err_bool = exec_fn("agora_dogfight_agree", {"proposal_seq": 1, "withdraw": "false"})
+        self.assertIn("must be a boolean", err_bool)
+
+        # Plain assistant text MUST NOT auto-post when native board tools are enabled.
+        class TextOnlyOC(ProviderAdapter):
+            provider_id = "opencodex"
+            display_name = "TextOnlyOC"
+
+            def probe(self, config, enabled=True):
+                return ProviderStatus(
+                    provider_id="opencodex", display_name="TextOnlyOC", status="connected", enabled=True,
+                    models=[ModelInfo(provider_id="opencodex", model_id="m1", display_name="M1")],
+                    capabilities={"can_read_workspace": False, "can_edit_workspace": False, "can_run_shell": False},
+                )
+
+            def run_turn(self, **kwargs):
+                return ProviderTurnResult(
+                    ok=True, provider_id="opencodex", requested_model="m1", reported_model="m1",
+                    text="SECRET_PRIVATE_MEMO_REASONING", model_verified=True,
+                )
+
+        svc2 = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[TextOnlyOC()]))
+        res = svc2.registry.dispatch_one_external_agent(
+            svc2.db_path, "df-ca02", "a2", svc2.receipts_dir, auto_post=True, enable_board_tools=True
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertIsNone(res["post_seq"])
+        posts = svc2.call_tool("agora_read_board", {"session_id": "df-ca02", "viewer_kind": "user"})["structuredContent"]["posts"]
+        self.assertFalse(any("SECRET_PRIVATE_MEMO_REASONING" in str(p["body"]) for p in posts))
+
+    def test_ca03_model_mismatch_and_unverified_block_before_irreversible_tool(self):
+        from server.providers.opencodex_adapter import OpenCodexAdapter
+
+        executed = []
+        adapter = OpenCodexAdapter()
+
+        # Case 1: Mismatched model reported on initial response -> ZERO tool calls executed.
+        def fake_mismatch(method, url, body=None, timeout=5.0):
+            return 200, {
+                "id": "r1",
+                "model": "wrong-model-99",
+                "output": [{"type": "function_call", "call_id": "c1", "name": "agora_dogfight_concede", "arguments": '{"reason":"x"}'}],
+                "usage": {"input_tokens": 5, "output_tokens": 5},
+            }
+
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=fake_mismatch):
+            res = adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="", config={"url": "http://127.0.0.1:10100"},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                extra_tools=[{"type": "function", "name": "agora_dogfight_concede", "parameters": {"type": "object"}}],
+                extra_tool_executor=lambda n, a: executed.append((n, a)) or "ok",
+            )
+        self.assertFalse(res.ok)
+        self.assertIn("MODEL_MISMATCH", res.error)
+        self.assertEqual(executed, [])
+
+        # Case 2: Missing model identity -> refuses irreversible surrender tool.
+        seen_tool_out = []
+
+        def fake_unverified(method, url, body=None, timeout=5.0):
+            inp = (body or {}).get("input") or []
+            if len(inp) == 1:
+                return 200, {
+                    "id": "r2",
+                    "output": [{"type": "function_call", "call_id": "c2", "name": "agora_dogfight_concede", "arguments": '{"reason":"x"}'}],
+                }
+            for it in inp:
+                if it.get("type") == "function_call_output":
+                    seen_tool_out.append(it.get("output"))
+            return 200, {"id": "r3", "output_text": "done"}
+
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=fake_unverified):
+            res2 = adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="", config={"url": "http://127.0.0.1:10100"},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                extra_tools=[{"type": "function", "name": "agora_dogfight_concede", "parameters": {"type": "object"}}],
+                extra_tool_executor=lambda n, a: executed.append((n, a)) or "ok",
+            )
+        self.assertEqual(executed, [])
+        self.assertTrue(any("MODEL_UNVERIFIED" in str(x) for x in seen_tool_out), seen_tool_out)
+
+    def test_ca04_non_dogfight_tool_schema_isolated(self):
+        from server.providers.registry import _build_agora_board_tools
+
+        tools, _, _ = _build_agora_board_tools(self.svc.db_path, "non-df", "ag-1", "cls-1", False)
+        names = [t["name"] for t in tools]
+        self.assertEqual(names, ["agora_read_board", "agora_post"])
+        post_props = tools[1]["parameters"]["properties"]
+        self.assertNotIn("combat", post_props)
+        self.assertNotIn("attack", tools[1]["description"].lower())
+
+    def test_ca05_max_total_turns_and_ca06_fatal_quarantine(self):
+        import time
+        from server.providers.base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult
+        from server.providers.registry import AutonomousSessionRunner, ProviderRegistry
+
+        calls = []
+
+        class CapOC(ProviderAdapter):
+            provider_id = "opencodex"
+            display_name = "CapOC"
+
+            def probe(self, config, enabled=True):
+                return ProviderStatus(
+                    provider_id="opencodex", display_name="CapOC", status="connected", enabled=True,
+                    models=[ModelInfo(provider_id="opencodex", model_id="m1", display_name="M1")],
+                    capabilities={"can_read_workspace": False, "can_edit_workspace": False, "can_run_shell": False},
+                )
+
+            def run_turn(self, **kwargs):
+                calls.append(1)
+                time.sleep(0.05)
+                return ProviderTurnResult(
+                    ok=True, provider_id="opencodex", requested_model="m1", reported_model="m1",
+                    text="", model_verified=True,
+                )
+
+        svc = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[CapOC()]))
+        svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "df-cap",
+                "title": "Cap",
+                "preset": "dogfight",
+                "skip_model_check": True,
+                "clusters": [
+                    {"cluster_id": "cca", "name": "A", "members": [{"agent_id": "aa1", "display_name": "A1", "role": "vanguard", "provider_id": "opencodex", "model_id": "m1"}]},
+                    {"cluster_id": "ccb", "name": "B", "members": [{"agent_id": "bb1", "display_name": "B1", "role": "defender", "provider_id": "opencodex", "model_id": "m1"}]},
+                ],
+                "opening_post": "Wake @all",
+            },
+        )
+        runner = AutonomousSessionRunner(
+            svc.registry, svc.db_path, svc.receipts_dir, "df-cap", max_concurrent=4, max_total_turns=1, poll_interval_sec=0.2
+        )
+        self.addCleanup(runner.stop)
+        runner.start()
+        dl = time.monotonic() + 5.0
+        while time.monotonic() < dl and runner.running:
+            time.sleep(0.05)
+        self.assertEqual(len(calls), 1, f"Expected exact cap=1 submission, got {len(calls)}")
+        self.assertEqual(runner.status()["stopped_reason"], "MAX_TOTAL_TURNS")
+
+    def test_ca06_ca09_fatal_quarantine_and_unsupported_provider_autostop(self):
+        import time
+        from server.providers.base import ModelInfo, ProviderAdapter, ProviderStatus
+        from server.providers.registry import AutonomousSessionRunner, ProviderRegistry
+
+        class UnsupportedMock(ProviderAdapter):
+            provider_id = "claude-cli"
+            display_name = "ClaudeMock"
+
+            def probe(self, config, enabled=True):
+                return ProviderStatus(
+                    provider_id="claude-cli", display_name="ClaudeMock", status="connected", enabled=True,
+                    models=[ModelInfo(provider_id="claude-cli", model_id="sonnet", display_name="Sonnet")],
+                )
+
+            def run_turn(self, **kwargs):
+                raise AssertionError("Unsupported autonomous provider must never be dispatched")
+
+        svc = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[UnsupportedMock()]))
+        svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "df-unsup",
+                "title": "Unsupported",
+                "preset": "dogfight",
+                "skip_model_check": True,
+                "clusters": [
+                    {"cluster_id": "uc-a", "name": "A", "members": [{"agent_id": "ua1", "display_name": "A1", "role": "vanguard", "provider_id": "claude-cli", "model_id": "sonnet"}]},
+                    {"cluster_id": "uc-b", "name": "B", "members": [{"agent_id": "ub1", "display_name": "B1", "role": "defender", "provider_id": "claude-cli", "model_id": "sonnet"}]},
+                ],
+                "opening_post": "Wake @all",
+            },
+        )
+        runner = AutonomousSessionRunner(
+            svc.registry, svc.db_path, svc.receipts_dir, "df-unsup", max_concurrent=2, poll_interval_sec=0.2
+        )
+        self.addCleanup(runner.stop)
+        runner.start()
+        dl = time.monotonic() + 5.0
+        while time.monotonic() < dl and runner.running:
+            time.sleep(0.05)
+        st = runner.status()
+        self.assertEqual(st["stopped_reason"], "ALL_EXTERNAL_AGENTS_DISABLED")
+        self.assertIn("ua1", st["disabled_agents"])
+        self.assertIn("ub1", st["disabled_agents"])
+
+    def test_ca07_dedup_busy_and_exception_isolation(self):
+        import threading
+        from server.providers.base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult
+        from server.providers.registry import ProviderRegistry
+
+        started = threading.Event()
+        release = threading.Event()
+
+        class FlakyOC(ProviderAdapter):
+            provider_id = "opencodex"
+            display_name = "FlakyOC"
+
+            def probe(self, config, enabled=True):
+                return ProviderStatus(
+                    provider_id="opencodex", display_name="FlakyOC", status="connected", enabled=True,
+                    models=[ModelInfo(provider_id="opencodex", model_id="m1", display_name="M1")],
+                    capabilities={"can_read_workspace": False, "can_edit_workspace": False, "can_run_shell": False},
+                )
+
+            def run_turn(self, **kwargs):
+                if "(@agent:f-a)" in kwargs["system_prompt"]:
+                    started.set()
+                    release.wait(timeout=5.0)
+                    return ProviderTurnResult(
+                        ok=True, provider_id="opencodex", requested_model="m1", reported_model="m1", text="", model_verified=True
+                    )
+                raise RuntimeError("boom adapter crash")
+
+        svc = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[FlakyOC()]))
+        svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "df-ca07",
+                "title": "CA07",
+                "preset": "dogfight",
+                "skip_model_check": True,
+                "clusters": [
+                    {"cluster_id": "fc-a", "name": "A", "members": [{"agent_id": "f-a", "display_name": "A", "role": "vanguard", "provider_id": "opencodex", "model_id": "m1"}]},
+                    {"cluster_id": "fc-b", "name": "B", "members": [{"agent_id": "f-b", "display_name": "B", "role": "defender", "provider_id": "opencodex", "model_id": "m1"}]},
+                ],
+            },
+        )
+        holder = {}
+
+        def _run_batch():
+            wconn = connect_db(svc.db_path)
+            try:
+                holder["batch"] = svc.registry.dispatch_external_agents(
+                    wconn, "df-ca07", ["f-a", "f-a", "f-b"], "", svc.receipts_dir
+                )
+            finally:
+                wconn.close()
+
+        t = threading.Thread(target=_run_batch, daemon=True)
+        t.start()
+        self.assertTrue(started.wait(timeout=5.0))
+        busy_res = svc.registry.dispatch_one_external_agent(svc.db_path, "df-ca07", "f-a", svc.receipts_dir)
+        self.assertFalse(busy_res["ok"])
+        self.assertTrue(busy_res.get("busy"), busy_res)
+        release.set()
+        t.join(timeout=5.0)
+        batch = {r["agent_id"]: r for r in holder["batch"]}
+        self.assertEqual(len(holder["batch"]), 2, "Duplicate agent_ids must be deduplicated")
+        self.assertTrue(batch["f-a"]["ok"], batch["f-a"])
+        self.assertFalse(batch["f-b"]["ok"], batch["f-b"])
+        self.assertIn("boom adapter crash", batch["f-b"]["error"])
+
+    def test_ca12_tool_depth_exhausted(self):
+        from server.providers.opencodex_adapter import OpenCodexAdapter
+
+        counter = {"n": 0}
+
+        def fake_loop(method, url, body=None, timeout=5.0):
+            counter["n"] += 1
+            return 200, {
+                "id": f"r{counter['n']}",
+                "model": "gpt-6.3-astra",
+                "output": [{"type": "function_call", "call_id": f"c{counter['n']}", "name": "ping", "arguments": "{}"}],
+            }
+
+        adapter = OpenCodexAdapter()
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=fake_loop):
+            res = adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="", config={"url": "http://127.0.0.1:10100"},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                extra_tools=[{"type": "function", "name": "ping", "parameters": {"type": "object"}}],
+                extra_tool_executor=lambda n, a: "pong",
+            )
+        self.assertFalse(res.ok)
+        self.assertIn("TOOL_DEPTH_EXHAUSTED", res.error)
+
+    def test_ca10_ca11_visible_scan_and_utf8_ack_boundary(self):
+        self._bootstrap_dogfight("df-scan")
+        # Create 15 private posts in cls-rust, then 1 public post.
+        for i in range(15):
+            r = self._call("agora_post", {"session_id": "df-scan", "channel": "#cluster:cls-rust", "author_agent_id": "rust-van", "body": f"priv {i}"})
+            self.assertFalse(r["isError"], r["content"][0]["text"])
+        pub_r = self._call("agora_post", {"session_id": "df-scan", "channel": "#public", "author_agent_id": "rust-van", "body": "Public ping @agent:go-brk"})
+        self.assertFalse(pub_r["isError"], pub_r["content"][0]["text"])
+        pub = pub_r["structuredContent"]
+        res = self._call("agora_read_board", {"session_id": "df-scan", "viewer_agent_id": "go-brk", "viewer_kind": "agent", "limit": 5})["structuredContent"]
+        self.assertTrue(any(p["seq"] == pub["seq"] for p in res["posts"]))
+
+        # Oversized second post must NOT be acknowledged when text-truncated before delivery.
+        big_r = self._call("agora_post", {"session_id": "df-scan", "channel": "#public", "author_agent_id": "rust-van", "body": "가" * 5000 + " @agent:go-brk"})
+        self.assertFalse(big_r["isError"], big_r["content"][0]["text"])
+        big_post = big_r["structuredContent"]
+        res2 = self._call("agora_read_board", {"session_id": "df-scan", "viewer_agent_id": "go-brk", "viewer_kind": "agent", "ack_agent_id": "go-brk", "since_seq": pub["seq"] - 1, "limit": 10})["structuredContent"]
+        self.assertTrue(res2["text_truncated"])
+        self.assertFalse(any(p["seq"] == big_post["seq"] for p in res2["posts"]))
+        conn = connect_db(self.svc.db_path)
+        try:
+            st = conn.execute("SELECT status FROM mentions WHERE session_id='df-scan' AND post_seq=? AND target_agent_id='go-brk'", (big_post["seq"],)).fetchone()
+            self.assertEqual(st["status"], "unread")
+        finally:
+            conn.close()
+
+    def test_ca12_ca13_ca14_adapter_errors_history_and_strict_args(self):
+        from server.providers.opencodex_adapter import OpenCodexAdapter
+
+        adapter = OpenCodexAdapter()
+        seen_inputs = []
+
+        def fake_history_and_malformed(method, url, body=None, timeout=5.0):
+            seen_inputs.append((url, body))
+            if url.endswith("/v1/responses"):
+                inp = (body or {}).get("input") or []
+                if len(inp) == 1:
+                    return 200, {
+                        "id": "r1",
+                        "model": "gpt-6.3-astra",
+                        "output": [
+                            {"type": "reasoning", "summary": [{"text": "step"}]},
+                            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking"}]},
+                            {"type": "function_call", "call_id": "c1", "name": "t1", "arguments": "not-json"},
+                        ],
+                    }
+                # Verify reasoning + message + function_call were preserved in order!
+                types = [x.get("type") for x in inp]
+                assert "reasoning" in types and "message" in types and "function_call" in types, types
+                # Force chat fallback HTTP 500 -> must return ok=False!
+                return 500, {"error": "down"}
+            return 500, {"error": "chat down"}
+
+        ran = []
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=fake_history_and_malformed):
+            res = adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="", config={"url": "http://127.0.0.1:10100", "api_mode": "auto"},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                extra_tools=[{"type": "function", "name": "t1", "parameters": {"type": "object"}}],
+                extra_tool_executor=lambda n, a: ran.append(a) or "ok",
+            )
+        self.assertFalse(res.ok)
+        self.assertEqual(ran, [], "Malformed JSON args must NOT be coerced to {} and executed")
+        self.assertIn("500", res.error)
+
     def test_opencodex_stateless_tool_loop_and_chat_fallback(self):
         import json
         from server.providers.opencodex_adapter import OpenCodexAdapter
@@ -785,7 +1227,6 @@ class TestDogfightAndParity(unittest.TestCase):
                         "output": [{"type": "function_call", "call_id": "c1", "name": "ping_tool", "arguments": "{\"x\":1}"}],
                         "usage": {"input_tokens": 10, "output_tokens": 5},
                     }
-                # Force fallback to /v1/chat/completions on follow-up HTTP 500
                 return 500, {"error": "follow-up unavailable"}
             if url.endswith("/v1/chat/completions"):
                 return 200, {
@@ -817,12 +1258,463 @@ class TestDogfightAndParity(unittest.TestCase):
         self.assertTrue(any(u.endswith("/v1/chat/completions") for u, _ in calls_seen))
 
     def test_no_cli_autonomous_run_hack_in_mcp_server(self):
-        mcp_src = (ROOT / "server" / "mcp_server.py").read_text(encoding="utf-8")
-        self.assertNotIn("--autonomous-run", mcp_src)
+        for fp in ROOT.rglob("*"):
+            if not fp.is_file() or fp.suffix not in (".py", ".md", ".js", ".mjs", ".css"):
+                continue
+            if ".git" in fp.parts or "tests" in fp.parts:
+                continue
+            self.assertNotIn("--autonomous-run", fp.read_text(encoding="utf-8", errors="ignore"), str(fp))
         skill_src = (ROOT / "skills" / "agora-dogfight" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("agora_autonomous_start", skill_src)
         self.assertIn("ZERO rounds", skill_src)
         self.assertIn("ZERO invented caps", skill_src)
+
+    def test_r3_ca01_stale_read_ack_blocked_and_lease_restored_idle(self):
+        import json
+        import threading
+        from server.providers.base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult
+        from server.providers.registry import ProviderRegistry, _build_agora_board_tools
+
+        self._bootstrap_dogfight("df-r3-ca01")
+        p = self._call("agora_post", {"session_id": "df-r3-ca01", "channel": "#public", "author_agent_id": "rust-van", "body": "Hi @agent:go-brk"})["structuredContent"]
+        conn = connect_db(self.svc.db_path)
+        try:
+            gen = int(conn.execute("SELECT execution_generation FROM sessions WHERE session_id='df-r3-ca01'").fetchone()[0])
+        finally:
+            conn.close()
+        _, exec_fn, _ = _build_agora_board_tools(self.svc.db_path, "df-r3-ca01", "go-brk", "cls-go", True, expected_generation=gen)
+        # Clear board_only bumps execution_generation -> stale native read MUST be rejected!
+        self._call("agora_session_clear", {"session_id": "df-r3-ca01", "scope": "board_only"})
+        err_read = exec_fn("agora_read_board", {})
+        self.assertIn("STALE_GENERATION", err_read)
+
+        # Pause/resume bumps generation while turn is in flight -> matching lease restores working->idle!
+        started = threading.Event()
+        release = threading.Event()
+
+        class DelayOC(ProviderAdapter):
+            provider_id = "opencodex"
+            display_name = "DelayOC"
+
+            def probe(self, config, enabled=True):
+                return ProviderStatus(
+                    provider_id="opencodex", display_name="DelayOC", status="connected", enabled=True,
+                    models=[ModelInfo(provider_id="opencodex", model_id="m1", display_name="M1")],
+                    capabilities={"can_read_workspace": False, "can_edit_workspace": False, "can_run_shell": False},
+                )
+
+            def run_turn(self, **kwargs):
+                started.set()
+                release.wait(timeout=5.0)
+                return ProviderTurnResult(ok=True, provider_id="opencodex", requested_model="m1", reported_model="m1", text="stale", model_verified=True)
+
+        svc = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[DelayOC()]))
+        svc.call_tool("agora_session_bootstrap", {
+            "session_id": "df-r3-pr", "title": "PR", "preset": "dogfight", "skip_model_check": True,
+            "clusters": [
+                {"cluster_id": "pr-a", "name": "A", "members": [{"agent_id": "pa", "display_name": "PA", "role": "vanguard", "provider_id": "opencodex", "model_id": "m1"}]},
+                {"cluster_id": "pr-b", "name": "B", "members": [{"agent_id": "pb", "display_name": "PB", "role": "defender", "provider_id": "opencodex", "model_id": "m1"}]},
+            ],
+        })
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("r", svc.registry.dispatch_one_external_agent(svc.db_path, "df-r3-pr", "pa", svc.receipts_dir)), daemon=True)
+        t.start()
+        self.assertTrue(started.wait(timeout=5.0))
+        svc.call_tool("agora_session_control", {"session_id": "df-r3-pr", "action": "pause"})
+        svc.call_tool("agora_session_control", {"session_id": "df-r3-pr", "action": "resume"})
+        release.set()
+        t.join(timeout=5.0)
+        self.assertTrue(out["r"].get("stale_generation"), out["r"])
+        conn2 = connect_db(svc.db_path)
+        try:
+            ar = conn2.execute("SELECT status, lease_id FROM agents WHERE agent_id='pa'").fetchone()
+            self.assertEqual(ar["status"], "idle")
+            self.assertEqual(ar["lease_id"], "")
+        finally:
+            conn2.close()
+
+    def test_r3_ca04_ca05_ca07_ca11_ca14_ca17_ca20_ca21_ca22(self):
+        import json
+        import threading
+        import time
+        from server.providers.base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, redact_diagnostic_text, sanitize_diagnostic_obj
+        from server.providers.opencodex_adapter import OpenCodexAdapter
+        from server.providers.registry import AutonomousSessionRunner, ProviderRegistry, _build_agora_board_tools
+
+        # CA-04: ALL non-dogfight tool descriptions & schemas are free of dogfight terms.
+        tools_nd, _, _ = _build_agora_board_tools(self.svc.db_path, "non-df", "ag-1", "cls-1", False)
+        blob = json.dumps(tools_nd).lower()
+        for bad in ("enemy", "combat", "attack", "concede", "dogfight", "surrender"):
+            self.assertNotIn(bad, blob)
+
+        # CA-05: expired deadline after final tool in Responses batch blocks outbound follow-up HTTP call.
+        adapter = OpenCodexAdapter()
+        http_calls = []
+
+        def fake_deadline_http(method, url, body=None, timeout=5.0):
+            http_calls.append((url, timeout))
+            return 200, {
+                "id": "r1",
+                "model": "gpt-6.3-astra",
+                "output": [{"type": "function_call", "call_id": "c1", "name": "slow_tool", "arguments": "{}"}],
+            }
+
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=fake_deadline_http):
+            res_dl = adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="", config={"url": "http://127.0.0.1:10100"},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                extra_tools=[{"type": "function", "name": "slow_tool", "parameters": {"type": "object"}}],
+                extra_tool_executor=lambda n, a: (time.sleep(0.08), "ok")[1],
+                deadline_monotonic=time.monotonic() + 0.04,
+            )
+        self.assertFalse(res_dl.ok)
+        self.assertIn("DEADLINE_EXCEEDED", res_dl.error)
+        self.assertEqual(len(http_calls), 1, "Must NOT start follow-up HTTP call after deadline expires")
+        self.assertLessEqual(http_calls[0][1], 0.05)
+
+        # CA-14: table-driven strict argument parsing across Responses & Chat loops.
+        for bad_arg in (None, "", "   ", [], "null", "{bad"):
+            exec_bad = []
+            def _resp_bad(method, url, body=None, timeout=5.0, _ba=bad_arg):
+                inp = (body or {}).get("input") or []
+                if len(inp) == 1:
+                    return 200, {"id": "rb", "model": "gpt-6.3-astra", "output": [{"type": "function_call", "call_id": "cb", "name": "t", "arguments": _ba}]}
+                return 200, {"id": "rb2", "model": "gpt-6.3-astra", "output_text": "ok"}
+            with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=_resp_bad):
+                r_bad = adapter.run_turn(
+                    model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                    permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                    workspace_root=self.tmp.name, session_handle="", config={"url": "http://127.0.0.1:10100"},
+                    receipts_dir=Path(self.tmp.name) / "receipts",
+                    extra_tools=[{"type": "function", "name": "t", "parameters": {"type": "object"}}],
+                    extra_tool_executor=lambda n, a: exec_bad.append(a) or "ok",
+                )
+            self.assertEqual(exec_bad, [], f"bad_arg={bad_arg!r} must NOT coerce to {{}} and execute")
+            self.assertTrue(r_bad.ok)
+        # Explicit "{}" remains valid.
+        exec_ok = []
+        def _resp_ok(method, url, body=None, timeout=5.0):
+            inp = (body or {}).get("input") or []
+            if len(inp) == 1:
+                return 200, {"id": "ro", "model": "gpt-6.3-astra", "output": [{"type": "function_call", "call_id": "co", "name": "t", "arguments": "{}"}]}
+            return 200, {"id": "ro2", "model": "gpt-6.3-astra", "output_text": "ok"}
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=_resp_ok):
+            adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="", config={"url": "http://127.0.0.1:10100"},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                extra_tools=[{"type": "function", "name": "t", "parameters": {"type": "object"}}],
+                extra_tool_executor=lambda n, a: exec_ok.append(a) or "ok",
+            )
+        self.assertEqual(exec_ok, [{}])
+
+        # CA-07: lease transferred before first worker returns -> stale_lease, zero provider_runs, new lease preserved.
+        st_l = threading.Event()
+        rel_l = threading.Event()
+
+        class LeaseOC(ProviderAdapter):
+            provider_id = "opencodex"
+            display_name = "LeaseOC"
+            def probe(self, config, enabled=True):
+                return ProviderStatus(provider_id="opencodex", display_name="LeaseOC", status="connected", enabled=True, models=[ModelInfo(provider_id="opencodex", model_id="m1", display_name="M1")], capabilities={"can_read_workspace": False, "can_edit_workspace": False, "can_run_shell": False})
+            def run_turn(self, **kwargs):
+                st_l.set()
+                rel_l.wait(timeout=5.0)
+                return ProviderTurnResult(ok=True, provider_id="opencodex", requested_model="m1", reported_model="m1", text="", input_tokens=99, output_tokens=1, model_verified=True)
+
+        svc_l = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[LeaseOC()]))
+        svc_l.call_tool("agora_session_bootstrap", {
+            "session_id": "df-lease", "title": "L", "preset": "dogfight", "skip_model_check": True,
+            "clusters": [
+                {"cluster_id": "la", "name": "A", "members": [{"agent_id": "la1", "display_name": "LA1", "role": "vanguard", "provider_id": "opencodex", "model_id": "m1"}]},
+                {"cluster_id": "lb", "name": "B", "members": [{"agent_id": "lb1", "display_name": "LB1", "role": "defender", "provider_id": "opencodex", "model_id": "m1"}]},
+            ],
+        })
+        lout = {}
+        tl = threading.Thread(target=lambda: lout.setdefault("r", svc_l.registry.dispatch_one_external_agent(svc_l.db_path, "df-lease", "la1", svc_l.receipts_dir)), daemon=True)
+        tl.start()
+        self.assertTrue(st_l.wait(timeout=5.0))
+        cl = connect_db(svc_l.db_path)
+        try:
+            cl.execute("UPDATE agents SET lease_id='newer_lease', tokens_used=7 WHERE agent_id='la1'")
+        finally:
+            cl.close()
+        rel_l.set()
+        tl.join(timeout=5.0)
+        self.assertTrue(lout["r"].get("stale_lease"), lout["r"])
+        cl2 = connect_db(svc_l.db_path)
+        try:
+            row_l = cl2.execute("SELECT lease_id, tokens_used FROM agents WHERE agent_id='la1'").fetchone()
+            self.assertEqual(row_l["lease_id"], "newer_lease")
+            self.assertEqual(row_l["tokens_used"], 7)
+            self.assertEqual(cl2.execute("SELECT COUNT(*) FROM provider_runs WHERE session_id='df-lease'").fetchone()[0], 0)
+        finally:
+            cl2.close()
+
+        # CA-11: complete rendered agora_read_board text <= 12000 UTF-8 bytes (oversized first + multi-post).
+        self._bootstrap_dogfight("df-bytes")
+        self._call("agora_post", {"session_id": "df-bytes", "channel": "#public", "author_agent_id": "rust-van", "body": "가" * 6000})
+        rb1 = self._call("agora_read_board", {"session_id": "df-bytes", "since_seq": 1, "limit": 5})
+        self.assertLessEqual(len(rb1["content"][0]["text"].encode("utf-8")), 12000)
+        self.assertTrue(rb1["structuredContent"]["truncated_first_post"])
+        for i in range(15):
+            self._call("agora_post", {"session_id": "df-bytes", "channel": "#public", "author_agent_id": "rust-van", "body": "나" * 600 + f" #{i}"})
+        rb2 = self._call("agora_read_board", {"session_id": "df-bytes", "since_seq": 2, "limit": 20})
+        self.assertLessEqual(len(rb2["content"][0]["text"].encode("utf-8")), 12000)
+        self.assertTrue(rb2["structuredContent"]["text_truncated"])
+
+        # CA-17: quoted-key redaction + compile_prompt complete <= 8000 UTF-8 bytes.
+        red_json = redact_diagnostic_text('{"api_key": "sk-secret123456"}')
+        self.assertNotIn("sk-secret123456", red_json)
+        red_py = redact_diagnostic_text("{'password': 'mysecretvalue'}")
+        self.assertNotIn("mysecretvalue", red_py)
+        self.assertEqual(sanitize_diagnostic_obj({"nested": {"api_key": "xyz987654"}})["nested"]["api_key"], "[REDACTED]")
+        self._call("agora_agent_update", {"agent_id": "rust-van", "updates": {"brief": "다" * 4000}})
+        cp_res = self._call("agora_compile_prompt", {"agent_id": "rust-van"})
+        self.assertLessEqual(len(cp_res["content"][0]["text"].encode("utf-8")), 8000)
+
+        # CA-20: concurrent agora_autonomous_start starts at most one runner thread.
+        self._call("agora_session_bootstrap", {
+            "session_id": "df-race", "title": "Race", "preset": "dogfight", "skip_model_check": True,
+            "clusters": [
+                {"cluster_id": "rc-ra", "name": "RA", "members": [{"agent_id": "ra-r1", "display_name": "RA1", "role": "vanguard", "provider_id": "agy-native", "model_id": "gemini-helium-high"}]},
+                {"cluster_id": "rc-rb", "name": "RB", "members": [{"agent_id": "rb-r1", "display_name": "RB1", "role": "defender", "provider_id": "agy-native", "model_id": "gemini-helium-high"}]},
+            ],
+        })
+        r_res = []
+        bar = threading.Barrier(2)
+        def _start_call():
+            bar.wait(timeout=5.0)
+            r_res.append(self._call("agora_autonomous_start", {"session_id": "df-race", "max_concurrent": 2})["content"][0]["text"])
+        t1, t2 = threading.Thread(target=_start_call), threading.Thread(target=_start_call)
+        t1.start(); t2.start(); t1.join(timeout=5.0); t2.join(timeout=5.0)
+        self.addCleanup(lambda: self._call("agora_autonomous_stop", {"session_id": "df-race"}))
+        self.assertEqual(sum(1 for x in r_res if x.startswith("Started ")), 1, r_res)
+        self.assertEqual(sum(1 for x in r_res if "already" in x), 1, r_res)
+
+        # CA-21: non-native fallback suppresses tool-artifact strings.
+        class ArtCLI(ProviderAdapter):
+            provider_id = "codex-oauth"
+            display_name = "ArtCLI"
+            def probe(self, config, enabled=True):
+                return ProviderStatus(provider_id="codex-oauth", display_name="ArtCLI", status="connected", enabled=True, models=[ModelInfo(provider_id="codex-oauth", model_id="c1", display_name="C1")])
+            def run_turn(self, **kwargs):
+                return ProviderTurnResult(ok=True, provider_id="codex-oauth", requested_model="c1", reported_model="c1", text='{"name":"agora_post","arguments":{}}', model_verified=True)
+
+        svc_a = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[ArtCLI()]))
+        svc_a.call_tool("agora_session_bootstrap", {
+            "session_id": "df-art", "title": "Art", "preset": "dogfight", "skip_model_check": True,
+            "clusters": [
+                {"cluster_id": "aa", "name": "A", "members": [{"agent_id": "aa1", "display_name": "AA1", "role": "vanguard", "provider_id": "codex-oauth", "model_id": "c1"}]},
+                {"cluster_id": "ab", "name": "B", "members": [{"agent_id": "ab1", "display_name": "AB1", "role": "defender", "provider_id": "codex-oauth", "model_id": "c1"}]},
+            ],
+        })
+        ra = svc_a.registry.dispatch_one_external_agent(svc_a.db_path, "df-art", "aa1", svc_a.receipts_dir, auto_post=True, enable_board_tools=False)
+        self.assertTrue(ra["ok"])
+        self.assertIsNone(ra["post_seq"])
+
+        # CA-22: runner status clears stopping=False once delayed worker finishes without a second stop().
+        s22 = threading.Event()
+        r22 = threading.Event()
+        class DrainOC(ProviderAdapter):
+            provider_id = "opencodex"
+            display_name = "DrainOC"
+            def probe(self, config, enabled=True):
+                return ProviderStatus(provider_id="opencodex", display_name="DrainOC", status="connected", enabled=True, models=[ModelInfo(provider_id="opencodex", model_id="m1", display_name="M1")], capabilities={"can_read_workspace": False, "can_edit_workspace": False, "can_run_shell": False})
+            def run_turn(self, **kwargs):
+                s22.set()
+                r22.wait(timeout=5.0)
+                return ProviderTurnResult(ok=True, provider_id="opencodex", requested_model="m1", reported_model="m1", text="", model_verified=True)
+
+        svc_d = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[DrainOC()]))
+        svc_d.call_tool("agora_session_bootstrap", {
+            "session_id": "df-drain", "title": "Drain", "preset": "dogfight", "skip_model_check": True,
+            "clusters": [
+                {"cluster_id": "da", "name": "A", "members": [{"agent_id": "da1", "display_name": "DA1", "role": "vanguard", "provider_id": "opencodex", "model_id": "m1"}]},
+                {"cluster_id": "db", "name": "B", "members": [{"agent_id": "db1", "display_name": "DB1", "role": "defender", "provider_id": "opencodex", "model_id": "m1"}]},
+            ],
+            "opening_post": "Wake @agent:da1",
+        })
+        rn = AutonomousSessionRunner(svc_d.registry, svc_d.db_path, svc_d.receipts_dir, "df-drain", max_concurrent=1, poll_interval_sec=0.2)
+        rn.start()
+        self.assertTrue(s22.wait(timeout=5.0))
+        rn.stop(timeout=2.0)
+        st_mid = rn.status()
+        self.assertTrue(st_mid["stopping"], st_mid)
+        r22.set()
+        dl = time.monotonic() + 5.0
+        while time.monotonic() < dl and rn.status()["workers_alive"] > 0:
+            time.sleep(0.05)
+        st_end = rn.status()
+        self.assertFalse(st_end["stopping"], st_end)
+        self.assertEqual(st_end["workers_alive"], 0)
+        self.assertEqual(st_end["in_flight"], [])
+        self.assertTrue(rn.is_drained())
+
+    def test_r4_ca05_ca07_ca17_ca21_ca24(self):
+        from server.providers.base import (
+            ModelInfo,
+            ProviderAdapter,
+            ProviderStatus,
+            ProviderTurnResult,
+            redact_diagnostic_text,
+        )
+        from server.providers.opencodex_adapter import OpenCodexAdapter
+        from server.providers.registry import (
+            ProviderRegistry,
+            _build_agora_board_tools,
+            _is_tool_artifact_text,
+        )
+
+        # CA-05: exact 2 ms timeout (no 10 ms inflation) and expiration between abort check & HTTP call.
+        adapter = OpenCodexAdapter()
+        seen_t = []
+
+        def fake_2ms(method, url, body=None, timeout=5.0):
+            seen_t.append(timeout)
+            return 200, {"id": "r1", "model": "gpt-6.3-astra", "output_text": "ok"}
+
+        # t0=100.0, initial _check_abort=100.0, _http_checked rem=0.002 at 100.098 with deadline=100.100.
+        clock_vals = iter([100.0, 100.0, 100.098, 100.098, 100.099])
+        with mock.patch("server.providers.opencodex_adapter.time.monotonic", side_effect=lambda: next(clock_vals, 100.100)), \
+                mock.patch("server.providers.opencodex_adapter._http_json", side_effect=fake_2ms):
+            res_2ms = adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="", config={"url": "http://127.0.0.1:10100"},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                deadline_monotonic=100.100,
+            )
+        self.assertTrue(res_2ms.ok, res_2ms.error)
+        self.assertAlmostEqual(seen_t[0], 0.002, places=6)
+
+        # Expire between initial check (100.0) and _http_checked (100.2).
+        calls_exp = []
+        clock_exp = iter([100.0, 100.0, 100.2, 100.2])
+        with mock.patch("server.providers.opencodex_adapter.time.monotonic", side_effect=lambda: next(clock_exp, 100.2)), \
+                mock.patch("server.providers.opencodex_adapter._http_json", side_effect=lambda *a, **k: calls_exp.append(1) or (200, {})):
+            res_exp = adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="", config={"url": "http://127.0.0.1:10100"},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                deadline_monotonic=100.100,
+            )
+        self.assertFalse(res_exp.ok)
+        self.assertIn("DEADLINE_EXCEEDED", res_exp.error)
+        self.assertEqual(calls_exp, [])
+
+        # CA-07/CA-23: superseded lease blocks native board read/post/concede immediately.
+        self._bootstrap_dogfight("df-r4-lease")
+        self._call("agora_post", {"session_id": "df-r4-lease", "channel": "#public", "author_agent_id": "rust-van", "body": "ping @agent:go-brk"})
+        conn = connect_db(self.svc.db_path)
+        try:
+            gen = int(conn.execute("SELECT execution_generation FROM sessions WHERE session_id='df-r4-lease'").fetchone()[0])
+            conn.execute("UPDATE agents SET lease_id='new_lease' WHERE agent_id='go-brk'")
+        finally:
+            conn.close()
+        _, exec_old, _ = _build_agora_board_tools(
+            self.svc.db_path, "df-r4-lease", "go-brk", "cls-go", True,
+            expected_generation=gen, expected_lease_id="old_lease",
+        )
+        self.assertIn("STALE_LEASE", exec_old("agora_read_board", {}))
+        self.assertIn("STALE_LEASE", exec_old("agora_post", {"channel": "#public", "body": "should fail"}))
+        self.assertIn("STALE_LEASE", exec_old("agora_dogfight_concede", {"reason": "stale"}))
+        conn2 = connect_db(self.svc.db_path)
+        try:
+            self.assertEqual(conn2.execute("SELECT combat_status FROM dogfight_fighters WHERE session_id='df-r4-lease' AND agent_id='go-brk'").fetchone()[0], "active")
+            self.assertEqual(conn2.execute("SELECT status FROM mentions WHERE session_id='df-r4-lease' AND target_agent_id='go-brk'").fetchone()[0], "unread")
+        finally:
+            conn2.close()
+
+        # CA-24: exception during fallback post_message rolls back and releases matching lease to idle.
+        class OkCLI(ProviderAdapter):
+            provider_id = "codex-oauth"
+            display_name = "OkCLI"
+
+            def probe(self, config, enabled=True):
+                return ProviderStatus(provider_id="codex-oauth", display_name="OkCLI", status="connected", enabled=True, models=[ModelInfo(provider_id="codex-oauth", model_id="c1", display_name="C1")])
+
+            def run_turn(self, **kwargs):
+                return ProviderTurnResult(ok=True, provider_id="codex-oauth", requested_model="c1", reported_model="c1", text="legit reply", model_verified=True)
+
+        svc_rec = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[OkCLI()]))
+        svc_rec.call_tool("agora_session_bootstrap", {
+            "session_id": "df-r4-rec", "title": "Rec", "preset": "dogfight", "skip_model_check": True,
+            "clusters": [
+                {"cluster_id": "ra", "name": "A", "members": [{"agent_id": "r-a1", "display_name": "RA1", "role": "vanguard", "provider_id": "codex-oauth", "model_id": "c1"}]},
+                {"cluster_id": "rb", "name": "B", "members": [{"agent_id": "r-b1", "display_name": "RB1", "role": "defender", "provider_id": "codex-oauth", "model_id": "c1"}]},
+            ],
+        })
+        with mock.patch("server.topology.post_message", side_effect=RuntimeError("db write boom")):
+            rf = svc_rec.registry.dispatch_one_external_agent(svc_rec.db_path, "df-r4-rec", "r-a1", svc_rec.receipts_dir, auto_post=True, enable_board_tools=False)
+        self.assertFalse(rf["ok"])
+        self.assertIn("db write boom", rf["error"])
+        cr = connect_db(svc_rec.db_path)
+        try:
+            ar = cr.execute("SELECT status, lease_id FROM agents WHERE agent_id='r-a1'").fetchone()
+            self.assertEqual(ar["status"], "idle")
+            self.assertEqual(ar["lease_id"], "")
+        finally:
+            cr.close()
+        # Immediate redispatch succeeds cleanly!
+        rf2 = svc_rec.registry.dispatch_one_external_agent(svc_rec.db_path, "df-r4-rec", "r-a1", svc_rec.receipts_dir, auto_post=True, enable_board_tools=False)
+        self.assertTrue(rf2["ok"], rf2)
+
+        # CA-24: one-shot connect_db failure at finalization still cleans up committed lease.
+        orig_connect = connect_db
+        conn_calls = {"n": 0}
+
+        def flaky_connect(p):
+            conn_calls["n"] += 1
+            if conn_calls["n"] == 2:
+                raise RuntimeError("transient connect failure")
+            return orig_connect(p)
+
+        with mock.patch("server.providers.registry.connect_db", side_effect=flaky_connect):
+            rf_conn = svc_rec.registry.dispatch_one_external_agent(svc_rec.db_path, "df-r4-rec", "r-a1", svc_rec.receipts_dir, auto_post=False, enable_board_tools=False)
+        self.assertFalse(rf_conn["ok"])
+        self.assertIn("transient connect failure", rf_conn["error"])
+        cr2 = connect_db(svc_rec.db_path)
+        try:
+            ar2 = cr2.execute("SELECT status, lease_id FROM agents WHERE agent_id='r-a1'").fetchone()
+            self.assertEqual(ar2["status"], "idle")
+            self.assertEqual(ar2["lease_id"], "")
+        finally:
+            cr2.close()
+
+        # CA-17: short values, quoted multiword values, escaped quotes, full Authorization scheme, JSON diagnostic strings.
+        self.assertNotIn("abc", redact_diagnostic_text("api_key=abc"))
+        self.assertNotIn("xy", redact_diagnostic_text('{"password": "xy"}'))
+        r_mw = redact_diagnostic_text('"password": "my secret pass"')
+        self.assertNotIn("my secret pass", r_mw)
+        self.assertNotIn("secret", r_mw)
+        r_esc = redact_diagnostic_text(r'error: password="part1\"remaining_secret"')
+        self.assertNotIn("part1", r_esc)
+        self.assertNotIn("remaining_secret", r_esc)
+        r_sesc = redact_diagnostic_text(r"error: secret='left\'right_secret'")
+        self.assertNotIn("left", r_sesc)
+        self.assertNotIn("right_secret", r_sesc)
+        r_auth = redact_diagnostic_text("Authorization: Bearer tok_supersecret_99")
+        self.assertNotIn("tok_supersecret_99", r_auth)
+        r_aesc = redact_diagnostic_text(r'error: authorization="Bearer abc\"remaining_secret"')
+        self.assertNotIn("abc", r_aesc)
+        self.assertNotIn("remaining_secret", r_aesc)
+        r_jstr = redact_diagnostic_text('{"error": "bad", "api_key": "k1", "hdr": "Authorization: Bearer bbb999"}')
+        self.assertNotIn("k1", r_jstr)
+        self.assertNotIn("bbb999", r_jstr)
+
+        # CA-21: unlabelled/labelled/multiline/array/nested tool JSON -> True; legitimate JSON -> False.
+        self.assertTrue(_is_tool_artifact_text('```{"name":"agora_post","arguments":{}}```'))
+        self.assertTrue(_is_tool_artifact_text('```JSON\n{"name":"agora_post","arguments":{"body":"x"}}\n```'))
+        self.assertTrue(_is_tool_artifact_text('[{"name":"agora_read_board","arguments":{}}]'))
+        self.assertTrue(_is_tool_artifact_text('{\n  "name": "agora_post",\n  "arguments": {}\n}'))
+        self.assertTrue(_is_tool_artifact_text('{"type":"function","function":{"name":"agora_post","arguments":"{}"}}'))
+        self.assertTrue(_is_tool_artifact_text('```{"tool_calls":[{"type":"function","function":{"name":"agora_post","arguments":"{}"}}]}```'))
+        self.assertFalse(_is_tool_artifact_text('{"status": "ok", "score": 99}'))
 
 
 if __name__ == "__main__":

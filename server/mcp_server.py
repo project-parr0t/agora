@@ -100,7 +100,12 @@ from server.permissions import (  # noqa: E402
     resolve_effective_permissions,
 )
 from server.prompt_compiler import compile_agent_prompt  # noqa: E402
-from server.providers.base import ProviderUnavailableError  # noqa: E402
+from server.providers.base import (  # noqa: E402
+    ProviderUnavailableError,
+    redact_diagnostic_text,
+    sanitize_diagnostic_obj,
+    truncate_utf8_bytes,
+)
 from server.providers.registry import AutonomousSessionRunner, ProviderRegistry  # noqa: E402
 from server.topology import (  # noqa: E402
     authorize_channel_access,
@@ -1422,10 +1427,12 @@ class AgoraService:
                     if str(self.data_dir) == default_info["data_dir"]
                     else False,
                 }
+                statuses = sanitize_diagnostic_obj(statuses)
+                bundle = sanitize_diagnostic_obj(bundle)
                 lines = [f"Probed {len(statuses)} providers; {bundle['active_count']} active model(s)."]
                 for st in statuses:
                     avail = [str(m.get("model_id")) for m in (st.get("models") or []) if m.get("available")]
-                    mtxt = ", ".join(avail) if avail else (st.get("detail") or "none")
+                    mtxt = ", ".join(avail) if avail else redact_diagnostic_text(st.get("detail") or "none", 300)
                     lines.append(f"- {st['provider_id']} (status={st['status']}, enabled={st['enabled']}): {mtxt}")
                 return _tool_result(
                     "\n".join(lines),
@@ -1442,6 +1449,7 @@ class AgoraService:
                     available_only=bool(p.get("available_only", True)),
                     refresh=bool(p.get("refresh", False)),
                 )
+                bundle = sanitize_diagnostic_obj(bundle)
                 by_pid: dict[str, list[str]] = {}
                 for m in bundle.get("active_models") or []:
                     by_pid.setdefault(str(m.get("provider_id") or "?"), []).append(str(m.get("model_id") or "?"))
@@ -1449,7 +1457,7 @@ class AgoraService:
                 for pid, mids in sorted(by_pid.items()):
                     lines.append(f"- {pid}: {', '.join(mids)}")
                 for up in bundle.get("unavailable_providers") or []:
-                    lines.append(f"- UNAVAILABLE {up['provider_id']} ({up['status']}): {up.get('reason') or ''}")
+                    lines.append(f"- UNAVAILABLE {up['provider_id']} ({up['status']}): {redact_diagnostic_text(up.get('reason') or '', 300)}")
                 return _tool_result("\n".join(lines), bundle)
             finally:
                 conn.close()
@@ -1780,35 +1788,53 @@ class AgoraService:
                 sid = str(p["session_id"])
                 act = str(p["action"])
                 now = utc_now()
-                if act == "pause":
-                    conn.execute("UPDATE sessions SET status = 'paused', updated_at = ? WHERE session_id = ?", (now, sid))
-                elif act == "resume":
-                    conn.execute("UPDATE sessions SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
-                elif act == "archive":
-                    conn.execute("UPDATE sessions SET status = 'archived', updated_at = ? WHERE session_id = ?", (now, sid))
-                elif act == "update":
-                    upd = p.get("updates") or {}
-                    allowed = {
-                        "title", "goal", "revision", "max_concurrent_active", "max_mentions_per_post",
-                        "allow_adversarial", "verification_mode", "elimination_mode", "defense_window_turns", "vote_quorum_ratio",
-                        "read_only", "token_budget",
-                    }
-                    cols, vals = [], []
-                    for k, v in upd.items():
-                        if k in allowed:
-                            if k == "elimination_mode":
-                                v = normalize_elimination_mode(str(v))
-                            cols.append(f"{k} = ?")
-                            vals.append(int(v) if isinstance(v, bool) else v)
-                    if cols:
-                        cols.append("updated_at = ?")
-                        vals.extend([now, sid])
-                        conn.execute(f"UPDATE sessions SET {', '.join(cols)} WHERE session_id = ?", vals)
-                append_event(conn, sid, f"session_{act}", {"session_id": sid})
-                srow = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
-                if not srow:
-                    raise ValueError(f"Session not found: {sid}")
-                return _tool_result(f"Session {sid}: {act} complete (status={srow['status']}).", dict(srow))
+                stop_runner: AutonomousSessionRunner | None = None
+                with write_transaction(conn):
+                    if act == "pause":
+                        conn.execute(
+                            "UPDATE sessions SET status = 'paused', execution_generation = execution_generation + 1, updated_at = ? WHERE session_id = ?",
+                            (now, sid),
+                        )
+                    elif act == "resume":
+                        conn.execute("UPDATE sessions SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
+                    elif act == "archive":
+                        conn.execute(
+                            "UPDATE sessions SET status = 'archived', execution_generation = execution_generation + 1, updated_at = ? WHERE session_id = ?",
+                            (now, sid),
+                        )
+                    elif act == "update":
+                        upd = p.get("updates") or {}
+                        allowed = {
+                            "title", "goal", "revision", "max_concurrent_active", "max_mentions_per_post",
+                            "allow_adversarial", "verification_mode", "elimination_mode", "defense_window_turns", "vote_quorum_ratio",
+                            "read_only", "token_budget",
+                        }
+                        cols, vals = [], []
+                        for k, v in upd.items():
+                            if k in allowed:
+                                if k == "elimination_mode":
+                                    v = normalize_elimination_mode(str(v))
+                                cols.append(f"{k} = ?")
+                                vals.append(int(v) if isinstance(v, bool) else v)
+                        if cols:
+                            cols.append("updated_at = ?")
+                            vals.extend([now, sid])
+                            conn.execute(f"UPDATE sessions SET {', '.join(cols)} WHERE session_id = ?", vals)
+                    append_event(conn, sid, f"session_{act}", {"session_id": sid})
+                    srow = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                    if not srow:
+                        raise ValueError(f"Session not found: {sid}")
+                    sdict = dict(srow)
+                if act in ("pause", "archive"):
+                    with self._lock:
+                        stop_runner = self._autonomous_runners.get(sid)
+                    if stop_runner is not None:
+                        stop_runner.stop()
+                        if stop_runner.is_drained():
+                            with self._lock:
+                                if self._autonomous_runners.get(sid) is stop_runner:
+                                    self._autonomous_runners.pop(sid, None)
+                return _tool_result(f"Session {sid}: {act} complete (status={sdict['status']}).", sdict)
             finally:
                 conn.close()
 
@@ -1816,42 +1842,55 @@ class AgoraService:
             conn = self._conn()
             try:
                 sid = str(p["session_id"])
-                srow = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
-                if not srow:
-                    raise ValueError(f"Session not found: {sid}")
-                now = utc_now()
-                hrows = conn.execute(
-                    "SELECT agent_id, provider_id, runtime_handle FROM agents WHERE session_id = ? AND status NOT IN ('retired','killed','eliminated')",
-                    (sid,),
-                ).fetchall()
-                agy_handles = [str(r["runtime_handle"]) for r in hrows if r["provider_id"] == "agy-native" and r["runtime_handle"]]
-                ext_ids = [str(r["agent_id"]) for r in hrows if r["provider_id"] != "agy-native"]
-                summary = str(p.get("summary") or "Session closed.")
-                conn.execute(
-                    "UPDATE agents SET status = 'retired', updated_at = ? WHERE session_id = ? AND status NOT IN ('eliminated','killed')",
-                    (now, sid),
-                )
-                conn.execute(
-                    "UPDATE mentions SET status = 'cancelled' WHERE session_id = ? AND status = 'unread'",
-                    (sid,),
-                )
-                post_message(
-                    conn, session_id=sid, channel="#public", author_agent_id="",
-                    author_kind="system", body=f"[SESSION CLOSED] {summary}", post_type="system",
-                )
-                conn.execute(
-                    "UPDATE sessions SET status = 'closed', summary = ?, closed_at = ?, updated_at = ? WHERE session_id = ?",
-                    (summary, now, now, sid),
-                )
-                mark_dogfight_stopped(conn, sid)
-                runner = self._autonomous_runners.pop(sid, None)
+                with write_transaction(conn):
+                    srow = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                    if not srow:
+                        raise ValueError(f"Session not found: {sid}")
+                    now = utc_now()
+                    hrows = conn.execute(
+                        "SELECT agent_id, provider_id, runtime_handle FROM agents WHERE session_id = ? AND status NOT IN ('retired','killed','eliminated')",
+                        (sid,),
+                    ).fetchall()
+                    agy_handles = [str(r["runtime_handle"]) for r in hrows if r["provider_id"] == "agy-native" and r["runtime_handle"]]
+                    ext_ids = [str(r["agent_id"]) for r in hrows if r["provider_id"] != "agy-native"]
+                    summary = str(p.get("summary") or "Session closed.")
+                    conn.execute(
+                        "UPDATE agents SET status = 'retired', updated_at = ? WHERE session_id = ? AND status NOT IN ('eliminated','killed')",
+                        (now, sid),
+                    )
+                    conn.execute(
+                        "UPDATE mentions SET status = 'cancelled' WHERE session_id = ? AND status = 'unread'",
+                        (sid,),
+                    )
+                    post_message(
+                        conn, session_id=sid, channel="#public", author_agent_id="",
+                        author_kind="system", body=f"[SESSION CLOSED] {summary}", post_type="system",
+                    )
+                    conn.execute(
+                        "UPDATE sessions SET status = 'closed', summary = ?, closed_at = ?, execution_generation = execution_generation + 1, updated_at = ? WHERE session_id = ?",
+                        (summary, now, now, sid),
+                    )
+                    mark_dogfight_stopped(conn, sid)
+                    conv = self._default_conversation_id(str(p.get("conversation_id") or ""))
+                    revoked = revoke_session_grants(conn, conv, actor="session_close")
+                with self._lock:
+                    runner = self._autonomous_runners.get(sid)
+                runner_drained = True
+                workers_alive = 0
                 if runner is not None:
                     runner.stop()
-                conv = self._default_conversation_id(str(p.get("conversation_id") or ""))
-                revoked = revoke_session_grants(conn, conv, actor="session_close")
-                append_event(conn, sid, "session_closed", {"session_id": sid, "summary": summary})
+                    rst = runner.status()
+                    workers_alive = int(rst.get("workers_alive") or 0)
+                    runner_drained = runner.is_drained()
+                    if runner_drained:
+                        with self._lock:
+                            if self._autonomous_runners.get(sid) is runner:
+                                self._autonomous_runners.pop(sid, None)
+                append_event(conn, sid, "session_closed", {"session_id": sid, "summary": summary, "workers_alive": workers_alive})
                 close_lines = [
-                    f"Session {sid} closed. {len(agy_handles)} AGY handle(s) to stop; {len(ext_ids)} external agent(s) stopped; reset grant revoked={revoked['revoked_count']}.",
+                    f"Session {sid} closed. {len(agy_handles)} AGY handle(s) to stop; {len(ext_ids)} external agent(s) "
+                    + ("stopped" if runner_drained else f"stopping ({workers_alive} worker(s) still draining)")
+                    + f"; reset grant revoked={revoked['revoked_count']}.",
                     f"agy_handles_to_kill: {', '.join(agy_handles) if agy_handles else 'none'}",
                     f"external_agent_ids_stopped: {', '.join(ext_ids) if ext_ids else 'none'}",
                 ]
@@ -1863,6 +1902,8 @@ class AgoraService:
                         "summary": summary,
                         "agy_handles_to_kill": agy_handles,
                         "external_agent_ids_stopped": ext_ids,
+                        "runner_drained": runner_drained,
+                        "workers_alive": workers_alive,
                         "revoked_reset_grants": revoked["revoked_count"],
                     },
                 )
@@ -1884,39 +1925,53 @@ class AgoraService:
                 epoch = int(get_hive_meta(conn, "reset_epoch", "1") or "1")
                 snap_path = create_hive_backup(self.db_path, self.backup_dir, epoch)
                 now = utc_now()
-                conn.execute("DELETE FROM mentions WHERE session_id = ?", (sid,))
-                conn.execute("DELETE FROM posts WHERE session_id = ?", (sid,))
-                if scope in ("board_and_memory", "full_session"):
-                    conn.execute(
-                        "UPDATE agents SET last_read_seq = 0, runtime_handle = CASE WHEN provider_id='agy-native' THEN runtime_handle ELSE '' END, updated_at = ? WHERE session_id = ?",
-                        (now, sid),
-                    )
-                if scope == "full_session":
-                    for tbl in (
-                        "reviews",
-                        "artifacts",
-                        "task_leases",
-                        "work_dependencies",
-                        "decisions",
-                        "work_items",
-                        "budget_allocations",
-                        "role_assignments",
-                        "findings",
-                        "quality_gates",
-                        "claims",
-                        "attacks",
-                        "elimination_votes",
-                        "provider_runs",
-                    ):
-                        conn.execute(f"DELETE FROM {tbl} WHERE session_id = ?", (sid,))
-                    conn.execute("UPDATE clusters SET status = 'active', verification_status = 'unverified', updated_at = ? WHERE session_id = ?", (now, sid))
-                    conn.execute("UPDATE teams SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
-                    conn.execute("UPDATE agents SET status = 'idle', tokens_used = 0, updated_at = ? WHERE session_id = ?", (now, sid))
-                    conn.execute("UPDATE sessions SET tokens_used = 0, status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
-                    runner = self._autonomous_runners.pop(sid, None)
-                    if runner is not None:
-                        runner.stop()
-                    reset_dogfight_state(conn, sid)
+                with write_transaction(conn):
+                    conn.execute("DELETE FROM mentions WHERE session_id = ?", (sid,))
+                    conn.execute("DELETE FROM posts WHERE session_id = ?", (sid,))
+                    if scope in ("board_and_memory", "full_session"):
+                        conn.execute(
+                            "UPDATE agents SET last_read_seq = 0, runtime_handle = CASE WHEN provider_id='agy-native' THEN runtime_handle ELSE '' END, updated_at = ? WHERE session_id = ?",
+                            (now, sid),
+                        )
+                    if scope == "full_session":
+                        for tbl in (
+                            "reviews",
+                            "artifacts",
+                            "task_leases",
+                            "work_dependencies",
+                            "decisions",
+                            "work_items",
+                            "budget_allocations",
+                            "role_assignments",
+                            "findings",
+                            "quality_gates",
+                            "claims",
+                            "attacks",
+                            "elimination_votes",
+                            "provider_runs",
+                        ):
+                            conn.execute(f"DELETE FROM {tbl} WHERE session_id = ?", (sid,))
+                        conn.execute("UPDATE clusters SET status = 'active', verification_status = 'unverified', updated_at = ? WHERE session_id = ?", (now, sid))
+                        conn.execute("UPDATE teams SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
+                        conn.execute("UPDATE agents SET status = 'idle', lease_id = '', tokens_used = 0, updated_at = ? WHERE session_id = ?", (now, sid))
+                        conn.execute(
+                            "UPDATE sessions SET tokens_used = 0, status = 'active', execution_generation = execution_generation + 1, updated_at = ? WHERE session_id = ?",
+                            (now, sid),
+                        )
+                        reset_dogfight_state(conn, sid)
+                    else:
+                        conn.execute(
+                            "UPDATE sessions SET execution_generation = execution_generation + 1, updated_at = ? WHERE session_id = ?",
+                            (now, sid),
+                        )
+                with self._lock:
+                    runner = self._autonomous_runners.get(sid)
+                if runner is not None:
+                    runner.stop()
+                    if runner.is_drained():
+                        with self._lock:
+                            if self._autonomous_runners.get(sid) is runner:
+                                self._autonomous_runners.pop(sid, None)
                 append_event(conn, sid, "session_cleared", {"session_id": sid, "scope": scope, "snapshot_path": snap_path, "reason": str(p.get("reason") or "")})
                 return _tool_result(
                     f"Session {sid} cleared (scope={scope}). Backup saved to {snap_path}.",
@@ -2159,10 +2214,20 @@ class AgoraService:
             conn = self._conn()
             try:
                 compiled = compile_agent_prompt(conn, str(p["agent_id"]))
-                return _tool_result(
-                    f"Compiled {compiled['topology_kind']} prompt for {compiled['agent_id']} (sha256={compiled['sha256'][:12]}).\n\n{compiled['compiled_prompt']}",
-                    compiled,
-                )
+                max_prompt_bytes = 8000
+                header = f"Compiled {compiled['topology_kind']} prompt for {compiled['agent_id']} (sha256={compiled['sha256'][:12]}).\n\n"
+                suffix = "\n... (truncated at 8000 UTF-8 bytes; full prompt in structuredContent)"
+                full_body = str(compiled["compiled_prompt"] or "")
+                hdr_bytes = len(header.encode("utf-8"))
+                if hdr_bytes + len(full_body.encode("utf-8")) <= max_prompt_bytes:
+                    summary_txt = header + full_body
+                else:
+                    avail = max(0, max_prompt_bytes - hdr_bytes - len(suffix.encode("utf-8")))
+                    ptxt, _ = truncate_utf8_bytes(full_body, avail)
+                    summary_txt = header + ptxt + suffix
+                    if len(summary_txt.encode("utf-8")) > max_prompt_bytes:
+                        summary_txt, _ = truncate_utf8_bytes(summary_txt, max_prompt_bytes)
+                return _tool_result(summary_txt, compiled)
             finally:
                 conn.close()
 
@@ -2280,38 +2345,61 @@ class AgoraService:
                 ch = str(p.get("channel") or "").strip()
                 viewer = str(p.get("viewer_agent_id") or p.get("ack_agent_id") or "").strip()
                 viewer_kind = str(p.get("viewer_kind") or ("agent" if viewer else "user")).strip().lower()
+                canon_ch: str | None = None
                 if ch:
                     ok_ch, deny_reason, ch_info = authorize_channel_access(conn, sid, viewer, viewer_kind, ch, action="read")
                     if not ok_ch:
                         raise PermissionError(f"PERMISSION_DENIED: {deny_reason}")
-                    rows = conn.execute(
-                        "SELECT * FROM posts WHERE session_id = ? AND channel = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-                        (sid, ch_info["canonical"], since, limit),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        "SELECT * FROM posts WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-                        (sid, since, max(limit * 3, limit)),
-                    ).fetchall()
-                posts = []
-                for r in rows:
-                    ok_r, _, _ = authorize_channel_access(conn, sid, viewer, viewer_kind, str(r["channel"]), action="read")
-                    if not ok_r:
-                        continue
-                    pd = dict(r)
-                    pd["citations"] = json_loads(pd.pop("citations_json", "[]"), [])
-                    pd["metadata"] = json_loads(pd.pop("metadata_json", "{}"), {})
-                    if isinstance(pd["metadata"].get("combat"), dict):
-                        pd["combat"] = pd["metadata"]["combat"]
-                    posts.append(pd)
-                    if len(posts) >= limit:
+                    canon_ch = str(ch_info["canonical"])
+
+                # Scan in ordered chunks until `limit` visible posts or true end of board (CA-10/CA-11).
+                posts: list[dict[str, Any]] = []
+                cursor = since
+                chunk = max(limit * 2, 50)
+                has_more = False
+                while True:
+                    if canon_ch:
+                        rows = conn.execute(
+                            "SELECT * FROM posts WHERE session_id = ? AND channel = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                            (sid, canon_ch, cursor, chunk),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT * FROM posts WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                            (sid, cursor, chunk),
+                        ).fetchall()
+                    if not rows:
                         break
-                acked = 0
-                if p.get("ack_agent_id"):
-                    max_seq = posts[-1]["seq"] if posts else since
-                    acked = mark_mentions_acknowledged(conn, sid, str(p["ack_agent_id"]), max_seq)
-                summary_lines = [f"Read {len(posts)} post(s) (acked={acked})."]
-                total_len = 0
+                    for r in rows:
+                        cursor = int(r["seq"])
+                        ok_r, _, _ = authorize_channel_access(conn, sid, viewer, viewer_kind, str(r["channel"]), action="read")
+                        if not ok_r:
+                            continue
+                        if len(posts) >= limit:
+                            has_more = True
+                            break
+                        pd = dict(r)
+                        pd["citations"] = json_loads(pd.pop("citations_json", "[]"), [])
+                        pd["metadata"] = json_loads(pd.pop("metadata_json", "{}"), {})
+                        if isinstance(pd["metadata"].get("combat"), dict):
+                            pd["combat"] = pd["metadata"]["combat"]
+                        posts.append(pd)
+                    if has_more or len(rows) < chunk:
+                        break
+
+                # Render complete UTF-8-byte-bounded text (incl. header, newlines, suffixes) BEFORE acknowledging mentions (CA-11).
+                rendered_posts: list[dict[str, Any]] = []
+                delivered_seqs: list[int] = []
+                summary_body: list[str] = []
+                max_bytes = 12000
+                header_reserve = len(f"Read {len(posts)} post(s) (acked=999999, has_more=True, next_cursor=999999999).".encode("utf-8"))
+                footer_reserve = len(f"\n... (truncated at {max_bytes} UTF-8 bytes; pass since_seq=999999999 to page)".encode("utf-8"))
+                first_suffix = " ... [truncated; full body in structuredContent.posts[0].body]"
+                first_suffix_bytes = len(first_suffix.encode("utf-8"))
+                budget_for_lines = max(0, max_bytes - header_reserve - footer_reserve)
+                total_bytes = 0
+                text_truncated = False
+                first_post_truncated = False
                 for pd in posts:
                     cobj = pd.get("combat") if isinstance(pd.get("combat"), dict) else {}
                     ctag = ""
@@ -2319,14 +2407,55 @@ class AgoraService:
                         tgt = cobj.get("target_agent_id") or cobj.get("target_cluster_id") or ""
                         ctag = f" [combat={cobj['action']}" + (f"->{tgt}" if tgt else "") + "]"
                     line = f"#{pd['seq']} [{pd['channel']}] {pd.get('author_agent_id') or pd.get('author_display') or 'system'} ({pd.get('post_type')}){ctag}: {pd.get('body') or ''}"
-                    if total_len + len(line) > 12000:
-                        summary_lines.append("... (truncated; pass since_seq to page)")
+                    line_bytes = len(line.encode("utf-8", errors="replace")) + 1  # account for leading '\n'
+                    if not rendered_posts and line_bytes > budget_for_lines:
+                        avail_first = max(0, budget_for_lines - first_suffix_bytes - 1)
+                        cut_line, _ = truncate_utf8_bytes(line, avail_first)
+                        summary_body.append(cut_line + first_suffix)
+                        rendered_posts.append(pd)
+                        delivered_seqs.append(int(pd["seq"]))
+                        text_truncated = True
+                        first_post_truncated = True
+                        if len(posts) > 1:
+                            has_more = True
                         break
-                    summary_lines.append(line)
-                    total_len += len(line)
+                    if total_bytes + line_bytes > budget_for_lines:
+                        text_truncated = True
+                        has_more = True
+                        break
+                    summary_body.append(line)
+                    total_bytes += line_bytes
+                    rendered_posts.append(pd)
+                    delivered_seqs.append(int(pd["seq"]))
+
+                next_cursor = delivered_seqs[-1] if delivered_seqs else since
+                acked = 0
+                if p.get("ack_agent_id"):
+                    acked = mark_mentions_acknowledged(
+                        conn,
+                        sid,
+                        str(p["ack_agent_id"]),
+                        post_seqs=delivered_seqs,
+                        advance_last_read=not bool(canon_ch),
+                    )
+                header = f"Read {len(rendered_posts)} post(s) (acked={acked}, has_more={has_more}, next_cursor={next_cursor})."
+                summary_lines = [header, *summary_body]
+                if text_truncated:
+                    summary_lines.append(f"... (truncated at {max_bytes} UTF-8 bytes; pass since_seq={next_cursor} to page)")
+                final_text = "\n".join(summary_lines)
+                if len(final_text.encode("utf-8")) > max_bytes:
+                    final_text, _ = truncate_utf8_bytes(final_text, max_bytes)
                 return _tool_result(
-                    "\n".join(summary_lines),
-                    {"posts": posts, "acked_mentions": acked},
+                    final_text,
+                    {
+                        "posts": rendered_posts,
+                        "returned_count": len(rendered_posts),
+                        "has_more": has_more,
+                        "next_cursor": next_cursor,
+                        "text_truncated": text_truncated,
+                        "truncated_first_post": first_post_truncated,
+                        "acked_mentions": acked,
+                    },
                 )
             finally:
                 conn.close()
@@ -2363,52 +2492,72 @@ class AgoraService:
                     auto_post=bool(p.get("auto_post", True)),
                     enable_board_tools=bool(p.get("enable_board_tools", True)),
                 )
+                results = sanitize_diagnostic_obj(results)
                 ok_count = sum(1 for r in results if r.get("ok"))
-                budget_err = next((str(r.get("error") or "") for r in results if r.get("budget_exceeded")), "")
-                is_err = ok_count == 0 and bool(budget_err)
-                if is_err:
-                    summary = budget_err
-                else:
-                    dlines = [f"Dispatched {len(results)} external worker(s): {ok_count} succeeded."]
-                    for r in results:
-                        acts = r.get("board_actions") or []
-                        atxt = ",".join(f"{a.get('tool')}@{a.get('channel')}#{a.get('seq', a.get('proposal_seq', '?'))}" for a in acts)
-                        dlines.append(
-                            f"- {r.get('agent_id')} ok={r.get('ok')} model={r.get('model_id') or '-'} "
-                            f"post_seq={r.get('post_seq')} actions=[{atxt}]"
-                            + (f" err={r.get('error')}" if r.get("error") else "")
-                        )
-                    summary = "\n".join(dlines)
-                return _tool_result(summary, {"results": results}, is_error=is_err)
+                budget_err = next((redact_diagnostic_text(r.get("error") or "") for r in results if r.get("budget_exceeded")), "")
+                is_err = bool(results) and ok_count == 0
+                dlines = [f"Dispatched {len(results)} external worker(s): {ok_count} succeeded."]
+                if budget_err:
+                    dlines.append(f"Budget alert: {budget_err}")
+                for r in results:
+                    acts = r.get("board_actions") or []
+                    atxt = ",".join(f"{a.get('tool')}@{a.get('channel')}#{a.get('seq', a.get('proposal_seq', '?'))}" for a in acts)
+                    err_part = f" err={redact_diagnostic_text(r.get('error'), 300)}" if r.get("error") else ""
+                    dlines.append(
+                        f"- {r.get('agent_id')} ok={r.get('ok')} model={r.get('model_id') or '-'} "
+                        f"post_seq={r.get('post_seq')} actions=[{atxt}]{err_part}"
+                    )
+                return _tool_result("\n".join(dlines), {"results": results}, is_error=is_err)
             finally:
                 conn.close()
 
         if name == "agora_autonomous_start":
             sid = str(p["session_id"])
-            existing = self._autonomous_runners.get(sid)
-            if existing is not None and existing.running:
-                st = existing.status()
-                return _tool_result(
-                    f"Autonomous runner already active for {sid} (turns={st['turns_completed']}, in_flight={st['in_flight']}).",
-                    st,
-                )
+            conn = self._conn()
+            try:
+                srow = conn.execute("SELECT status FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                if not srow:
+                    raise ValueError(f"Session not found: {sid}")
+                s_status = str(srow["status"] or "")
+                if s_status in ("closed", "archived", "paused"):
+                    raise ValueError(f"SESSION_{s_status.upper()}: Cannot start autonomous runner on {s_status} session.")
+                if is_dogfight_session(conn, sid):
+                    df_r = conn.execute("SELECT terminal_status FROM dogfight_state WHERE session_id = ?", (sid,)).fetchone()
+                    if df_r and str(df_r["terminal_status"]) != "IN_PROGRESS":
+                        raise ValueError(f"DOGFIGHT_CONCLUDED: {df_r['terminal_status']}")
+            finally:
+                conn.close()
             raw_turns = p.get("max_total_turns")
             raw_rt = p.get("max_runtime_sec")
             eff_turns = int(raw_turns) if raw_turns is not None and int(raw_turns) > 0 else None
             eff_rt = float(raw_rt) if raw_rt is not None and float(raw_rt) > 0 else None
-            runner = AutonomousSessionRunner(
-                self.registry,
-                self.db_path,
-                self.receipts_dir,
-                sid,
-                max_concurrent=int(p.get("max_concurrent") or 8),
-                max_total_turns=eff_turns,
-                max_runtime_sec=eff_rt,
-                idle_nudge_sec=float(p.get("idle_nudge_sec") or 10.0),
-            )
-            self._autonomous_runners[sid] = runner
-            runner.start()
-            st = runner.status()
+            with self._lock:
+                existing = self._autonomous_runners.get(sid)
+                if existing is not None and (existing.running or not existing.is_drained()):
+                    st = existing.status()
+                    label = "draining" if not existing.running else "active"
+                    return _tool_result(
+                        f"Autonomous runner already {label} for {sid} (turns={st['turns_completed']}, in_flight={st['in_flight']}, workers_alive={st['workers_alive']}).",
+                        st,
+                    )
+                runner = AutonomousSessionRunner(
+                    self.registry,
+                    self.db_path,
+                    self.receipts_dir,
+                    sid,
+                    max_concurrent=int(p.get("max_concurrent") or 8),
+                    max_total_turns=eff_turns,
+                    max_runtime_sec=eff_rt,
+                    idle_nudge_sec=float(p.get("idle_nudge_sec") or 10.0),
+                )
+                self._autonomous_runners[sid] = runner
+                try:
+                    runner.start()
+                except Exception:
+                    if self._autonomous_runners.get(sid) is runner:
+                        self._autonomous_runners.pop(sid, None)
+                    raise
+                st = runner.status()
             cap_txt = f"max_total_turns={st['max_total_turns'] or 'unlimited'}, max_runtime_sec={st['max_runtime_sec'] or 'unlimited'}"
             return _tool_result(
                 f"Started autonomous runner for {sid} (max_concurrent={st['max_concurrent']}, {cap_txt}).",
@@ -2417,26 +2566,40 @@ class AgoraService:
 
         if name == "agora_autonomous_status":
             sid = str(p["session_id"])
-            runner = self._autonomous_runners.get(sid)
+            with self._lock:
+                runner = self._autonomous_runners.get(sid)
             if runner is None:
-                return _tool_result(f"No autonomous runner active for {sid}.", {"session_id": sid, "running": False})
+                return _tool_result(f"No autonomous runner active for {sid}.", {"session_id": sid, "running": False, "stopping": False, "workers_alive": 0})
             st = runner.status()
+            extra = ""
+            if st.get("disabled_agents"):
+                extra += f", disabled={list(st['disabled_agents'].keys())}"
+            if st.get("last_error"):
+                extra += f", last_error={redact_diagnostic_text(st['last_error'], 200)}"
             return _tool_result(
-                f"Autonomous runner {sid}: running={st['running']}, turns={st['turns_completed']}, "
-                f"failed={st['turns_failed']}, in_flight={st['in_flight']}, reason={st['stopped_reason'] or '-'}.",
+                f"Autonomous runner {sid}: running={st['running']}, stopping={st['stopping']}, workers_alive={st['workers_alive']}, "
+                f"turns={st['turns_completed']}, failed={st['turns_failed']}, in_flight={st['in_flight']}, idle_sec={st['idle_sec']}, "
+                f"reason={st['stopped_reason'] or '-'}{extra}.",
                 st,
             )
 
         if name == "agora_autonomous_stop":
             sid = str(p["session_id"])
-            runner = self._autonomous_runners.pop(sid, None)
+            with self._lock:
+                runner = self._autonomous_runners.get(sid)
             if runner is None:
-                return _tool_result(f"No autonomous runner active for {sid}.", {"session_id": sid, "stopped": False})
+                return _tool_result(f"No autonomous runner active for {sid}.", {"session_id": sid, "stopped": False, "workers_alive": 0})
             runner.stop()
             st = runner.status()
+            drained = runner.is_drained()
+            if drained:
+                with self._lock:
+                    if self._autonomous_runners.get(sid) is runner:
+                        self._autonomous_runners.pop(sid, None)
+            state_lbl = "Stopped" if drained else f"Stopping ({st['workers_alive']} worker(s) still draining)"
             return _tool_result(
-                f"Stopped autonomous runner for {sid} (turns={st['turns_completed']}, reason={st['stopped_reason']}).",
-                {"stopped": True, **st},
+                f"{state_lbl} autonomous runner for {sid} (turns={st['turns_completed']}, reason={st['stopped_reason'] or 'EXPLICIT_STOP'}).",
+                {"stopped": drained, **st},
             )
 
         if name == "agora_finding_submit":

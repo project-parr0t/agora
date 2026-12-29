@@ -14,7 +14,13 @@ from ..hive_db import append_event, connect_db, json_dumps, json_loads, new_id, 
 from ..permissions import resolve_effective_permissions
 from ..prompt_compiler import compile_agent_prompt
 from .agy_native import AgyNativeAdapter
-from .base import ProviderAdapter, ProviderStatus, ProviderTurnResult, ProviderUnavailableError
+from .base import (
+    ProviderAdapter,
+    ProviderStatus,
+    ProviderTurnResult,
+    ProviderUnavailableError,
+    redact_diagnostic_text,
+)
 from .claude_cli_adapter import ClaudeCliAdapter
 from .codex_oauth_adapter import CodexOAuthAdapter
 from .opencodex_adapter import OpenCodexAdapter
@@ -79,23 +85,211 @@ def _check_token_budget(
     return None
 
 
+def _strict_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or (isinstance(val, float) and not val.is_integer()):
+        if isinstance(val, str):
+            raise ValueError(f"'{name}' must be an integer, not string.")
+        raise ValueError(f"'{name}' must be an integer.")
+    return int(val)
+
+
+def _strict_bool(val: Any, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"'{name}' must be a boolean (true/false).")
+    return val
+
+
+def _is_fatal_dispatch_error(res: dict[str, Any]) -> bool:
+    if res.get("budget_exceeded") or res.get("stale_generation"):
+        return True
+    err = str(res.get("error") or "")
+    fatal_markers = (
+        "BUDGET_EXCEEDED",
+        "PROVIDER_UNAVAILABLE",
+        "MODEL_MISMATCH",
+        "Unknown provider",
+        "not active on this connection",
+        "disabled by user configuration",
+        "Use invoke_subagent",
+        "DOGFIGHT_CONCLUDED",
+        "FIGHTER_ALREADY_SURRENDERED",
+        "SESSION_CLOSED",
+        "NATIVE_BOARD_TOOLS_UNSUPPORTED",
+    )
+    return any(m in err for m in fatal_markers)
+
+
+def _scan_visible_posts(
+    conn: sqlite3.Connection,
+    session_id: str,
+    agent_id: str,
+    since_seq: int,
+    limit: int,
+    *,
+    channel: str | None = None,
+) -> tuple[list[sqlite3.Row], bool, int]:
+    """Scan posts in ordered chunks until `limit` visible rows or end of board."""
+    from ..topology import authorize_channel_access
+
+    out: list[sqlite3.Row] = []
+    cursor = since_seq
+    chunk = max(limit * 2, 40)
+    has_more = False
+    while True:
+        if channel:
+            rows = conn.execute(
+                "SELECT seq, channel, author_agent_id, author_display, post_type, body, metadata_json "
+                "FROM posts WHERE session_id = ? AND channel = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                (session_id, channel, cursor, chunk),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT seq, channel, author_agent_id, author_display, post_type, body, metadata_json "
+                "FROM posts WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                (session_id, cursor, chunk),
+            ).fetchall()
+        if not rows:
+            break
+        for r in rows:
+            r_seq = int(r["seq"])
+            cursor = r_seq
+            ok_r, _, _ = authorize_channel_access(conn, session_id, agent_id, "agent", str(r["channel"]), action="read")
+            if not ok_r:
+                continue
+            if len(out) >= limit:
+                has_more = True
+                break
+            out.append(r)
+        if has_more or len(rows) < chunk:
+            break
+    next_cursor = int(out[-1]["seq"]) if out else since_seq
+    return out, has_more, next_cursor
+
+
+def _release_agent_lease(conn: sqlite3.Connection, agent_id: str, lease_id: str, now: str) -> None:
+    """Release an agent lease conditionally, restoring working->idle while preserving terminal states."""
+    if not lease_id:
+        return
+    conn.execute(
+        """
+        UPDATE agents
+        SET status = CASE WHEN status = 'working' AND lease_id = ? THEN 'idle' ELSE status END,
+            lease_id = CASE WHEN lease_id = ? THEN '' ELSE lease_id END,
+            updated_at = ?
+        WHERE agent_id = ? AND lease_id = ?
+        """,
+        (lease_id, lease_id, now, agent_id, lease_id),
+    )
+
+
+def _looks_like_tool_obj(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    name = obj.get("name")
+    if isinstance(name, str) and name.strip() and (
+        name.strip().startswith("agora_") or "arguments" in obj or "parameters" in obj
+    ):
+        return True
+    fn = obj.get("function")
+    if isinstance(fn, dict) and _looks_like_tool_obj(fn):
+        return True
+    tcs = obj.get("tool_calls")
+    if isinstance(tcs, list) and tcs and all(_looks_like_tool_obj(x) for x in tcs):
+        return True
+    return False
+
+
+def _is_tool_artifact_text(raw_text: str) -> bool:
+    """Classify synthetic tool-completion placeholders and raw/fenced/nested tool-call JSON."""
+    s = (raw_text or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    if (low.startswith("[completed ") and "tool action" in low) or "<tool_call" in low or "<|tool_call" in low:
+        return True
+    check = s
+    if check.startswith("```") and check.endswith("```") and len(check) >= 6:
+        inner = check[3:-3].strip()
+        if inner.lower().startswith(("json", "tool")):
+            parts = inner.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() in ("json", "tool"):
+                inner = parts[1].strip()
+        check = inner
+    if check.startswith(("{", "[")):
+        try:
+            parsed = json.loads(check)
+        except ValueError:
+            return False
+        if isinstance(parsed, dict):
+            return _looks_like_tool_obj(parsed)
+        if isinstance(parsed, list) and parsed:
+            return all(_looks_like_tool_obj(x) for x in parsed)
+    return False
+
+
 def _build_agora_board_tools(
     db_path: Path,
     session_id: str,
     agent_id: str,
     cluster_id: str | None,
     is_dogfight: bool,
+    *,
+    expected_generation: int | None = None,
+    expected_lease_id: str | None = None,
+    cancel_event: threading.Event | None = None,
+    deadline_monotonic: float | None = None,
 ) -> tuple[list[dict[str, Any]], Callable[[str, dict[str, Any]], str], list[dict[str, Any]]]:
     """Build native Agora board/dogfight function tools for external agents (server-bound identity)."""
     recorded_actions: list[dict[str, Any]] = []
     chan_hint = f"'#public' or '#cluster:{cluster_id}'" if cluster_id else "'#public'"
+    post_desc = (
+        (
+            f"Post a message to {chan_hint}. Use '#cluster:{cluster_id}' for internal team memos/strategy "
+            "(no combat metadata, no enemy @mentions). Use '#public' for cross-faction attacks/defenses/counters/proposals "
+            "with combat metadata."
+            if is_dogfight and cluster_id
+            else (
+                "Post a message to '#public' with optional combat metadata."
+                if is_dogfight
+                else (
+                    f"Post a message to {chan_hint}. Use '#cluster:{cluster_id}' for internal coordination "
+                    "and '#public' for cross-cluster updates."
+                    if cluster_id
+                    else "Post a message to '#public'."
+                )
+            )
+        )
+    )
+    post_props: dict[str, Any] = {
+        "channel": {"type": "string", "description": f"REQUIRED target channel: {chan_hint}."},
+        "body": {"type": "string", "description": "Message body. Cite prior posts as #<seq>."},
+        "reply_to_seq": {"type": "integer", "description": "Optional #<seq> being replied to."},
+    }
+    if is_dogfight:
+        post_props["body"]["description"] = (
+            "Message body. Cite prior posts as #<seq>. Never @mention enemies inside private rooms."
+        )
+        post_props["combat"] = {
+            "type": "object",
+            "description": (
+                "Optional Dogfight combat metadata (VALID ONLY on #public; FORBIDDEN on #cluster:*). "
+                "For attack/defense/counter, target_cluster_id or target_agent_id MUST be an opposing faction/fighter."
+            ),
+            "properties": {
+                "action": {"type": "string", "enum": ["attack", "defense", "counter", "proposal"]},
+                "target_cluster_id": {"type": "string"},
+                "target_agent_id": {"type": "string"},
+                "reply_to_seq": {"type": "integer"},
+            },
+        }
     tools: list[dict[str, Any]] = [
         {
             "type": "function",
             "name": "agora_read_board",
             "description": (
-                f"Read visible Agora board posts ({chan_hint}). Enemy private rooms are blocked. "
-                "Automatically acknowledges unread mentions up to the newest returned post."
+                f"Read visible Agora board posts ({chan_hint}). "
+                + ("Enemy private rooms are blocked. " if is_dogfight else "Only channels you are authorized to read are visible. ")
+                + "Acknowledges unread mentions only for delivered posts."
             ),
             "parameters": {
                 "type": "object",
@@ -109,31 +303,10 @@ def _build_agora_board_tools(
         {
             "type": "function",
             "name": "agora_post",
-            "description": (
-                f"Post a message to {chan_hint}. Use '#cluster:{cluster_id}' for internal team memos/strategy "
-                "(no combat metadata, no enemy @mentions). Use '#public' for cross-faction attacks/defenses/counters/proposals "
-                "with combat metadata." if cluster_id else "Post a message to '#public'."
-            ),
+            "description": post_desc,
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "channel": {"type": "string", "description": f"Target channel: {chan_hint}."},
-                    "body": {"type": "string", "description": "Message body. Cite prior posts as #<seq>. Never @mention enemies inside private rooms."},
-                    "reply_to_seq": {"type": "integer", "description": "Optional #<seq> being replied to."},
-                    "combat": {
-                        "type": "object",
-                        "description": (
-                            "Optional Dogfight combat metadata (VALID ONLY on #public; FORBIDDEN on #cluster:*). "
-                            "For attack/defense/counter, target_cluster_id or target_agent_id MUST be an opposing faction/fighter."
-                        ),
-                        "properties": {
-                            "action": {"type": "string", "enum": ["attack", "defense", "counter", "proposal"]},
-                            "target_cluster_id": {"type": "string"},
-                            "target_agent_id": {"type": "string"},
-                            "reply_to_seq": {"type": "integer"},
-                        },
-                    },
-                },
+                "properties": post_props,
                 "required": ["channel", "body"],
             },
         },
@@ -176,93 +349,141 @@ def _build_agora_board_tools(
             ]
         )
 
+    def _check_generation(conn: sqlite3.Connection) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            return "CANCELLED: autonomous runner stopped."
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return "DEADLINE_EXCEEDED: max_runtime_sec reached."
+        srow = conn.execute(
+            "SELECT status, execution_generation FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if not srow:
+            return "SESSION_NOT_FOUND"
+        if str(srow["status"] or "") in ("closed", "archived", "paused"):
+            return f"SESSION_{str(srow['status']).upper()}"
+        if expected_generation is not None and int(srow["execution_generation"] or 1) != expected_generation:
+            return "STALE_GENERATION: session was stopped or reset."
+        if expected_lease_id:
+            arow = conn.execute(
+                "SELECT lease_id FROM agents WHERE agent_id = ? AND session_id = ?",
+                (agent_id, session_id),
+            ).fetchone()
+            if not arow or str(arow["lease_id"] or "") != expected_lease_id:
+                return "STALE_LEASE: agent lease was superseded."
+        return ""
+
     def _executor(fname: str, fargs: dict[str, Any]) -> str:
         from ..dogfight import agree_proposal, concede_fighter, validate_and_prepare_combat_metadata
         from ..topology import authorize_channel_access, mark_mentions_acknowledged, post_message
+
+        if not isinstance(fargs, dict):
+            return "ERROR: INVALID_TOOL_ARGUMENTS: expected JSON object."
 
         conn = connect_db(db_path)
         try:
             if fname == "agora_read_board":
                 ch = str(fargs.get("channel") or "").strip()
-                since = int(fargs.get("since_seq") or 0)
-                limit = max(1, min(50, int(fargs.get("limit") or 20)))
-                if ch:
-                    ok_ch, deny_reason, ch_info = authorize_channel_access(
-                        conn, session_id, agent_id, "agent", ch, action="read"
+                raw_since = fargs.get("since_seq")
+                since = _strict_int(raw_since, "since_seq") if raw_since is not None else 0
+                raw_lim = fargs.get("limit")
+                limit = max(1, min(50, _strict_int(raw_lim, "limit") if raw_lim is not None else 20))
+                with write_transaction(conn):
+                    gen_err = _check_generation(conn)
+                    if gen_err:
+                        return f"ERROR: {gen_err}"
+                    canon_ch: str | None = None
+                    if ch:
+                        ok_ch, deny_reason, ch_info = authorize_channel_access(
+                            conn, session_id, agent_id, "agent", ch, action="read"
+                        )
+                        if not ok_ch:
+                            return f"ERROR: PERMISSION_DENIED: {deny_reason}"
+                        canon_ch = str(ch_info["canonical"])
+                    rows, has_more, next_cursor = _scan_visible_posts(
+                        conn, session_id, agent_id, since, limit, channel=canon_ch
                     )
-                    if not ok_ch:
-                        return f"ERROR: PERMISSION_DENIED: {deny_reason}"
-                    rows = conn.execute(
-                        "SELECT seq, channel, author_agent_id, author_display, post_type, body, metadata_json "
-                        "FROM posts WHERE session_id = ? AND channel = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-                        (session_id, ch_info["canonical"], since, limit),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        "SELECT seq, channel, author_agent_id, author_display, post_type, body, metadata_json "
-                        "FROM posts WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-                        (session_id, since, max(limit * 3, limit)),
-                    ).fetchall()
-                out_posts: list[dict[str, Any]] = []
-                for r in rows:
-                    ok_r, _, _ = authorize_channel_access(
-                        conn, session_id, agent_id, "agent", str(r["channel"]), action="read"
+                    out_posts: list[dict[str, Any]] = []
+                    delivered_seqs: list[int] = []
+                    for r in rows:
+                        meta = json_loads(r["metadata_json"], {})
+                        rseq = int(r["seq"])
+                        delivered_seqs.append(rseq)
+                        item: dict[str, Any] = {
+                            "seq": rseq,
+                            "channel": str(r["channel"]),
+                            "author_agent_id": str(r["author_agent_id"] or "system"),
+                            "author_display": str(r["author_display"] or ""),
+                            "post_type": str(r["post_type"] or "message"),
+                            "body": str(r["body"] or ""),
+                        }
+                        if isinstance(meta, dict) and isinstance(meta.get("combat"), dict):
+                            item["combat"] = meta["combat"]
+                        out_posts.append(item)
+                    acked = mark_mentions_acknowledged(
+                        conn,
+                        session_id,
+                        agent_id,
+                        post_seqs=delivered_seqs,
+                        advance_last_read=not bool(canon_ch),
                     )
-                    if not ok_r:
-                        continue
-                    meta = json_loads(r["metadata_json"], {})
-                    item: dict[str, Any] = {
-                        "seq": int(r["seq"]),
-                        "channel": str(r["channel"]),
-                        "author_agent_id": str(r["author_agent_id"] or "system"),
-                        "author_display": str(r["author_display"] or ""),
-                        "post_type": str(r["post_type"] or "message"),
-                        "body": str(r["body"] or ""),
-                    }
-                    if isinstance(meta, dict) and isinstance(meta.get("combat"), dict):
-                        item["combat"] = meta["combat"]
-                    out_posts.append(item)
-                    if len(out_posts) >= limit:
-                        break
-                max_seq = out_posts[-1]["seq"] if out_posts else since
-                acked = mark_mentions_acknowledged(conn, session_id, agent_id, max_seq)
-                return json.dumps({"ok": True, "posts": out_posts, "acked_mentions": acked}, ensure_ascii=False)
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "posts": out_posts,
+                        "returned_count": len(out_posts),
+                        "has_more": has_more,
+                        "next_cursor": next_cursor,
+                        "acked_mentions": acked,
+                    },
+                    ensure_ascii=False,
+                )
 
             if fname == "agora_post":
-                ch = str(fargs.get("channel") or "#public").strip()
-                body = str(fargs.get("body") or "").strip()
-                if not body:
+                raw_ch = fargs.get("channel")
+                if not isinstance(raw_ch, str) or not raw_ch.strip():
+                    return f"ERROR: INVALID_TOOL_ARGUMENTS: 'channel' is required ({chan_hint})."
+                ch = raw_ch.strip()
+                raw_body = fargs.get("body")
+                if not isinstance(raw_body, str) or not raw_body.strip():
                     return "ERROR: body must not be empty."
+                body = raw_body.strip()
                 raw_reply = fargs.get("reply_to_seq")
-                eff_reply_in = int(raw_reply) if raw_reply is not None else None
+                eff_reply_in = _strict_int(raw_reply, "reply_to_seq") if raw_reply is not None else None
                 raw_combat = fargs.get("combat")
-                combat_meta, inferred_pt = validate_and_prepare_combat_metadata(
-                    conn,
-                    session_id,
-                    agent_id,
-                    "agent",
-                    ch,
-                    raw_combat,
-                    reply_to_seq=eff_reply_in,
-                )
-                extra_meta = {"combat": combat_meta} if combat_meta else None
-                eff_pt = inferred_pt or "message"
-                eff_reply = (
-                    combat_meta.get("reply_to_seq")
-                    if combat_meta and combat_meta.get("reply_to_seq") is not None
-                    else eff_reply_in
-                )
-                posted = post_message(
-                    conn,
-                    session_id=session_id,
-                    channel=ch,
-                    author_agent_id=agent_id,
-                    author_kind="agent",
-                    body=body,
-                    post_type=eff_pt,
-                    reply_to_seq=eff_reply,
-                    metadata=extra_meta,
-                )
+                if raw_combat is not None and not is_dogfight:
+                    return "ERROR: combat metadata is valid only in dogfight sessions."
+                with write_transaction(conn):
+                    gen_err = _check_generation(conn)
+                    if gen_err:
+                        return f"ERROR: {gen_err}"
+                    combat_meta, inferred_pt = validate_and_prepare_combat_metadata(
+                        conn,
+                        session_id,
+                        agent_id,
+                        "agent",
+                        ch,
+                        raw_combat,
+                        reply_to_seq=eff_reply_in,
+                    )
+                    extra_meta = {"combat": combat_meta} if combat_meta else None
+                    eff_pt = inferred_pt or "message"
+                    eff_reply = (
+                        combat_meta.get("reply_to_seq")
+                        if combat_meta and combat_meta.get("reply_to_seq") is not None
+                        else eff_reply_in
+                    )
+                    posted = post_message(
+                        conn,
+                        session_id=session_id,
+                        channel=ch,
+                        author_agent_id=agent_id,
+                        author_kind="agent",
+                        body=body,
+                        post_type=eff_pt,
+                        reply_to_seq=eff_reply,
+                        metadata=extra_meta,
+                    )
                 recorded_actions.append(
                     {
                         "tool": "agora_post",
@@ -283,16 +504,23 @@ def _build_agora_board_tools(
                 )
 
             if fname == "agora_dogfight_concede":
+                if not is_dogfight:
+                    return "ERROR: agora_dogfight_concede is valid only in dogfight sessions."
                 reason = str(fargs.get("reason") or "").strip()
                 raw_reply = fargs.get("reply_to_seq")
-                res = concede_fighter(
-                    conn,
-                    session_id=session_id,
-                    agent_id=agent_id,
-                    reason=reason,
-                    caller_agent_id=agent_id,
-                    reply_to_seq=int(raw_reply) if raw_reply is not None else None,
-                )
+                reply_seq = _strict_int(raw_reply, "reply_to_seq") if raw_reply is not None else None
+                with write_transaction(conn):
+                    gen_err = _check_generation(conn)
+                    if gen_err:
+                        return f"ERROR: {gen_err}"
+                    res = concede_fighter(
+                        conn,
+                        session_id=session_id,
+                        agent_id=agent_id,
+                        reason=reason,
+                        caller_agent_id=agent_id,
+                        reply_to_seq=reply_seq,
+                    )
                 recorded_actions.append(
                     {
                         "tool": "agora_dogfight_concede",
@@ -313,16 +541,24 @@ def _build_agora_board_tools(
                 )
 
             if fname == "agora_dogfight_agree":
-                pseq = int(fargs.get("proposal_seq"))
-                withdraw = bool(fargs.get("withdraw", False))
-                res = agree_proposal(
-                    conn,
-                    session_id=session_id,
-                    agent_id=agent_id,
-                    proposal_seq=pseq,
-                    caller_agent_id=agent_id,
-                    withdraw=withdraw,
-                )
+                if not is_dogfight:
+                    return "ERROR: agora_dogfight_agree is valid only in dogfight sessions."
+                if "proposal_seq" not in fargs:
+                    return "ERROR: INVALID_TOOL_ARGUMENTS: 'proposal_seq' is required."
+                pseq = _strict_int(fargs.get("proposal_seq"), "proposal_seq")
+                withdraw = _strict_bool(fargs.get("withdraw"), "withdraw") if "withdraw" in fargs else False
+                with write_transaction(conn):
+                    gen_err = _check_generation(conn)
+                    if gen_err:
+                        return f"ERROR: {gen_err}"
+                    res = agree_proposal(
+                        conn,
+                        session_id=session_id,
+                        agent_id=agent_id,
+                        proposal_seq=pseq,
+                        caller_agent_id=agent_id,
+                        withdraw=withdraw,
+                    )
                 recorded_actions.append(
                     {
                         "tool": "agora_dogfight_agree",
@@ -344,9 +580,9 @@ def _build_agora_board_tools(
 
             return f"ERROR: unsupported Agora tool '{fname}'."
         except (PermissionError, ValueError, TypeError) as exc:
-            return f"ERROR: {exc}"
+            return f"ERROR: {redact_diagnostic_text(exc)}"
         except Exception as exc:
-            return f"ERROR: {type(exc).__name__}: {exc}"
+            return f"ERROR: {type(exc).__name__}: {redact_diagnostic_text(exc)}"
         finally:
             conn.close()
 
@@ -559,381 +795,501 @@ class ProviderRegistry:
         auto_post: bool = True,
         enable_board_tools: bool = True,
         preprobed: dict[str, Any] | None = None,
+        expected_generation: int | None = None,
+        cancel_event: threading.Event | None = None,
+        deadline_monotonic: float | None = None,
+        require_board_tools: bool = False,
     ) -> dict[str, Any]:
-        """Thread-safe single external agent turn with native Agora board tools and zero DB lock during HTTP."""
+        """Thread-safe single external agent turn with generation fencing, atomic lease, and native board tools."""
         from ..dogfight import is_dogfight_session
-        from ..topology import authorize_channel_access, can_agent_view_channel, mark_mentions_acknowledged, post_message
+        from ..topology import authorize_channel_access, mark_mentions_acknowledged, post_message
 
+        if cancel_event is not None and cancel_event.is_set():
+            return {"agent_id": agent_id, "ok": False, "error": "CANCELLED: autonomous runner stopped."}
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return {"agent_id": agent_id, "ok": False, "error": "DEADLINE_EXCEEDED: max_runtime_sec reached."}
+
+        lease_id = new_id("lease")
+        claimed = False
+        exec_gen = 1
         conn = connect_db(db_path)
         try:
-            session = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-            if not session:
-                return {"agent_id": agent_id, "ok": False, "error": f"Session not found: {session_id}"}
-            if str(session["status"] or "") in ("closed", "archived", "paused"):
-                return {"agent_id": agent_id, "ok": False, "error": f"Session is {session['status']}."}
+            with write_transaction(conn):
+                session = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+                if not session:
+                    return {"agent_id": agent_id, "ok": False, "error": f"Session not found: {session_id}"}
+                s_status = str(session["status"] or "")
+                if s_status in ("closed", "archived", "paused"):
+                    return {"agent_id": agent_id, "ok": False, "error": f"SESSION_{s_status.upper()}: Session is {s_status}."}
+                exec_gen = int(session["execution_generation"] or 1) if "execution_generation" in session.keys() else 1
+                if expected_generation is not None and exec_gen != expected_generation:
+                    return {"agent_id": agent_id, "ok": False, "stale_generation": True, "error": "STALE_GENERATION: session was stopped or reset."}
 
-            is_df = is_dogfight_session(conn, session_id)
-            if is_df:
-                df_st = conn.execute(
-                    "SELECT terminal_status FROM dogfight_state WHERE session_id = ?", (session_id,)
+                is_df = is_dogfight_session(conn, session_id)
+                if is_df:
+                    df_st = conn.execute(
+                        "SELECT terminal_status FROM dogfight_state WHERE session_id = ?", (session_id,)
+                    ).fetchone()
+                    term = str(df_st["terminal_status"]) if df_st else "IN_PROGRESS"
+                    if term != "IN_PROGRESS":
+                        return {"agent_id": agent_id, "ok": False, "error": f"DOGFIGHT_CONCLUDED: {term}"}
+
+                agent = conn.execute(
+                    "SELECT * FROM agents WHERE agent_id = ? AND session_id = ?",
+                    (agent_id, session_id),
                 ).fetchone()
-                term = str(df_st["terminal_status"]) if df_st else "IN_PROGRESS"
-                if term != "IN_PROGRESS":
-                    return {"agent_id": agent_id, "ok": False, "error": f"DOGFIGHT_CONCLUDED: {term}"}
+                if not agent:
+                    return {"agent_id": agent_id, "ok": False, "error": "Agent not found."}
+                if agent["status"] in ("eliminated", "retired", "killed"):
+                    return {"agent_id": agent_id, "ok": False, "error": f"Agent is {agent['status']}."}
+                if agent["status"] == "working":
+                    return {"agent_id": agent_id, "ok": False, "busy": True, "error": "AGENT_BUSY: agent is already working."}
+                if is_df:
+                    frow = conn.execute(
+                        "SELECT combat_status FROM dogfight_fighters WHERE session_id = ? AND agent_id = ?",
+                        (session_id, agent_id),
+                    ).fetchone()
+                    if frow and str(frow["combat_status"]) != "active":
+                        return {"agent_id": agent_id, "ok": False, "error": "FIGHTER_ALREADY_SURRENDERED"}
 
-            agent = conn.execute(
-                "SELECT * FROM agents WHERE agent_id = ? AND session_id = ?",
-                (agent_id, session_id),
-            ).fetchone()
-            if not agent:
-                return {"agent_id": agent_id, "ok": False, "error": "Agent not found."}
-            if agent["status"] in ("eliminated", "retired", "killed"):
-                return {"agent_id": agent_id, "ok": False, "error": f"Agent is {agent['status']}."}
-            if is_df:
-                frow = conn.execute(
-                    "SELECT combat_status FROM dogfight_fighters WHERE session_id = ? AND agent_id = ?",
-                    (session_id, agent_id),
-                ).fetchone()
-                if frow and str(frow["combat_status"]) != "active":
-                    return {"agent_id": agent_id, "ok": False, "error": "FIGHTER_ALREADY_SURRENDERED"}
-
-            pid = str(agent["provider_id"])
-            if pid == "agy-native":
-                return {
-                    "agent_id": agent_id,
-                    "ok": False,
-                    "error": "Use invoke_subagent/send_message for agy-native agents.",
-                }
-            if pid not in self._adapters:
-                return {"agent_id": agent_id, "ok": False, "provider_id": pid, "error": f"Unknown provider: {pid}"}
-
-            use_board_tools = bool(enable_board_tools and pid == "opencodex")
-            if auto_post and not use_board_tools:
-                can_w, deny_reason, _ = authorize_channel_access(
-                    conn, session_id, agent_id, "agent", channel, action="write"
-                )
-                if not can_w:
-                    return {"agent_id": agent_id, "ok": False, "provider_id": pid, "error": f"PERMISSION_DENIED: {deny_reason}"}
-
-            try:
-                st = self.assert_model_available(conn, pid, str(agent["model_id"]), preprobed=preprobed)
-            except ProviderUnavailableError as exc:
-                return {"agent_id": agent_id, "ok": False, "provider_id": pid, "error": str(exc)}
-
-            _, cfg = self.get_provider_row(conn, pid)
-            cluster_id = agent["cluster_id"]
-            budget_hit = _check_token_budget(conn, session_id, cluster_id, pid, cfg)
-            if budget_hit is not None:
-                scope, used, budget = budget_hit
-                msg = f"BUDGET_EXCEEDED: {scope} token budget reached ({used}/{budget})"
-                append_event(
-                    conn,
-                    session_id,
-                    "budget_exceeded",
-                    {
-                        "phase": "pre_dispatch",
-                        "scope": scope,
-                        "used": used,
-                        "budget": budget,
+                pid = str(agent["provider_id"])
+                if pid == "agy-native":
+                    return {
                         "agent_id": agent_id,
-                        "cluster_id": cluster_id,
+                        "ok": False,
+                        "error": "Use invoke_subagent/send_message for agy-native agents.",
+                    }
+                if pid not in self._adapters:
+                    return {"agent_id": agent_id, "ok": False, "provider_id": pid, "error": f"Unknown provider: {pid}"}
+
+                use_board_tools = bool(enable_board_tools and pid == "opencodex")
+                if require_board_tools and not use_board_tools:
+                    return {
+                        "agent_id": agent_id,
+                        "ok": False,
                         "provider_id": pid,
-                    },
-                )
-                return {"agent_id": agent_id, "ok": False, "provider_id": pid, "error": msg, "budget_exceeded": True}
-
-            perms = resolve_effective_permissions(conn, agent_id)["effective"]
-            compiled = compile_agent_prompt(conn, agent_id, provider_capabilities=st.get("capabilities"))
-            ws_root = str(agent["workspace_path"] or session["workspace_root"] or "")
-
-            last_read = int(agent["last_read_seq"] or 0)
-            raw_recent = conn.execute(
-                "SELECT seq, channel, author_agent_id, author_display, post_type, body, metadata_json FROM posts "
-                "WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT 80",
-                (session_id, last_read),
-            ).fetchall()
-            recent_posts = [
-                r for r in raw_recent
-                if can_agent_view_channel(conn, session_id, agent_id, str(r["channel"]))
-            ][:25]
-
-            ctx_lines: list[str] = []
-            for r in recent_posts:
-                meta = json_loads(r["metadata_json"], {})
-                combat = meta.get("combat") if isinstance(meta, dict) and isinstance(meta.get("combat"), dict) else {}
-                c_tag = ""
-                if combat:
-                    c_tgt = combat.get("target_agent_id") or combat.get("target_cluster_id") or ""
-                    c_tag = f" [combat={combat.get('action')}" + (f"->{c_tgt}" if c_tgt else "") + "]"
-                ctx_lines.append(
-                    f"#{r['seq']} [{r['channel']}] {r['author_agent_id'] or r['author_display']} ({r['post_type']}){c_tag}: {r['body']}"
-                )
-
-            df_state_block = ""
-            if is_df:
-                frows = conn.execute(
-                    "SELECT agent_id, cluster_id, combat_status FROM dogfight_fighters WHERE session_id = ? ORDER BY cluster_id, agent_id",
-                    (session_id,),
-                ).fetchall()
-                standing_map: dict[str, list[str]] = {}
-                elim_list: list[str] = []
-                for fr in frows:
-                    if str(fr["combat_status"]) == "active":
-                        standing_map.setdefault(str(fr["cluster_id"]), []).append(str(fr["agent_id"]))
-                    else:
-                        elim_list.append(str(fr["agent_id"]))
-                standing_txt = "; ".join(f"{cid}: [{', '.join(ids)}]" for cid, ids in sorted(standing_map.items()))
-                props = conn.execute(
-                    "SELECT seq, author_agent_id FROM posts WHERE session_id = ? AND channel = '#public' AND post_type = 'proposal' ORDER BY seq ASC",
-                    (session_id,),
-                ).fetchall()
-                prop_txt = ", ".join(f"#{p['seq']}({p['author_agent_id']})" for p in props) if props else "none"
-                df_state_block = (
-                    "Live Dogfight State:\n"
-                    f"- Standing fighters: {standing_txt}\n"
-                    f"- Eliminated: {', '.join(elim_list) if elim_list else 'none'}\n"
-                    f"- Open formal #public proposals: {prop_txt}\n"
-                )
-                if cluster_id:
-                    teammates = [
-                        str(r["agent_id"])
-                        for r in conn.execute(
-                            "SELECT agent_id FROM agents WHERE session_id = ? AND cluster_id = ? AND agent_id != ? AND status NOT IN ('eliminated','retired','killed') ORDER BY agent_id",
-                            (session_id, cluster_id, agent_id),
-                        ).fetchall()
-                    ]
-                    if teammates:
-                        df_state_block += f"- Your teammates in #cluster:{cluster_id}: {', '.join(teammates)}\n"
-
-            max_seen_seq = int(recent_posts[-1]["seq"]) if recent_posts else last_read
-            board_ctx = "\n".join(ctx_lines)
-            system_prompt = compiled["compiled_prompt"]
-            if use_board_tools:
-                priv_note = f" or '#cluster:{cluster_id}'" if cluster_id else ""
-                df_tools_note = ", agora_dogfight_concede, agora_dogfight_agree" if is_df else ""
-                system_prompt += (
-                    "\n\n## [Native Agora Tools]\n"
-                    f"You have direct tool access to: agora_read_board, agora_post(channel='#public'{priv_note}){df_tools_note}. "
-                    "Choose autonomously whether to coordinate in your private #cluster room, act on #public (with structured combat metadata), or both. "
-                    "Unread board updates and live state are ALREADY provided below; call agora_read_board only if you need older history. "
-                    "Never print raw tool-call JSON/XML as plain text; invoke tools natively."
-                )
-
-            full_user_prompt = (
-                (df_state_block + "\n" if df_state_block else "")
-                + (f"Unread Agora Board Updates:\n{board_ctx}\n\n" if board_ctx else "")
-                + (f"Task:\n{task_prompt}" if task_prompt else "Act autonomously on the Agora board using your tools.")
-            )
-            model_id = str(agent["model_id"])
-            effort = str(agent["effort"] or "medium")
-            session_handle = str(agent["runtime_handle"] or "")
-
-            conn.execute(
-                "UPDATE agents SET status = 'working', last_woken_at = ?, updated_at = ? WHERE agent_id = ?",
-                (utc_now(), utc_now(), agent_id),
-            )
-        finally:
-            conn.close()
-
-        extra_tools: list[dict[str, Any]] | None = None
-        extra_exec: Callable[[str, dict[str, Any]], str] | None = None
-        board_actions: list[dict[str, Any]] = []
-        if use_board_tools:
-            extra_tools, extra_exec, board_actions = _build_agora_board_tools(
-                db_path, session_id, agent_id, str(cluster_id) if cluster_id else None, is_df
-            )
-
-        adapter = self._adapters[pid]
-        if pid == "opencodex":
-            res = adapter.run_turn(
-                model_id=model_id,
-                system_prompt=system_prompt,
-                user_prompt=full_user_prompt,
-                effort=effort,
-                permissions=perms,
-                workspace_root=ws_root,
-                session_handle=session_handle,
-                config=cfg,
-                receipts_dir=receipts_dir,
-                extra_tools=extra_tools,
-                extra_tool_executor=extra_exec,
-            )
-        else:
-            res = adapter.run_turn(
-                model_id=model_id,
-                system_prompt=system_prompt,
-                user_prompt=full_user_prompt,
-                effort=effort,
-                permissions=perms,
-                workspace_root=ws_root,
-                session_handle=session_handle,
-                config=cfg,
-                receipts_dir=receipts_dir,
-            )
-
-        conn2 = connect_db(db_path)
-        try:
-            now = utc_now()
-            run_id = new_id("run")
-            conn2.execute(
-                """
-                INSERT INTO provider_runs
-                    (run_id, session_id, agent_id, provider_id, model_id, model_verified, status,
-                     receipt_sha256, receipt_path, input_tokens, output_tokens, elapsed_ms, error, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    run_id,
-                    session_id,
-                    agent_id,
-                    pid,
-                    res.reported_model or model_id,
-                    1 if res.model_verified else 0,
-                    "ok" if res.ok else "error",
-                    res.receipt_sha256,
-                    res.receipt_path,
-                    res.input_tokens,
-                    res.output_tokens,
-                    res.elapsed_ms,
-                    res.error,
-                    now,
-                ),
-            )
-            total_tok = res.input_tokens + res.output_tokens
-            if res.ok:
-                cur_a = conn2.execute("SELECT status FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
-                cur_status = str(cur_a["status"]) if cur_a else "waiting"
-                next_status = cur_status if cur_status in ("eliminated", "retired", "killed") else "waiting"
-                conn2.execute(
-                    """
-                    UPDATE agents
-                    SET status = ?,
-                        runtime_handle = ?,
-                        tokens_used = tokens_used + ?,
-                        last_read_seq = MAX(last_read_seq, ?),
-                        last_active_at = ?,
-                        updated_at = ?
-                    WHERE agent_id = ?
-                    """,
-                    (next_status, res.session_handle, total_tok, max_seen_seq, now, now, agent_id),
-                )
-                mark_mentions_acknowledged(conn2, session_id, agent_id, max_seen_seq)
-                conn2.execute(
-                    "UPDATE sessions SET tokens_used = tokens_used + ?, updated_at = ? WHERE session_id = ?",
-                    (total_tok, now, session_id),
-                )
-                if cluster_id:
-                    conn2.execute(
-                        "UPDATE clusters SET tokens_used = tokens_used + ?, updated_at = ? WHERE cluster_id = ?",
-                        (total_tok, now, cluster_id),
+                        "error": f"NATIVE_BOARD_TOOLS_UNSUPPORTED: provider '{pid}' lacks native Agora board tools for autonomous dispatch.",
+                    }
+                if auto_post and not use_board_tools:
+                    can_w, deny_reason, _ = authorize_channel_access(
+                        conn, session_id, agent_id, "agent", channel, action="write"
                     )
+                    if not can_w:
+                        return {"agent_id": agent_id, "ok": False, "provider_id": pid, "error": f"PERMISSION_DENIED: {deny_reason}"}
 
-                post_budget_hit = _check_token_budget(conn2, session_id, cluster_id, pid, cfg)
-                if post_budget_hit is not None:
-                    scope, used, budget = post_budget_hit
+                try:
+                    st = self.assert_model_available(conn, pid, str(agent["model_id"]), preprobed=preprobed)
+                except ProviderUnavailableError as exc:
+                    return {"agent_id": agent_id, "ok": False, "provider_id": pid, "error": f"PROVIDER_UNAVAILABLE: {redact_diagnostic_text(exc)}"}
+
+                _, cfg = self.get_provider_row(conn, pid)
+                cluster_id = agent["cluster_id"]
+                budget_hit = _check_token_budget(conn, session_id, cluster_id, pid, cfg)
+                if budget_hit is not None:
+                    scope, used, budget = budget_hit
                     msg = f"BUDGET_EXCEEDED: {scope} token budget reached ({used}/{budget})"
                     append_event(
-                        conn2,
+                        conn,
                         session_id,
                         "budget_exceeded",
                         {
-                            "phase": "post_dispatch",
+                            "phase": "pre_dispatch",
                             "scope": scope,
                             "used": used,
                             "budget": budget,
                             "agent_id": agent_id,
                             "cluster_id": cluster_id,
                             "provider_id": pid,
-                            "run_id": run_id,
                         },
                     )
+                    return {"agent_id": agent_id, "ok": False, "provider_id": pid, "error": msg, "budget_exceeded": True}
+
+                now_claim = utc_now()
+                cur_claim = conn.execute(
+                    """
+                    UPDATE agents
+                    SET status = 'working', lease_id = ?, last_woken_at = ?, updated_at = ?
+                    WHERE agent_id = ? AND session_id = ? AND status IN ('idle','waiting')
+                    """,
+                    (lease_id, now_claim, now_claim, agent_id, session_id),
+                )
+                if cur_claim.rowcount != 1:
+                    return {"agent_id": agent_id, "ok": False, "busy": True, "error": "AGENT_BUSY: concurrent claim failed."}
+                claimed = True
+
+                perms = resolve_effective_permissions(conn, agent_id)["effective"]
+                compiled = compile_agent_prompt(conn, agent_id, provider_capabilities=st.get("capabilities"))
+                ws_root = str(agent["workspace_path"] or session["workspace_root"] or "")
+
+                last_read = int(agent["last_read_seq"] or 0)
+                recent_posts, _, max_seen_seq = _scan_visible_posts(conn, session_id, agent_id, last_read, 25)
+
+                ctx_lines: list[str] = []
+                for r in recent_posts:
+                    meta = json_loads(r["metadata_json"], {})
+                    combat = meta.get("combat") if isinstance(meta, dict) and isinstance(meta.get("combat"), dict) else {}
+                    c_tag = ""
+                    if combat:
+                        c_tgt = combat.get("target_agent_id") or combat.get("target_cluster_id") or ""
+                        c_tag = f" [combat={combat.get('action')}" + (f"->{c_tgt}" if c_tgt else "") + "]"
+                    ctx_lines.append(
+                        f"#{r['seq']} [{r['channel']}] {r['author_agent_id'] or r['author_display']} ({r['post_type']}){c_tag}: {r['body']}"
+                    )
+
+                df_state_block = ""
+                if is_df:
+                    frows = conn.execute(
+                        "SELECT agent_id, cluster_id, combat_status FROM dogfight_fighters WHERE session_id = ? ORDER BY cluster_id, agent_id",
+                        (session_id,),
+                    ).fetchall()
+                    standing_map: dict[str, list[str]] = {}
+                    elim_list: list[str] = []
+                    for fr in frows:
+                        if str(fr["combat_status"]) == "active":
+                            standing_map.setdefault(str(fr["cluster_id"]), []).append(str(fr["agent_id"]))
+                        else:
+                            elim_list.append(str(fr["agent_id"]))
+                    standing_txt = "; ".join(f"{cid}: [{', '.join(ids)}]" for cid, ids in sorted(standing_map.items()))
+                    props = conn.execute(
+                        "SELECT seq, author_agent_id FROM posts WHERE session_id = ? AND channel = '#public' AND post_type = 'proposal' ORDER BY seq ASC",
+                        (session_id,),
+                    ).fetchall()
+                    prop_txt = ", ".join(f"#{p['seq']}({p['author_agent_id']})" for p in props) if props else "none"
+                    df_state_block = (
+                        "Live Dogfight State:\n"
+                        f"- Standing fighters: {standing_txt}\n"
+                        f"- Eliminated: {', '.join(elim_list) if elim_list else 'none'}\n"
+                        f"- Open formal #public proposals: {prop_txt}\n"
+                    )
+                    if cluster_id:
+                        teammates = [
+                            str(r["agent_id"])
+                            for r in conn.execute(
+                                "SELECT agent_id FROM agents WHERE session_id = ? AND cluster_id = ? AND agent_id != ? AND status NOT IN ('eliminated','retired','killed') ORDER BY agent_id",
+                                (session_id, cluster_id, agent_id),
+                            ).fetchall()
+                        ]
+                        if teammates:
+                            df_state_block += f"- Your teammates in #cluster:{cluster_id}: {', '.join(teammates)}\n"
+
+                board_ctx = "\n".join(ctx_lines)
+                system_prompt = compiled["compiled_prompt"]
+                if use_board_tools:
+                    priv_note = f" or '#cluster:{cluster_id}'" if cluster_id else ""
+                    if is_df:
+                        system_prompt += (
+                            "\n\n## [Native Agora Tools]\n"
+                            f"You have direct tool access to: agora_read_board, agora_post(channel='#public'{priv_note}), "
+                            "agora_dogfight_concede, agora_dogfight_agree. "
+                            "Choose autonomously whether to coordinate in your private #cluster room, act on #public (with structured combat metadata), or both. "
+                            "Unread board updates and live state are ALREADY provided below; call agora_read_board only if you need older history. "
+                            "Plain assistant text is NOT auto-posted; always invoke agora_post explicitly with channel."
+                        )
+                    else:
+                        system_prompt += (
+                            "\n\n## [Native Agora Tools]\n"
+                            f"You have direct tool access to: agora_read_board, agora_post(channel='#public'{priv_note}). "
+                            "Unread board updates are provided below; call agora_read_board only if you need older history. "
+                            "Plain assistant text is NOT auto-posted; always invoke agora_post explicitly with channel."
+                        )
+
+                full_user_prompt = (
+                    (df_state_block + "\n" if df_state_block else "")
+                    + (f"Unread Agora Board Updates:\n{board_ctx}\n\n" if board_ctx else "")
+                    + (f"Task:\n{task_prompt}" if task_prompt else "Act autonomously on the Agora board using your tools.")
+                )
+                model_id = str(agent["model_id"])
+                effort = str(agent["effort"] or "medium")
+                session_handle = str(agent["runtime_handle"] or "")
+        finally:
+            conn.close()
+
+        extra_tools: list[dict[str, Any]] | None = None
+        extra_exec: Callable[[str, dict[str, Any]], str] | None = None
+        board_actions: list[dict[str, Any]] = []
+        conn2: sqlite3.Connection | None = None
+        try:
+            if use_board_tools:
+                extra_tools, extra_exec, board_actions = _build_agora_board_tools(
+                    db_path,
+                    session_id,
+                    agent_id,
+                    str(cluster_id) if cluster_id else None,
+                    is_df,
+                    expected_generation=exec_gen,
+                    expected_lease_id=lease_id,
+                    cancel_event=cancel_event,
+                    deadline_monotonic=deadline_monotonic,
+                )
+
+            delivered_seqs = [int(r["seq"]) for r in recent_posts]
+            adapter = self._adapters[pid]
+            try:
+                if pid == "opencodex":
+                    res = adapter.run_turn(
+                        model_id=model_id,
+                        system_prompt=system_prompt,
+                        user_prompt=full_user_prompt,
+                        effort=effort,
+                        permissions=perms,
+                        workspace_root=ws_root,
+                        session_handle=session_handle,
+                        config=cfg,
+                        receipts_dir=receipts_dir,
+                        extra_tools=extra_tools,
+                        extra_tool_executor=extra_exec,
+                        cancel_event=cancel_event,
+                        deadline_monotonic=deadline_monotonic,
+                    )
+                else:
+                    res = adapter.run_turn(
+                        model_id=model_id,
+                        system_prompt=system_prompt,
+                        user_prompt=full_user_prompt,
+                        effort=effort,
+                        permissions=perms,
+                        workspace_root=ws_root,
+                        session_handle=session_handle,
+                        config=cfg,
+                        receipts_dir=receipts_dir,
+                    )
+            except Exception as exc:
+                res = ProviderTurnResult(
+                    ok=False,
+                    provider_id=pid,
+                    requested_model=model_id,
+                    reported_model="",
+                    text="",
+                    error=f"{type(exc).__name__}: {redact_diagnostic_text(exc)}",
+                )
+
+            conn2 = connect_db(db_path)
+            with write_transaction(conn2):
+                now = utc_now()
+                if cancel_event is not None and cancel_event.is_set():
+                    if claimed:
+                        _release_agent_lease(conn2, agent_id, lease_id, now)
                     return {
                         "agent_id": agent_id,
                         "ok": False,
                         "provider_id": pid,
-                        "model_id": res.reported_model,
-                        "receipt_sha256": res.receipt_sha256,
-                        "tokens": total_tok,
-                        "elapsed_ms": res.elapsed_ms,
-                        "budget_exceeded": True,
+                        "cancelled": True,
                         "board_actions": board_actions,
-                        "error": msg,
+                        "error": "CANCELLED: autonomous runner stopped while turn was in flight.",
+                    }
+                s_chk = conn2.execute(
+                    "SELECT status, execution_generation FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                cur_gen = int(s_chk["execution_generation"] or 1) if s_chk and "execution_generation" in s_chk.keys() else -1
+                if not s_chk or cur_gen != exec_gen:
+                    if claimed:
+                        _release_agent_lease(conn2, agent_id, lease_id, now)
+                    return {
+                        "agent_id": agent_id,
+                        "ok": False,
+                        "provider_id": pid,
+                        "stale_generation": True,
+                        "board_actions": board_actions,
+                        "error": "STALE_GENERATION: session was stopped or reset while turn was in flight.",
                     }
 
-                post_seq: int | None = None
-                cleaned_text = (res.text or "").strip()
-                lower_clean = cleaned_text.lower()
-                _is_tool_artifact = (
-                    not cleaned_text
-                    or (lower_clean.startswith("[completed ") and "tool action" in lower_clean)
-                    or "<tool_call" in lower_clean
-                    or "<|tool_call" in lower_clean
-                    or (
-                        cleaned_text.startswith("{")
-                        and '"name"' in cleaned_text
-                        and ('"agora_' in cleaned_text or '"arguments"' in cleaned_text)
-                    )
+                cur_a = conn2.execute(
+                    "SELECT status, lease_id FROM agents WHERE agent_id = ? AND session_id = ?",
+                    (agent_id, session_id),
+                ).fetchone()
+                if not cur_a or str(cur_a["lease_id"] or "") != lease_id:
+                    return {
+                        "agent_id": agent_id,
+                        "ok": False,
+                        "provider_id": pid,
+                        "stale_lease": True,
+                        "board_actions": board_actions,
+                        "error": "STALE_LEASE: agent lease was superseded before turn finalization.",
+                    }
+
+                run_id = new_id("run")
+                safe_err = redact_diagnostic_text(res.error) if res.error else ""
+                conn2.execute(
+                    """
+                    INSERT INTO provider_runs
+                        (run_id, session_id, agent_id, provider_id, model_id, model_verified, status,
+                         receipt_sha256, receipt_path, input_tokens, output_tokens, elapsed_ms, error, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        session_id,
+                        agent_id,
+                        pid,
+                        res.reported_model or model_id,
+                        1 if res.model_verified else 0,
+                        "ok" if res.ok else "error",
+                        res.receipt_sha256,
+                        res.receipt_path,
+                        res.input_tokens,
+                        res.output_tokens,
+                        res.elapsed_ms,
+                        safe_err,
+                        now,
+                    ),
                 )
-                if not board_actions and auto_post and not _is_tool_artifact and next_status == "waiting":
-                    can_fallback = True
-                    if is_df:
-                        df_chk = conn2.execute(
-                            "SELECT terminal_status FROM dogfight_state WHERE session_id = ?", (session_id,)
-                        ).fetchone()
-                        if df_chk and str(df_chk["terminal_status"]) != "IN_PROGRESS":
-                            can_fallback = False
-                    if can_fallback:
-                        posted = post_message(
+                total_tok = res.input_tokens + res.output_tokens
+                if res.ok:
+                    cur_status = str(cur_a["status"])
+                    next_status = cur_status if cur_status in ("eliminated", "retired", "killed") else "waiting"
+                    cur_upd = conn2.execute(
+                        """
+                        UPDATE agents
+                        SET status = ?,
+                            lease_id = '',
+                            runtime_handle = ?,
+                            tokens_used = tokens_used + ?,
+                            last_read_seq = MAX(last_read_seq, ?),
+                            last_active_at = ?,
+                            updated_at = ?
+                        WHERE agent_id = ? AND session_id = ? AND lease_id = ?
+                        """,
+                        (next_status, res.session_handle, total_tok, max_seen_seq, now, now, agent_id, session_id, lease_id),
+                    )
+                    if cur_upd.rowcount != 1:
+                        return {
+                            "agent_id": agent_id,
+                            "ok": False,
+                            "provider_id": pid,
+                            "stale_lease": True,
+                            "board_actions": board_actions,
+                            "error": "STALE_LEASE: conditional agent update failed.",
+                        }
+                    if delivered_seqs:
+                        mark_mentions_acknowledged(conn2, session_id, agent_id, post_seqs=delivered_seqs, advance_last_read=True)
+                    conn2.execute(
+                        "UPDATE sessions SET tokens_used = tokens_used + ?, updated_at = ? WHERE session_id = ?",
+                        (total_tok, now, session_id),
+                    )
+                    if cluster_id:
+                        conn2.execute(
+                            "UPDATE clusters SET tokens_used = tokens_used + ?, updated_at = ? WHERE cluster_id = ?",
+                            (total_tok, now, cluster_id),
+                        )
+
+                    post_budget_hit = _check_token_budget(conn2, session_id, cluster_id, pid, cfg)
+                    if post_budget_hit is not None:
+                        scope, used, budget = post_budget_hit
+                        msg = f"BUDGET_EXCEEDED: {scope} token budget reached ({used}/{budget})"
+                        append_event(
                             conn2,
-                            session_id=session_id,
-                            channel=channel,
-                            author_agent_id=agent_id,
-                            author_kind="agent",
-                            body=cleaned_text,
-                            post_type="message",
-                            metadata={
+                            session_id,
+                            "budget_exceeded",
+                            {
+                                "phase": "post_dispatch",
+                                "scope": scope,
+                                "used": used,
+                                "budget": budget,
+                                "agent_id": agent_id,
+                                "cluster_id": cluster_id,
                                 "provider_id": pid,
-                                "model_id": res.reported_model,
-                                "model_verified": res.model_verified,
-                                "receipt_sha256": res.receipt_sha256,
                                 "run_id": run_id,
                             },
                         )
-                        post_seq = int(posted["seq"])
-                elif board_actions:
-                    for act in reversed(board_actions):
-                        if act.get("seq") is not None:
-                            post_seq = int(act["seq"])
-                            break
+                        return {
+                            "agent_id": agent_id,
+                            "ok": False,
+                            "provider_id": pid,
+                            "model_id": res.reported_model,
+                            "receipt_sha256": res.receipt_sha256,
+                            "tokens": total_tok,
+                            "elapsed_ms": res.elapsed_ms,
+                            "budget_exceeded": True,
+                            "board_actions": board_actions,
+                            "error": msg,
+                        }
 
+                    post_seq: int | None = None
+                    cleaned_text = (res.text or "").strip()
+                    if (
+                        not use_board_tools
+                        and not board_actions
+                        and auto_post
+                        and not _is_tool_artifact_text(cleaned_text)
+                        and next_status == "waiting"
+                    ):
+                        can_fallback = str(s_chk["status"] or "") not in ("closed", "archived", "paused")
+                        if can_fallback and is_df:
+                            df_chk = conn2.execute(
+                                "SELECT terminal_status FROM dogfight_state WHERE session_id = ?", (session_id,)
+                            ).fetchone()
+                            if df_chk and str(df_chk["terminal_status"]) != "IN_PROGRESS":
+                                can_fallback = False
+                        if can_fallback:
+                            posted = post_message(
+                                conn2,
+                                session_id=session_id,
+                                channel=channel,
+                                author_agent_id=agent_id,
+                                author_kind="agent",
+                                body=cleaned_text,
+                                post_type="message",
+                                metadata={
+                                    "provider_id": pid,
+                                    "model_id": res.reported_model,
+                                    "model_verified": res.model_verified,
+                                    "receipt_sha256": res.receipt_sha256,
+                                    "run_id": run_id,
+                                },
+                            )
+                            post_seq = int(posted["seq"])
+                    elif board_actions:
+                        for act in reversed(board_actions):
+                            if act.get("seq") is not None:
+                                post_seq = int(act["seq"])
+                                break
+
+                    return {
+                        "agent_id": agent_id,
+                        "ok": True,
+                        "provider_id": pid,
+                        "model_id": res.reported_model,
+                        "model_verified": res.model_verified,
+                        "post_seq": post_seq,
+                        "board_actions": board_actions,
+                        "receipt_sha256": res.receipt_sha256,
+                        "tokens": total_tok,
+                        "elapsed_ms": res.elapsed_ms,
+                    }
+
+                _release_agent_lease(conn2, agent_id, lease_id, now)
                 return {
                     "agent_id": agent_id,
-                    "ok": True,
+                    "ok": False,
                     "provider_id": pid,
-                    "model_id": res.reported_model,
-                    "model_verified": res.model_verified,
-                    "post_seq": post_seq,
                     "board_actions": board_actions,
-                    "receipt_sha256": res.receipt_sha256,
-                    "tokens": total_tok,
-                    "elapsed_ms": res.elapsed_ms,
+                    "error": safe_err,
                 }
-
-            cur_a = conn2.execute("SELECT status FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
-            if cur_a and str(cur_a["status"]) == "working":
-                conn2.execute(
-                    "UPDATE agents SET status = 'idle', updated_at = ? WHERE agent_id = ?",
-                    (now, agent_id),
-                )
+        except Exception as exc:
+            if claimed:
+                try:
+                    conn_clean = connect_db(db_path)
+                    try:
+                        with write_transaction(conn_clean):
+                            _release_agent_lease(conn_clean, agent_id, lease_id, utc_now())
+                    finally:
+                        conn_clean.close()
+                except Exception as clean_exc:
+                    print(
+                        f"[agora] lease cleanup failed for {agent_id}/{lease_id}: {clean_exc}",
+                        file=sys.stderr,
+                    )
             return {
                 "agent_id": agent_id,
                 "ok": False,
                 "provider_id": pid,
                 "board_actions": board_actions,
-                "error": res.error,
+                "error": f"{type(exc).__name__}: {redact_diagnostic_text(exc)}",
             }
         finally:
-            conn2.close()
+            if conn2 is not None:
+                conn2.close()
 
     def dispatch_external_agents(
         self,
@@ -947,7 +1303,7 @@ class ProviderRegistry:
         auto_post: bool = True,
         enable_board_tools: bool = True,
     ) -> list[dict[str, Any]]:
-        """Execute external provider workers in bounded parallel with native board tools and No Silent Fallback."""
+        """Execute unique external provider workers in bounded parallel with atomic claims and isolated errors."""
         session = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         if not session:
             raise ValueError(f"Session not found: {session_id}")
@@ -957,8 +1313,16 @@ class ProviderRegistry:
         if db_file is None or not db_file.is_file():
             raise ValueError("Cannot resolve SQLite db_path for parallel dispatch.")
 
-        eligible_pids: list[str] = []
+        unique_ids: list[str] = []
+        seen_ids: set[str] = set()
         for aid in agent_ids:
+            s = str(aid)
+            if s and s not in seen_ids:
+                seen_ids.add(s)
+                unique_ids.append(s)
+
+        eligible_pids: list[str] = []
+        for aid in unique_ids:
             arow = conn.execute(
                 "SELECT provider_id, status FROM agents WHERE agent_id = ? AND session_id = ?",
                 (aid, session_id),
@@ -972,11 +1336,11 @@ class ProviderRegistry:
                 eligible_pids.append(str(arow["provider_id"]))
         probed_map = self._probe_provider_ids_parallel(conn, eligible_pids) if eligible_pids else {}
 
-        max_workers = max(1, min(len(agent_ids) or 1, int(session["max_concurrent_active"] or 4)))
+        max_workers = max(1, min(len(unique_ids) or 1, int(session["max_concurrent_active"] or 4)))
         results: list[dict[str, Any]] = []
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = {}
-            for aid in agent_ids:
+            for aid in unique_ids:
                 arow = conn.execute(
                     "SELECT provider_id FROM agents WHERE agent_id = ? AND session_id = ?",
                     (aid, session_id),
@@ -997,7 +1361,13 @@ class ProviderRegistry:
                     )
                 ] = aid
             for fut in as_completed(futs):
-                results.append(fut.result())
+                aid = futs[fut]
+                try:
+                    results.append(fut.result())
+                except Exception as exc:
+                    results.append(
+                        {"agent_id": aid, "ok": False, "error": f"{type(exc).__name__}: {redact_diagnostic_text(exc)}"}
+                    )
         return results
 
 
@@ -1040,47 +1410,107 @@ class AutonomousSessionRunner:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self.running = False
+        self.stopping = False
         self.stopped_reason = ""
         self.turns_completed = 0
         self.turns_failed = 0
         self.in_flight_ids: list[str] = []
+        self._in_flight_futures: dict[str, Future[dict[str, Any]]] = {}
         self.started_at = 0.0
+        self.last_progress_at = 0.0
+        self.last_error = ""
+        self.agent_errors: dict[str, str] = {}
+        self.disabled_agents: dict[str, str] = {}
+        self.retry_after_sec: dict[str, float] = {}
+        self._expected_generation: int | None = None
+        self._starting = False
 
     def start(self) -> None:
         with self._lock:
-            if self.running:
+            if self.running or self._starting:
                 return
-            self._stop_event.clear()
-            self.running = True
-            self.stopped_reason = ""
-            self.started_at = time.monotonic()
-            self._thread = threading.Thread(
-                target=self._loop,
-                name=f"agora-auto-{self.session_id}",
-                daemon=True,
-            )
-            self._thread.start()
+            self._starting = True
+            try:
+                self._stop_event.clear()
+                self.running = True
+                self.stopping = False
+                self.stopped_reason = ""
+                self.last_error = ""
+                self.agent_errors.clear()
+                self.disabled_agents.clear()
+                self.retry_after_sec.clear()
+                self.started_at = time.monotonic()
+                self.last_progress_at = self.started_at
+                self._thread = threading.Thread(
+                    target=self._loop,
+                    name=f"agora-auto-{self.session_id}",
+                    daemon=True,
+                )
+                self._thread.start()
+            except Exception:
+                self.running = False
+                self.stopping = False
+                raise
+            finally:
+                self._starting = False
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            self.stopping = True
+            t = self._thread
         self._stop_event.set()
-        t = self._thread
         if t and t.is_alive() and threading.current_thread() is not t:
-            t.join(timeout=5.0)
+            t.join(timeout=timeout)
+        with self._lock:
+            alive = [aid for aid, f in self._in_flight_futures.items() if not f.done()]
+            t_alive = self._thread is not None and self._thread.is_alive()
+            self.in_flight_ids = sorted(alive)
+            if not alive and not t_alive:
+                self.running = False
+                self.stopping = False
+
+    def is_drained(self) -> bool:
+        with self._lock:
+            alive = any(not f.done() for f in self._in_flight_futures.values())
+            t_alive = self._thread is not None and self._thread.is_alive()
+            return not self._starting and not self.running and not alive and not t_alive
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            elapsed = round(time.monotonic() - self.started_at, 1) if self.started_at else 0.0
+            now_m = time.monotonic()
+            t_alive = self._thread is not None and self._thread.is_alive()
+            alive_ids = sorted(aid for aid, f in self._in_flight_futures.items() if not f.done())
+            if alive_ids != self.in_flight_ids:
+                self.in_flight_ids = alive_ids
+            if not alive_ids and not t_alive and not self._starting:
+                self.running = False
+                self.stopping = False
+            is_stopping = bool((self.stopping and (t_alive or bool(alive_ids))) or (not self.running and bool(alive_ids)))
+            elapsed = round(now_m - self.started_at, 1) if self.started_at else 0.0
+            idle_sec = round(now_m - self.last_progress_at, 1) if self.last_progress_at else 0.0
+            retry_map = {
+                aid: round(max(0.0, ts - now_m), 1)
+                for aid, ts in self.retry_after_sec.items()
+                if ts > now_m
+            }
             return {
                 "session_id": self.session_id,
                 "running": self.running,
+                "stopping": is_stopping,
+                "workers_alive": len(alive_ids),
                 "stopped_reason": self.stopped_reason,
                 "turns_completed": self.turns_completed,
                 "turns_failed": self.turns_failed,
-                "in_flight": list(self.in_flight_ids),
+                "in_flight": list(alive_ids),
                 "max_concurrent": self.max_concurrent,
                 "max_total_turns": self.max_total_turns,
                 "max_runtime_sec": self.max_runtime_sec,
                 "elapsed_sec": elapsed,
+                "idle_sec": idle_sec,
+                "last_error": self.last_error,
+                "agent_errors": dict(self.agent_errors),
+                "disabled_agents": dict(self.disabled_agents),
+                "retry_after_sec": retry_map,
             }
 
     def _emit(self, payload: dict[str, Any]) -> None:
@@ -1096,53 +1526,90 @@ class AutonomousSessionRunner:
 
         in_flight: dict[str, Future[dict[str, Any]]] = {}
         last_activity_ts = time.monotonic()
-        last_failed_ts: dict[str, float] = {}
+        retry_deadlines: dict[str, float] = {}
         fail_counts: dict[str, int] = {}
+        disabled: dict[str, str] = {}
         probed_cache: dict[str, dict[str, Any]] = {}
         probed_at = 0.0
+        deadline_m: float | None = (
+            self.started_at + self.max_runtime_sec if self.max_runtime_sec is not None else None
+        )
 
         def _retry_ready(aid: str, now_m: float) -> bool:
-            fc = fail_counts.get(aid, 0)
-            if fc <= 0:
-                return True
-            backoff = min(60.0, 10.0 * (2 ** min(fc - 1, 3)))
-            return (now_m - last_failed_ts.get(aid, 0.0)) >= backoff
+            if aid in disabled:
+                return False
+            dl = retry_deadlines.get(aid, 0.0)
+            return now_m >= dl
 
         pool = ThreadPoolExecutor(max_workers=self.max_concurrent)
         try:
             while not self._stop_event.is_set():
                 done_ids = [aid for aid, fut in in_flight.items() if fut.done()]
+                budget_stop = False
                 for aid in done_ids:
                     fut = in_flight.pop(aid)
                     try:
                         res = fut.result()
                     except Exception as exc:
-                        res = {"agent_id": aid, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                    last_activity_ts = time.monotonic()
+                        res = {"agent_id": aid, "ok": False, "error": f"{type(exc).__name__}: {redact_diagnostic_text(exc)}"}
+                    now_done = time.monotonic()
+                    last_activity_ts = now_done
                     if res.get("ok"):
                         fail_counts.pop(aid, None)
-                        last_failed_ts.pop(aid, None)
+                        retry_deadlines.pop(aid, None)
                         with self._lock:
                             self.turns_completed += 1
+                            self.last_progress_at = now_done
+                            self.agent_errors.pop(aid, None)
+                            self.retry_after_sec.pop(aid, None)
                     else:
-                        fail_counts[aid] = fail_counts.get(aid, 0) + 1
-                        last_failed_ts[aid] = time.monotonic()
+                        err_txt = redact_diagnostic_text(res.get("error") or "unknown error")
                         with self._lock:
                             self.turns_failed += 1
+                            self.last_error = err_txt
+                            self.agent_errors[aid] = err_txt
+                        if res.get("budget_exceeded"):
+                            self.stopped_reason = "BUDGET_EXCEEDED"
+                            budget_stop = True
+                        elif _is_fatal_dispatch_error(res):
+                            disabled[aid] = err_txt
+                            with self._lock:
+                                self.disabled_agents[aid] = err_txt
+                        elif not res.get("busy"):
+                            fc = fail_counts.get(aid, 0) + 1
+                            fail_counts[aid] = fc
+                            backoff = min(60.0, 10.0 * (2 ** min(fc - 1, 3)))
+                            dl = now_done + backoff
+                            retry_deadlines[aid] = dl
+                            with self._lock:
+                                self.retry_after_sec[aid] = dl
                     self._emit({"event": "turn_done", **res})
 
                 with self._lock:
+                    self._in_flight_futures = dict(in_flight)
                     self.in_flight_ids = sorted(in_flight.keys())
+
+                if budget_stop:
+                    break
 
                 conn = connect_db(self.db_path)
                 try:
-                    srow = conn.execute("SELECT status FROM sessions WHERE session_id = ?", (self.session_id,)).fetchone()
+                    srow = conn.execute(
+                        "SELECT status, execution_generation FROM sessions WHERE session_id = ?",
+                        (self.session_id,),
+                    ).fetchone()
                     if not srow:
                         self.stopped_reason = "SESSION_NOT_FOUND"
                         break
                     s_status = str(srow["status"] or "")
                     if s_status in ("closed", "paused", "archived"):
                         self.stopped_reason = f"SESSION_{s_status.upper()}"
+                        break
+                    cur_gen = int(srow["execution_generation"] or 1) if "execution_generation" in srow.keys() else 1
+                    if self._expected_generation is None:
+                        self._expected_generation = cur_gen
+                    elif cur_gen != self._expected_generation:
+                        self.stopped_reason = "SESSION_RESET"
                         break
                     is_df = is_dogfight_session(conn, self.session_id)
                     if is_df:
@@ -1153,10 +1620,10 @@ class AutonomousSessionRunner:
                         if term != "IN_PROGRESS":
                             self.stopped_reason = term
                             break
-                    if self.max_total_turns is not None and self.turns_completed >= self.max_total_turns:
+                    if self.max_total_turns is not None and (self.turns_completed + self.turns_failed) >= self.max_total_turns:
                         self.stopped_reason = "MAX_TOTAL_TURNS"
                         break
-                    if self.max_runtime_sec is not None and (time.monotonic() - self.started_at) >= self.max_runtime_sec:
+                    if deadline_m is not None and time.monotonic() >= deadline_m:
                         self.stopped_reason = "MAX_RUNTIME_SEC"
                         break
 
@@ -1172,11 +1639,20 @@ class AutonomousSessionRunner:
                         if ext_pids:
                             probed_cache = self.registry._probe_provider_ids_parallel(conn, ext_pids)
                         probed_at = time.monotonic()
+                        if self._stop_event.is_set():
+                            break
+                        if deadline_m is not None and time.monotonic() >= deadline_m:
+                            self.stopped_reason = "MAX_RUNTIME_SEC"
+                            break
 
                     plan = compute_wakeup_plan(conn, self.session_id)
                     ext_w = plan.get("external_wakeups") or []
                     agy_w = plan.get("agy_native_wakeups") or []
-                    free_slots = max(0, self.max_concurrent - len(in_flight))
+                    plan_slots = int(plan.get("available_slots") or 0)
+                    free_slots = min(max(0, self.max_concurrent - len(in_flight)), max(0, plan_slots))
+                    if self.max_total_turns is not None:
+                        rem_turns = self.max_total_turns - (self.turns_completed + self.turns_failed + len(in_flight))
+                        free_slots = min(free_slots, max(0, rem_turns))
                     now_m = time.monotonic()
 
                     submitted: list[str] = []
@@ -1187,6 +1663,14 @@ class AutonomousSessionRunner:
                         if aid in in_flight or not _retry_ready(aid, now_m):
                             continue
                         pid = str(item.get("provider_id") or "")
+                        if pid != "opencodex":
+                            reason = f"NATIVE_BOARD_TOOLS_UNSUPPORTED: provider '{pid}' lacks native board tools for autonomous dispatch."
+                            disabled[aid] = reason
+                            with self._lock:
+                                self.disabled_agents[aid] = reason
+                                self.agent_errors[aid] = reason
+                                self.last_error = reason
+                            continue
                         in_flight[aid] = pool.submit(
                             self.registry.dispatch_one_external_agent,
                             self.db_path,
@@ -1197,6 +1681,10 @@ class AutonomousSessionRunner:
                             auto_post=True,
                             enable_board_tools=True,
                             preprobed=probed_cache.get(pid),
+                            expected_generation=self._expected_generation,
+                            cancel_event=self._stop_event,
+                            deadline_monotonic=deadline_m,
+                            require_board_tools=True,
                         )
                         submitted.append(aid)
                         free_slots -= 1
@@ -1209,7 +1697,7 @@ class AutonomousSessionRunner:
                         and (now_m - last_activity_ts) >= self.idle_nudge_sec
                         and free_slots > 0
                     ):
-                        cand = conn.execute(
+                        cands = conn.execute(
                             """
                             SELECT a.agent_id, a.provider_id
                             FROM agents a
@@ -1220,13 +1708,22 @@ class AutonomousSessionRunner:
                               AND a.status IN ('idle','waiting')
                               AND (? = 0 OR f.combat_status = 'active')
                             ORDER BY a.last_active_at ASC, a.last_woken_at ASC, a.agent_id ASC
-                            LIMIT 1
                             """,
                             (self.session_id, 1 if is_df else 0),
-                        ).fetchone()
-                        if cand and _retry_ready(str(cand["agent_id"]), now_m):
+                        ).fetchall()
+                        for cand in cands:
                             aid = str(cand["agent_id"])
                             pid = str(cand["provider_id"])
+                            if pid != "opencodex":
+                                if aid not in disabled:
+                                    reason = f"NATIVE_BOARD_TOOLS_UNSUPPORTED: provider '{pid}' lacks native board tools for autonomous dispatch."
+                                    disabled[aid] = reason
+                                    with self._lock:
+                                        self.disabled_agents[aid] = reason
+                                        self.agent_errors[aid] = reason
+                                continue
+                            if not _retry_ready(aid, now_m):
+                                continue
                             in_flight[aid] = pool.submit(
                                 self.registry.dispatch_one_external_agent,
                                 self.db_path,
@@ -1237,21 +1734,49 @@ class AutonomousSessionRunner:
                                 auto_post=True,
                                 enable_board_tools=True,
                                 preprobed=probed_cache.get(pid),
+                                expected_generation=self._expected_generation,
+                                cancel_event=self._stop_event,
+                                deadline_monotonic=deadline_m,
+                                require_board_tools=True,
                             )
                             submitted.append(aid)
                             last_activity_ts = now_m
+                            break
 
                     if submitted:
                         last_activity_ts = time.monotonic()
                         with self._lock:
+                            self._in_flight_futures = dict(in_flight)
                             self.in_flight_ids = sorted(in_flight.keys())
                         self._emit({"event": "dispatched", "agent_ids": submitted})
+                    elif not in_flight and not agy_w:
+                        active_ext = [
+                            str(r["agent_id"])
+                            for r in conn.execute(
+                                """
+                                SELECT a.agent_id
+                                FROM agents a
+                                LEFT JOIN dogfight_fighters f
+                                  ON f.session_id = a.session_id AND f.agent_id = a.agent_id
+                                WHERE a.session_id = ?
+                                  AND a.provider_id != 'agy-native'
+                                  AND a.status IN ('idle','waiting')
+                                  AND (? = 0 OR f.combat_status = 'active')
+                                """,
+                                (self.session_id, 1 if is_df else 0),
+                            ).fetchall()
+                        ]
+                        if active_ext and all(aid in disabled for aid in active_ext):
+                            self.stopped_reason = "ALL_EXTERNAL_AGENTS_DISABLED"
+                            break
                 finally:
                     conn.close()
 
                 self._stop_event.wait(self.poll_interval_sec)
         except Exception as exc:
-            self.stopped_reason = f"ERROR: {type(exc).__name__}: {exc}"
+            self.stopped_reason = f"ERROR: {type(exc).__name__}: {redact_diagnostic_text(exc)}"
+            with self._lock:
+                self.last_error = self.stopped_reason
             self._emit({"event": "error", "error": self.stopped_reason})
         finally:
             if not self.stopped_reason and self._stop_event.is_set():
@@ -1261,6 +1786,9 @@ class AutonomousSessionRunner:
                     fut.cancel()
             pool.shutdown(wait=False, cancel_futures=True)
             with self._lock:
-                self.in_flight_ids = []
+                self._in_flight_futures = dict(in_flight)
+                alive = sorted(aid for aid, f in in_flight.items() if not f.done())
+                self.in_flight_ids = alive
+                self.stopping = bool(alive)
                 self.running = False
-            self._emit({"event": "stopped", "reason": self.stopped_reason})
+            self._emit({"event": "stopped", "reason": self.stopped_reason, "workers_alive": len(alive)})

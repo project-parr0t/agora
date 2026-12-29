@@ -786,8 +786,30 @@ def mark_mentions_acknowledged(
     session_id: str,
     agent_id: str,
     up_to_seq: int | None = None,
+    *,
+    post_seqs: list[int] | None = None,
+    advance_last_read: bool = True,
 ) -> int:
     now = utc_now()
+    if post_seqs is not None:
+        uniq = sorted({int(s) for s in post_seqs if s is not None})
+        if not uniq:
+            return 0
+        placeholders = ",".join("?" for _ in uniq)
+        cur = conn.execute(
+            f"""
+            UPDATE mentions SET status = 'read', acknowledged_at = ?
+            WHERE session_id = ? AND target_agent_id = ? AND status = 'unread' AND post_seq IN ({placeholders})
+            """,
+            (now, session_id, agent_id, *uniq),
+        )
+        if advance_last_read:
+            # Only advance last_read_seq when explicitly requested (e.g., unfiltered delivery).
+            conn.execute(
+                "UPDATE agents SET last_read_seq = MAX(last_read_seq, ?), updated_at = ? WHERE agent_id = ?",
+                (max(uniq), now, agent_id),
+            )
+        return int(cur.rowcount)
     if up_to_seq is not None:
         cur = conn.execute(
             """
@@ -796,10 +818,11 @@ def mark_mentions_acknowledged(
             """,
             (now, session_id, agent_id, up_to_seq),
         )
-        conn.execute(
-            "UPDATE agents SET last_read_seq = MAX(last_read_seq, ?), updated_at = ? WHERE agent_id = ?",
-            (up_to_seq, now, agent_id),
-        )
+        if advance_last_read:
+            conn.execute(
+                "UPDATE agents SET last_read_seq = MAX(last_read_seq, ?), updated_at = ? WHERE agent_id = ?",
+                (up_to_seq, now, agent_id),
+            )
     else:
         cur = conn.execute(
             """
