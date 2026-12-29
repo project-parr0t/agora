@@ -1,0 +1,6 @@
+{
+  "name": "agora_board",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Agora Hive & Swarm board sidecar"
+}

@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 from typing import Any
@@ -19,7 +20,16 @@ DEFAULT_OPENCODEX_BASE = "http://127.0.0.1:10100"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_TOOL_TURNS = 8
 MAX_FILE_BYTES = 32_000
-BLOCKED_TARGET_MARKERS = ("agora.sqlite3", "enforcer_state.sqlite3", "enforce_agora.py", "hive_reset_grants")
+MAX_SHELL_OUTPUT_CHARS = 16_000
+DEFAULT_SHELL_TIMEOUT_SEC = 30.0
+MAX_SHELL_TIMEOUT_SEC = 120.0
+BLOCKED_TARGET_MARKERS = (
+    "agora.sqlite3",
+    "enforcer_state.sqlite3",
+    "enforce_agora.py",
+    "backups/",
+    "hive_reset_grants",
+)
 
 
 def _resolve_base_url(config: dict[str, Any]) -> str:
@@ -117,6 +127,11 @@ def _is_blocked_path(path: Path) -> bool:
     return any(marker in norm for marker in BLOCKED_TARGET_MARKERS)
 
 
+def _is_blocked_command(command: str) -> bool:
+    norm = command.replace("\\", "/").lower()
+    return any(marker in norm for marker in BLOCKED_TARGET_MARKERS)
+
+
 def _execute_local_tool(name: str, args: dict[str, Any], root: Path, permissions: dict[str, Any]) -> str:
     if name == "read_file":
         if not permissions.get("workspace_read", True):
@@ -138,6 +153,46 @@ def _execute_local_tool(name: str, args: dict[str, Any], root: Path, permissions
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return f"OK: wrote {len(content)} chars to {target}"
+    if name == "run_shell":
+        if not permissions.get("shell_exec", False):
+            return "ERROR: shell_exec permission revoked."
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return "ERROR: empty shell command."
+        if _is_blocked_command(command):
+            return "ERROR: blocked immutable Agora safety target."
+        raw_timeout = args.get("timeout_sec")
+        try:
+            cmd_timeout = float(raw_timeout) if raw_timeout is not None else DEFAULT_SHELL_TIMEOUT_SEC
+        except (TypeError, ValueError):
+            cmd_timeout = DEFAULT_SHELL_TIMEOUT_SEC
+        cmd_timeout = max(1.0, min(MAX_SHELL_TIMEOUT_SEC, cmd_timeout))
+        cwd = str(root) if root.is_dir() else None
+        try:
+            proc = subprocess.run(
+                command,
+                shell=True,
+                cwd=cwd,
+                capture_output=True,
+                timeout=cmd_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return f"ERROR: shell command timed out after {cmd_timeout}s."
+        except OSError as exc:
+            return f"ERROR: shell command failed: {type(exc).__name__}: {exc}"
+        stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
+        stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
+        if len(stdout) > MAX_SHELL_OUTPUT_CHARS:
+            stdout = stdout[:MAX_SHELL_OUTPUT_CHARS] + "\n...[stdout truncated]..."
+        if len(stderr) > MAX_SHELL_OUTPUT_CHARS:
+            stderr = stderr[:MAX_SHELL_OUTPUT_CHARS] + "\n...[stderr truncated]..."
+        parts = [f"exit_code={proc.returncode}"]
+        if stdout:
+            parts.append(f"stdout:\n{stdout}")
+        if stderr:
+            parts.append(f"stderr:\n{stderr}")
+        return "\n".join(parts)
     return f"ERROR: unsupported tool {name}"
 
 
@@ -269,6 +324,50 @@ class OpenCodexAdapter(ProviderAdapter):
         use_responses = api_mode in ("auto", "responses")
         cache_key = session_handle or f"agora-{model_id}"
 
+        tools_spec: list[dict[str, Any]] = []
+        if permissions.get("workspace_read", True):
+            tools_spec.append(
+                {
+                    "type": "function",
+                    "name": "read_file",
+                    "description": "Read a workspace text file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                }
+            )
+        if permissions.get("workspace_write", True):
+            tools_spec.append(
+                {
+                    "type": "function",
+                    "name": "write_file",
+                    "description": "Write content to a workspace file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                        "required": ["path", "content"],
+                    },
+                }
+            )
+        if permissions.get("shell_exec", False):
+            tools_spec.append(
+                {
+                    "type": "function",
+                    "name": "run_shell",
+                    "description": "Execute a guarded shell command in the workspace.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "timeout_sec": {"type": "number"},
+                        },
+                        "required": ["command"],
+                    },
+                }
+            )
+
         def _call_responses() -> tuple[int, dict[str, Any]]:
             payload: dict[str, Any] = {
                 "model": model_id,
@@ -279,36 +378,8 @@ class OpenCodexAdapter(ProviderAdapter):
             }
             if effort:
                 payload["reasoning"] = {"effort": effort}
-            if permissions.get("workspace_read") or permissions.get("workspace_write"):
-                tools: list[dict[str, Any]] = []
-                if permissions.get("workspace_read", True):
-                    tools.append(
-                        {
-                            "type": "function",
-                            "name": "read_file",
-                            "description": "Read a workspace text file.",
-                            "parameters": {
-                                "type": "object",
-                                "properties": {"path": {"type": "string"}},
-                                "required": ["path"],
-                            },
-                        }
-                    )
-                if permissions.get("workspace_write", True):
-                    tools.append(
-                        {
-                            "type": "function",
-                            "name": "write_file",
-                            "description": "Write content to a workspace file.",
-                            "parameters": {
-                                "type": "object",
-                                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-                                "required": ["path", "content"],
-                            },
-                        }
-                    )
-                if tools:
-                    payload["tools"] = tools
+            if tools_spec:
+                payload["tools"] = tools_spec
             return _http_json("POST", f"{base}/v1/responses", body=payload, timeout=timeout)
 
         def _call_chat() -> tuple[int, dict[str, Any]]:
@@ -374,6 +445,8 @@ class OpenCodexAdapter(ProviderAdapter):
                             "prompt_cache_key": cache_key,
                             "stream": False,
                         }
+                        if tools_spec:
+                            follow_payload["tools"] = tools_spec
                         sc2, cur_data = _http_json("POST", f"{base}/v1/responses", body=follow_payload, timeout=timeout)
                         if sc2 != 200:
                             break

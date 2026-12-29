@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import threading
@@ -57,11 +58,13 @@ from server.prompt_compiler import compile_agent_prompt  # noqa: E402
 from server.providers.base import ProviderUnavailableError  # noqa: E402
 from server.providers.registry import ProviderRegistry  # noqa: E402
 from server.topology import (  # noqa: E402
+    can_agent_view_channel,
     compute_wakeup_plan,
     mark_mentions_acknowledged,
     post_message,
     verify_nway_panel,
 )
+from server.worktree import create_cluster_worktree, is_strictly_inside  # noqa: E402
 
 APP_URI = "ui://agora/app.html"
 PROTOCOL_VERSION = "2024-11-05"
@@ -115,19 +118,109 @@ class AgoraService:
         return connect_db(self.db_path)
 
     def _default_conversation_id(self, explicit: str = "") -> str:
-        return (explicit or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "default").strip()
+        val = (explicit or "").strip()
+        if val:
+            return val
+        env_val = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        if env_val:
+            return env_val
+        conn = self._conn()
+        try:
+            meta_val = get_hive_meta(conn, "active_conversation_id", "").strip()
+            if meta_val:
+                return meta_val
+        finally:
+            conn.close()
+        return "default"
 
     def read_app_html(self) -> str:
         env_html = os.environ.get("AGORA_APP_HTML", "").strip()
-        html_path = Path(env_html) if env_html else (_PLUGIN_ROOT / "ui" / "dist" / "app.html")
-        if html_path.is_file():
-            return html_path.read_text(encoding="utf-8")
-        return (
-            "<!doctype html><html><body style='font-family:system-ui;padding:24px'>"
-            "<h2>Agora UI bundle not built</h2>"
-            "<p>Run <code>npm --prefix ui install &amp;&amp; npm --prefix ui run build</code>.</p>"
-            "</body></html>"
+        html_path = (
+            Path(env_html).resolve()
+            if env_html
+            else (_PLUGIN_ROOT / "sidecars" / "agora_board" / "index.html").resolve()
         )
+        if not html_path.is_file():
+            return (
+                "<!doctype html><html><body style='font-family:system-ui;padding:24px'>"
+                "<h2>Agora UI source missing</h2>"
+                "<p>Expected <code>sidecars/agora_board/index.html</code>.</p>"
+                "</body></html>"
+            )
+
+        base_dir = html_path.parent.resolve()
+        html = html_path.read_text(encoding="utf-8")
+
+        def _is_external(href: str) -> bool:
+            low = href.strip().lower()
+            return low.startswith(("http://", "https://", "//", "data:"))
+
+        def _resolve_asset(href: str) -> Path | None:
+            rel = href.strip().split("?", 1)[0].split("#", 1)[0].lstrip("/")
+            if not rel:
+                return None
+            cand = (base_dir / rel).resolve()
+            if not is_strictly_inside(cand, base_dir) or not cand.is_file():
+                return None
+            return cand
+
+        # Strip /preload.js script tags and Google Fonts <link> tags for strict CSP default-src 'none'.
+        html = re.sub(
+            r"""<script\b[^>]*\bsrc=["'][^"']*preload\.js(?:\?[^"']*)?["'][^>]*>\s*</script\s*>""",
+            "",
+            html,
+            flags=re.IGNORECASE,
+        )
+        html = re.sub(
+            r"""<link\b[^>]*\bhref=["']https?://fonts\.(?:googleapis|gstatic)\.com[^"']*["'][^>]*>""",
+            "",
+            html,
+            flags=re.IGNORECASE,
+        )
+
+        # Inline local stylesheet links (styles.css, hive.css, etc.).
+        def _inline_css(match: re.Match[str]) -> str:
+            tag = match.group(0)
+            if not re.search(r"""\brel=["']stylesheet["']""", tag, flags=re.IGNORECASE):
+                return tag
+            hm = re.search(r"""\bhref=["']([^"']+)["']""", tag, flags=re.IGNORECASE)
+            if not hm:
+                return tag
+            href = hm.group(1)
+            if _is_external(href):
+                return ""
+            asset = _resolve_asset(href)
+            if asset is None:
+                return ""
+            css_text = asset.read_text(encoding="utf-8")
+            css_text = re.sub(r"</style", r"<\\/style", css_text, flags=re.IGNORECASE)
+            return f"<style>\n{css_text}\n</style>"
+
+        html = re.sub(r"<link\b[^>]*>", _inline_css, html, flags=re.IGNORECASE)
+
+        # Inline local script tags (mcp_bridge.js, hive.js, app.js, etc.).
+        def _inline_js(match: re.Match[str]) -> str:
+            tag = match.group(0)
+            sm = re.search(r"""\bsrc=["']([^"']+)["']""", tag, flags=re.IGNORECASE)
+            if not sm:
+                return tag
+            src = sm.group(1)
+            if _is_external(src):
+                return ""
+            asset = _resolve_asset(src)
+            if asset is None:
+                return ""
+            js_text = asset.read_text(encoding="utf-8")
+            js_text = re.sub(r"</script", r"<\\/script", js_text, flags=re.IGNORECASE)
+            return f"<script>\n{js_text}\n</script>"
+
+        html = re.sub(
+            r"""<script\b[^>]*\bsrc=["'][^"']+["'][^>]*>\s*</script\s*>""",
+            _inline_js,
+            html,
+            flags=re.IGNORECASE,
+        )
+        return html
 
     def build_hive_snapshot(
         self,
@@ -426,6 +519,7 @@ class AgoraService:
                         "posture_mode": {"type": "string", "enum": ["isolated", "collaborative", "adversarial"]},
                         "dispatch_policy": {"type": "string", "enum": ["lead_only", "all_leads", "all_active"]},
                         "workspace_policy": {"type": "string", "enum": ["inherit", "share", "worktree"]},
+                        "workspace_root": {"type": "string"},
                         "workspace_path": {"type": "string"},
                         "max_integrity_hp": {"type": "integer"},
                         "token_budget": {"type": "integer"},
@@ -548,6 +642,7 @@ class AgoraService:
                         "channel": {"type": "string"},
                         "since_seq": {"type": "integer", "default": 0},
                         "limit": {"type": "integer", "default": 50},
+                        "viewer_agent_id": {"type": "string"},
                         "ack_agent_id": {"type": "string"},
                     },
                     ["session_id"],
@@ -764,6 +859,8 @@ class AgoraService:
                 return self._dispatch_tool(name, params)
             except ProviderUnavailableError as exc:
                 return _tool_result(f"PROVIDER_UNAVAILABLE: {exc}", {"error": "PROVIDER_UNAVAILABLE", "message": str(exc)}, True)
+            except PermissionError as exc:
+                return _tool_result(str(exc), {"error": "PERMISSION_DENIED", "message": str(exc)}, True)
             except Exception as exc:
                 return _tool_result(f"ERROR ({name}): {exc}", {"error": type(exc).__name__, "message": str(exc)}, True)
 
@@ -1000,6 +1097,19 @@ class AgoraService:
                 cid = str(p.get("cluster_id") or new_id("cls")).strip()
                 now = utc_now()
                 max_hp = int(p.get("max_integrity_hp") or 100)
+                ws_policy = str(p.get("workspace_policy") or "inherit")
+                ws_path = str(p.get("workspace_path") or "").strip()
+                if ws_policy == "worktree" and not ws_path:
+                    srow = conn.execute(
+                        "SELECT workspace_root FROM sessions WHERE session_id = ?",
+                        (sid,),
+                    ).fetchone()
+                    candidate_root = (
+                        str(p.get("workspace_root") or "").strip()
+                        or (str(srow["workspace_root"] or "").strip() if srow else "")
+                        or os.getcwd()
+                    )
+                    ws_path = create_cluster_worktree(candidate_root, self.worktrees_dir, sid, cid)
                 conn.execute(
                     """
                     INSERT INTO clusters
@@ -1022,8 +1132,8 @@ class AgoraService:
                         sid,
                         str(p["name"]),
                         str(p.get("mission") or ""),
-                        str(p.get("workspace_policy") or "inherit"),
-                        str(p.get("workspace_path") or ""),
+                        ws_policy,
+                        ws_path,
                         str(p.get("posture_mode") or "isolated"),
                         str(p.get("dispatch_policy") or "lead_only"),
                         max_hp,
@@ -1237,6 +1347,11 @@ class AgoraService:
                 since = int(p.get("since_seq") or 0)
                 limit = max(1, min(200, int(p.get("limit") or 50)))
                 ch = str(p.get("channel") or "").strip()
+                viewer = str(p.get("viewer_agent_id") or p.get("ack_agent_id") or "").strip()
+                if ch and not can_agent_view_channel(conn, sid, viewer, ch):
+                    raise PermissionError(
+                        f"PERMISSION_DENIED: viewer '{viewer}' cannot access private room '{ch}'."
+                    )
                 if ch:
                     rows = conn.execute(
                         "SELECT * FROM posts WHERE session_id = ? AND channel = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
@@ -1245,14 +1360,18 @@ class AgoraService:
                 else:
                     rows = conn.execute(
                         "SELECT * FROM posts WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-                        (sid, since, limit),
+                        (sid, since, max(limit * 3, limit)),
                     ).fetchall()
                 posts = []
                 for r in rows:
+                    if not can_agent_view_channel(conn, sid, viewer, str(r["channel"])):
+                        continue
                     pd = dict(r)
                     pd["citations"] = json_loads(pd.pop("citations_json", "[]"), [])
                     pd["metadata"] = json_loads(pd.pop("metadata_json", "{}"), {})
                     posts.append(pd)
+                    if len(posts) >= limit:
+                        break
                 acked = 0
                 if p.get("ack_agent_id"):
                     max_seq = posts[-1]["seq"] if posts else since
@@ -1288,10 +1407,14 @@ class AgoraService:
                     auto_post=bool(p.get("auto_post", True)),
                 )
                 ok_count = sum(1 for r in results if r.get("ok"))
-                return _tool_result(
-                    f"Dispatched {len(results)} external worker(s): {ok_count} succeeded.",
-                    {"results": results},
+                budget_err = next((str(r.get("error") or "") for r in results if r.get("budget_exceeded")), "")
+                is_err = ok_count == 0 and bool(budget_err)
+                summary = (
+                    budget_err
+                    if is_err
+                    else f"Dispatched {len(results)} external worker(s): {ok_count} succeeded."
                 )
+                return _tool_result(summary, {"results": results}, is_error=is_err)
             finally:
                 conn.close()
 

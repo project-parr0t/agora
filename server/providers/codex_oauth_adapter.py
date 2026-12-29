@@ -225,7 +225,7 @@ class CodexOAuthAdapter(ProviderAdapter):
         sandbox_mode = "workspace-write" if permissions.get("workspace_write", True) else "read-only"
         prompt = f"{system_prompt}\n\n---\n\n{user_prompt}"
         if session_handle:
-            argv = [binary, "exec", "resume", session_handle, "--json", "-m", model_id]
+            argv = [binary, "exec", "resume", session_handle, "--json", "-m", model_id, "--sandbox", sandbox_mode]
         else:
             argv = [binary, "exec", "--json", "-m", model_id, "--sandbox", sandbox_mode]
             if workspace_root:
@@ -234,24 +234,27 @@ class CodexOAuthAdapter(ProviderAdapter):
             argv.extend(["-c", f'model_reasoning_effort="{effort}"'])
         argv.append("-")
 
-        # Serialize execution briefly around OAuth token check/refresh to avoid refresh_token_reused races.
+        # Hold _CODEX_AUTH_LOCK strictly during pre-flight auth metadata probe, NOT across the full turn.
+        codex_home = _codex_home()
         with _CODEX_AUTH_LOCK:
-            try:
-                proc = subprocess.run(
-                    argv,
-                    input=prompt.encode("utf-8"),
-                    cwd=workspace_root or None,
-                    capture_output=True,
-                    timeout=timeout,
-                    shell=False,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                return ProviderTurnResult(
-                    ok=False, provider_id=self.provider_id, requested_model=model_id,
-                    reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
-                    error=f"codex exec failed: {type(exc).__name__}",
-                )
+            _inspect_auth_json(codex_home)
+
+        try:
+            proc = subprocess.run(
+                argv,
+                input=prompt.encode("utf-8"),
+                cwd=workspace_root or None,
+                capture_output=True,
+                timeout=timeout,
+                shell=False,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return ProviderTurnResult(
+                ok=False, provider_id=self.provider_id, requested_model=model_id,
+                reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
+                error=f"codex exec failed: {type(exc).__name__}",
+            )
 
         if proc.returncode != 0:
             return ProviderTurnResult(

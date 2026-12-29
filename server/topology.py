@@ -206,6 +206,43 @@ def resolve_mentions_to_agents(
     return resolved, truncated
 
 
+def can_agent_view_channel(
+    conn: sqlite3.Connection,
+    session_id: str,
+    viewer_agent_id: str,
+    channel: str,
+) -> bool:
+    """Return True iff ``viewer_agent_id`` may view posts in ``channel``."""
+    ch = (channel or "").strip()
+    if not ch.lower().startswith("#team:"):
+        return True
+    target = ch.split(":", 1)[1].strip()
+    if not target:
+        return True
+    trow = conn.execute(
+        """
+        SELECT team_id, name, private_room_enabled FROM teams
+        WHERE session_id = ? AND (team_id = ? OR LOWER(name) = LOWER(?))
+        LIMIT 1
+        """,
+        (session_id, target, target),
+    ).fetchone()
+    if not trow or not int(trow["private_room_enabled"]):
+        return True
+    viewer = (viewer_agent_id or "").strip()
+    if not viewer or viewer.lower() == "coordinator":
+        return True
+    arow = conn.execute(
+        "SELECT role, team_id FROM agents WHERE agent_id = ? AND session_id = ?",
+        (viewer, session_id),
+    ).fetchone()
+    if not arow:
+        return False
+    if str(arow["role"] or "").lower() == "coordinator":
+        return True
+    return str(arow["team_id"] or "") == str(trow["team_id"])
+
+
 def post_message(
     conn: sqlite3.Connection,
     session_id: str,
@@ -242,14 +279,19 @@ def post_message(
     citations = parse_citations(body)
     parsed_mentions = parse_mentions(body)
     allow_all = author_kind in ("user", "system")
-    if author_agent_id and not allow_all:
-        from .permissions import resolve_effective_permissions
+    eff_perms: dict[str, Any] | None = None
+    if author_agent_id and author_kind not in ("user", "system"):
+        exists_agent = conn.execute(
+            "SELECT 1 FROM agents WHERE agent_id = ?",
+            (author_agent_id,),
+        ).fetchone()
+        if exists_agent:
+            from .permissions import resolve_effective_permissions
 
-        try:
             eff_perms = resolve_effective_permissions(conn, author_agent_id)["effective"]
+            if not eff_perms.get("board_post", True):
+                raise PermissionError(f"PERMISSION_DENIED: board_post revoked for agent {author_agent_id}")
             allow_all = bool(eff_perms.get("board_mention_all"))
-        except Exception:
-            allow_all = False
 
     resolved_mentions, mentions_truncated = resolve_mentions_to_agents(
         conn,
@@ -259,6 +301,20 @@ def post_message(
         max_mentions_per_post=int(srow["max_mentions_per_post"] or 6),
         allow_all_mention=allow_all,
     )
+
+    if eff_perms is not None:
+        has_team_mention = (
+            any(m["mention_kind"] == "team" for m in resolved_mentions)
+            or any(m["kind"] == "team" for m in parsed_mentions)
+        )
+        if has_team_mention and not eff_perms.get("board_mention_team", True):
+            raise PermissionError(f"PERMISSION_DENIED: board_mention_team revoked for agent {author_agent_id}")
+        has_cluster_mention = (
+            any(m["mention_kind"] == "cluster" for m in resolved_mentions)
+            or any(m["kind"] == "cluster" for m in parsed_mentions)
+        )
+        if has_cluster_mention and not eff_perms.get("board_mention_cluster", True):
+            raise PermissionError(f"PERMISSION_DENIED: board_mention_cluster revoked for agent {author_agent_id}")
 
     now = utc_now()
     meta = dict(metadata or {})

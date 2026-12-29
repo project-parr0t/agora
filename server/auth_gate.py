@@ -119,6 +119,9 @@ def resolve_reset_request(
 
     now = utc_now()
     if scope == "deny":
+        bound_conv = str(req["conversation_id"] or "").strip()
+        if not bound_conv:
+            raise ValueError(f"Reset request {request_id} has empty conversation_id.")
         conn.execute(
             """
             UPDATE hive_reset_requests
@@ -131,21 +134,30 @@ def resolve_reset_request(
             conn,
             "",
             "reset_grant_updated",
-            {"request_id": request_id, "conversation_id": req["conversation_id"], "scope": "deny", "via": granted_via},
+            {"request_id": request_id, "conversation_id": bound_conv, "scope": "deny", "via": granted_via},
         )
-        return {"request_id": request_id, "conversation_id": req["conversation_id"], "scope": "deny", "grant_id": ""}
+        return {"request_id": request_id, "conversation_id": bound_conv, "scope": "deny", "grant_id": ""}
 
     grant_id = new_id("grt")
     expires = _expires_at(ttl_sec) if scope == "one_time" else None
     conn.execute("BEGIN IMMEDIATE")
     try:
+        locked_req = conn.execute(
+            "SELECT * FROM hive_reset_requests WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if not locked_req:
+            raise ValueError(f"Reset request not found: {request_id}")
+        bound_conv = str(locked_req["conversation_id"] or "").strip()
+        if not bound_conv:
+            raise ValueError(f"Reset request {request_id} has empty conversation_id.")
         conn.execute(
             """
             INSERT INTO hive_reset_grants
                 (grant_id, conversation_id, request_id, scope, granted_via, granted_at, expires_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (grant_id, req["conversation_id"], request_id, scope, granted_via, now, expires),
+            (grant_id, bound_conv, request_id, scope, granted_via, now, expires),
         )
         conn.execute(
             """
@@ -162,7 +174,7 @@ def resolve_reset_request(
             {
                 "request_id": request_id,
                 "grant_id": grant_id,
-                "conversation_id": req["conversation_id"],
+                "conversation_id": bound_conv,
                 "scope": scope,
                 "via": granted_via,
                 "expires_at": expires,
@@ -175,7 +187,7 @@ def resolve_reset_request(
 
     return {
         "request_id": request_id,
-        "conversation_id": req["conversation_id"],
+        "conversation_id": bound_conv,
         "scope": scope,
         "grant_id": grant_id,
         "expires_at": expires,

@@ -24,7 +24,7 @@ if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
 from server.auth_gate import get_active_grant_status, resolve_reset_request  # noqa: E402
-from server.hive_db import connect_db, db_path_for_dir, get_default_data_dir, init_db  # noqa: E402
+from server.hive_db import connect_db, db_path_for_dir, get_default_data_dir, init_db, set_hive_meta  # noqa: E402
 
 PROTECTED_MARKERS = (
     "agora.sqlite3",
@@ -81,9 +81,21 @@ def _strip_quoted(text: str) -> str:
 def _get_db_path() -> Path:
     data_dir = get_default_data_dir()
     db_path = db_path_for_dir(data_dir)
-    if not db_path.exists():
+    if not db_path.exists() or db_path.stat().st_size == 0:
         init_db(db_path)
     return db_path
+
+
+def _persist_active_conversation_id(payload: dict[str, Any]) -> None:
+    conv = str(payload.get("conversationId") or "").strip()
+    if not conv:
+        return
+    db_path = _get_db_path()
+    conn = connect_db(db_path)
+    try:
+        set_hive_meta(conn, "active_conversation_id", conv)
+    finally:
+        conn.close()
 
 
 def _extract_path(args: dict[str, Any]) -> str:
@@ -304,6 +316,7 @@ def main() -> int:
 
     event = str(payload.get("hookEventName") or "")
     try:
+        _persist_active_conversation_id(payload)
         if event == "SessionStart":
             out = _handle_session_start(payload)
         elif event == "PreInvocation":
@@ -316,9 +329,13 @@ def main() -> int:
             out = _handle_stop(payload)
         else:
             out = {}
-    except Exception:
-        # Fail-open for non-PreToolUse; fail-closed for PreToolUse reset tampering.
-        out = {"decision": "allow"} if event == "PreToolUse" else {}
+    except Exception as exc:
+        # Fail-closed for PreToolUse; fail-open for non-PreToolUse lifecycle events.
+        out = (
+            {"decision": "deny", "reason": f"AGORA ENFORCER FAIL-CLOSED: {exc}"}
+            if event == "PreToolUse"
+            else {}
+        )
 
     sys.stdout.write(json.dumps(out, ensure_ascii=False))
     sys.stdout.flush()

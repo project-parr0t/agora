@@ -19,6 +19,63 @@ from .opencodex_adapter import OpenCodexAdapter
 sys.dont_write_bytecode = True
 
 
+def _check_token_budget(
+    conn: sqlite3.Connection,
+    session_id: str,
+    cluster_id: str | None,
+    provider_id: str,
+    provider_cfg: dict[str, Any],
+) -> tuple[str, int, int] | None:
+    """Return ``(scope_label, used, budget)`` if any token budget is reached/exceeded."""
+    srow = conn.execute(
+        "SELECT token_budget, tokens_used FROM sessions WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    if srow:
+        s_budget = int(srow["token_budget"] or 0)
+        if s_budget > 0:
+            s_run_sum = conn.execute(
+                "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS s FROM provider_runs WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()["s"]
+            s_used = max(int(srow["tokens_used"] or 0), int(s_run_sum or 0))
+            if s_used >= s_budget:
+                return f"session:{session_id}", s_used, s_budget
+
+    if cluster_id:
+        crow = conn.execute(
+            "SELECT token_budget, tokens_used FROM clusters WHERE cluster_id = ? AND session_id = ?",
+            (cluster_id, session_id),
+        ).fetchone()
+        if crow:
+            c_budget = int(crow["token_budget"] or 0)
+            if c_budget > 0:
+                c_run_sum = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(pr.input_tokens + pr.output_tokens), 0) AS s
+                    FROM provider_runs pr
+                    JOIN agents a ON a.agent_id = pr.agent_id
+                    WHERE pr.session_id = ? AND a.cluster_id = ?
+                    """,
+                    (session_id, cluster_id),
+                ).fetchone()["s"]
+                c_used = max(int(crow["tokens_used"] or 0), int(c_run_sum or 0))
+                if c_used >= c_budget:
+                    return f"cluster:{cluster_id}", c_used, c_budget
+
+    p_budget = int(provider_cfg.get("max_total_tokens") or 0)
+    if p_budget > 0:
+        p_run_sum = conn.execute(
+            "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS s FROM provider_runs WHERE provider_id = ?",
+            (provider_id,),
+        ).fetchone()["s"]
+        p_used = int(p_run_sum or 0)
+        if p_used >= p_budget:
+            return f"provider:{provider_id}", p_used, p_budget
+
+    return None
+
+
 class ProviderRegistry:
     def __init__(self, adapters: list[ProviderAdapter] | None = None) -> None:
         items = adapters or [
@@ -182,7 +239,7 @@ class ProviderRegistry:
         auto_post: bool = True,
     ) -> list[dict[str, Any]]:
         """Execute external provider workers in bounded parallel with No Silent Fallback."""
-        from ..topology import post_message
+        from ..topology import can_agent_view_channel, post_message
 
         session = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         if not session:
@@ -215,16 +272,42 @@ class ProviderRegistry:
                 continue
 
             _, cfg = self.get_provider_row(conn, pid)
+            cluster_id = agent["cluster_id"]
+            budget_hit = _check_token_budget(conn, session_id, cluster_id, pid, cfg)
+            if budget_hit is not None:
+                scope, used, budget = budget_hit
+                msg = f"BUDGET_EXCEEDED: {scope} token budget reached ({used}/{budget})"
+                append_event(
+                    conn,
+                    session_id,
+                    "budget_exceeded",
+                    {
+                        "phase": "pre_dispatch",
+                        "scope": scope,
+                        "used": used,
+                        "budget": budget,
+                        "agent_id": aid,
+                        "cluster_id": cluster_id,
+                        "provider_id": pid,
+                    },
+                )
+                results.append({"agent_id": aid, "ok": False, "provider_id": pid, "error": msg, "budget_exceeded": True})
+                continue
+
             perms = resolve_effective_permissions(conn, aid)["effective"]
             compiled = compile_agent_prompt(conn, aid, provider_capabilities=st.get("capabilities"))
             ws_root = str(agent["workspace_path"] or session["workspace_root"] or "")
 
-            # Pull unread context summary from the board so stateless/resumed workers stay synced.
-            recent_posts = conn.execute(
+            # Pull unread context summary from the board, enforcing private #team: room isolation.
+            raw_recent = conn.execute(
                 "SELECT seq, channel, author_display, post_type, body FROM posts "
-                "WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT 20",
+                "WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT 60",
                 (session_id, int(agent["last_read_seq"] or 0)),
             ).fetchall()
+            recent_posts = [
+                r for r in raw_recent
+                if can_agent_view_channel(conn, session_id, aid, str(r["channel"]))
+            ][:20]
             board_ctx = "\n".join(
                 f"#{r['seq']} [{r['channel']}] {r['author_display']} ({r['post_type']}): {r['body']}"
                 for r in recent_posts
@@ -236,6 +319,7 @@ class ProviderRegistry:
             jobs.append(
                 {
                     "agent_id": aid,
+                    "cluster_id": cluster_id,
                     "provider_id": pid,
                     "model_id": str(agent["model_id"]),
                     "effort": str(agent["effort"] or "medium"),
@@ -321,6 +405,50 @@ class ProviderRegistry:
                         "UPDATE sessions SET tokens_used = tokens_used + ?, updated_at = ? WHERE session_id = ?",
                         (total_tok, now, session_id),
                     )
+                    if job.get("cluster_id"):
+                        conn.execute(
+                            "UPDATE clusters SET tokens_used = tokens_used + ?, updated_at = ? WHERE cluster_id = ?",
+                            (total_tok, now, job["cluster_id"]),
+                        )
+
+                    post_budget_hit = _check_token_budget(
+                        conn, session_id, job.get("cluster_id"), job["provider_id"], job["config"]
+                    )
+                    if post_budget_hit is not None:
+                        scope, used, budget = post_budget_hit
+                        msg = f"BUDGET_EXCEEDED: {scope} token budget reached ({used}/{budget})"
+                        append_event(
+                            conn,
+                            session_id,
+                            "budget_exceeded",
+                            {
+                                "phase": "post_dispatch",
+                                "scope": scope,
+                                "used": used,
+                                "budget": budget,
+                                "agent_id": job["agent_id"],
+                                "cluster_id": job.get("cluster_id"),
+                                "provider_id": job["provider_id"],
+                                "run_id": run_id,
+                            },
+                        )
+                        for rem in futs:
+                            rem.cancel()
+                        results.append(
+                            {
+                                "agent_id": job["agent_id"],
+                                "ok": False,
+                                "provider_id": job["provider_id"],
+                                "model_id": res.reported_model,
+                                "receipt_sha256": res.receipt_sha256,
+                                "tokens": total_tok,
+                                "elapsed_ms": res.elapsed_ms,
+                                "budget_exceeded": True,
+                                "error": msg,
+                            }
+                        )
+                        continue
+
                     post_seq = None
                     if auto_post and res.text:
                         posted = post_message(

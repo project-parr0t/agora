@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 import shutil
 import sys
+import time
 
 sys.dont_write_bytecode = True
 
@@ -23,36 +24,80 @@ INCLUDE_ITEMS = (
     "agents",
     "hooks",
     "server",
-    "ui/dist",
+    "sidecars",
 )
 
 IGNORE_NAMES = {"__pycache__", "node_modules", ".git", ".pytest_cache"}
 IGNORE_SUFFIXES = {".pyc", ".pyo", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".log"}
 
 
-def _ignore(directory: str, names: list[str]) -> set[str]:
-    skipped: set[str] = set()
-    for n in names:
-        if n in IGNORE_NAMES or any(n.endswith(s) for s in IGNORE_SUFFIXES):
-            skipped.add(n)
-    return skipped
+def _is_ignored(name: str) -> bool:
+    return name in IGNORE_NAMES or any(name.endswith(s) for s in IGNORE_SUFFIXES)
+
+
+def _remove_path(path: Path, retries: int = 8, delay_sec: float = 0.15) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            return
+        except PermissionError as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(delay_sec)
+    if last_err is not None:
+        raise last_err
+
+
+def _mirror_dir(src: Path, dst: Path) -> None:
+    """Sync directory tree in-place so live running sidecars/MCP processes keep CWD handles."""
+    dst.mkdir(parents=True, exist_ok=True)
+    src_entries = {p.name: p for p in src.iterdir() if not _is_ignored(p.name)}
+    for existing in list(dst.iterdir()):
+        if existing.name not in src_entries or _is_ignored(existing.name):
+            _remove_path(existing)
+    for name, src_child in src_entries.items():
+        dst_child = dst / name
+        if src_child.is_dir():
+            if dst_child.exists() and not dst_child.is_dir():
+                _remove_path(dst_child)
+            _mirror_dir(src_child, dst_child)
+        else:
+            if dst_child.exists() and dst_child.is_dir():
+                _remove_path(dst_child)
+            shutil.copy2(src_child, dst_child)
 
 
 def sync(dest: Path) -> None:
-    if dest.exists():
-        shutil.rmtree(dest)
     dest.mkdir(parents=True, exist_ok=True)
+    allowed_top = set(INCLUDE_ITEMS)
+    for child in list(dest.iterdir()):
+        if child.name not in allowed_top:
+            _remove_path(child)
+
     for rel in INCLUDE_ITEMS:
         src = REPO_ROOT / rel
         if not src.exists():
             continue
         dst = dest / rel
         if src.is_dir():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(src, dst, ignore=_ignore)
+            if dst.exists() and not dst.is_dir():
+                _remove_path(dst)
+            _mirror_dir(src, dst)
         else:
+            if dst.exists() and dst.is_dir():
+                _remove_path(dst)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
+
+    stale_ui = dest / "ui"
+    if stale_ui.exists():
+        _remove_path(stale_ui)
     print(f"Synced Agora plugin runtime to: {dest}")
 
 

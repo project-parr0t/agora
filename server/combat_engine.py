@@ -10,15 +10,15 @@ Safety invariant: purge_worktree strictly verifies the target directory lies ins
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
-import shutil
 import sqlite3
 import sys
 from typing import Any
 
 from .hive_db import append_event, json_dumps, json_loads, new_id, utc_now
+from .permissions import resolve_effective_permissions
 from .topology import post_message
+from .worktree import is_strictly_inside, remove_cluster_worktree
 
 sys.dont_write_bytecode = True
 
@@ -34,14 +34,7 @@ VALID_DISPOSITIONS = ("archive", "absorb", "purge_worktree")
 
 
 def _is_strictly_inside(child: Path, parent: Path) -> bool:
-    try:
-        rc = os.path.normcase(str(child.resolve()))
-        rp = os.path.normcase(str(parent.resolve()))
-        if rc == rp:
-            return False
-        return os.path.commonpath([rc, rp]) == rp
-    except ValueError:
-        return False
+    return is_strictly_inside(child, parent)
 
 
 def submit_cluster_attack(
@@ -78,6 +71,28 @@ def submit_cluster_attack(
         raise ValueError(f"Attacker cluster unavailable: {attacker_cluster_id}")
     if not dst or dst["status"] == "annihilated":
         raise ValueError(f"Target cluster unavailable: {target_cluster_id}")
+
+    # Enforce cluster_attack dynamic permission (agent effective permissions or cluster override).
+    agent_row = None
+    if attacker_agent_id:
+        agent_row = conn.execute(
+            "SELECT agent_id FROM agents WHERE agent_id = ?",
+            (attacker_agent_id,),
+        ).fetchone()
+    if agent_row is not None:
+        eff_perms = resolve_effective_permissions(conn, attacker_agent_id)["effective"]
+        if not eff_perms.get("cluster_attack", False):
+            raise PermissionError(
+                f"PERMISSION_DENIED: cluster_attack revoked for agent {attacker_agent_id}"
+            )
+    else:
+        cluster_perms = json_loads(src["permissions_json"], {})
+        base_attack = bool(int(srow["allow_adversarial"])) and str(src["posture_mode"] or "") == "adversarial"
+        allowed_attack = bool(cluster_perms["cluster_attack"]) if "cluster_attack" in cluster_perms else base_attack
+        if not allowed_attack:
+            raise PermissionError(
+                f"PERMISSION_DENIED: cluster_attack revoked for cluster {attacker_cluster_id}"
+            )
 
     attack_id = new_id("atk")
     now = utc_now()
@@ -260,13 +275,7 @@ def annihilate_cluster(
         ws_path = str(crow["workspace_path"] or "").strip()
         if ws_path and plugin_data_dir:
             allowed_root = Path(plugin_data_dir).resolve() / "worktrees"
-            target_path = Path(ws_path).resolve()
-            if _is_strictly_inside(target_path, allowed_root):
-                if target_path.exists():
-                    shutil.rmtree(target_path)
-                disposition_detail = f"purged_temp_worktree:{target_path.name}"
-            else:
-                disposition_detail = "purge_skipped_outside_temp_worktrees_root"
+            disposition_detail = remove_cluster_worktree(allowed_root, ws_path)
         else:
             disposition_detail = "purge_skipped_no_registered_temp_worktree"
 

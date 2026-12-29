@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,28 @@ DEFAULT_CLAUDE_MODELS: list[tuple[str, str]] = [
     ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
     ("claude-opus-4-6", "Claude Opus 4.6"),
 ]
+
+
+def _models_match(requested: str, reported: str) -> bool:
+    req = requested.strip().lower()
+    rep = reported.strip().lower()
+    if not rep or req == rep:
+        return True
+    if req in ("sonnet", "opus", "haiku"):
+        return f"-{req}-" in rep or rep.startswith(f"claude-{req}") or rep == req
+    return rep.startswith(req + "-")
+
+
+def _reserve_isolated_dir(parent_dir: Path | None = None) -> Path:
+    base = parent_dir if parent_dir is not None else Path(tempfile.gettempdir())
+    for _ in range(8):
+        candidate = base / f"agora-claude-{secrets.token_hex(8)}"
+        try:
+            os.makedirs(candidate, mode=0o700, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            continue
+    raise RuntimeError("Failed to reserve exclusive isolated Claude working directory.")
 
 
 def _find_claude_bin() -> str | None:
@@ -210,8 +233,11 @@ class ClaudeCliAdapter(ProviderAdapter):
             if workspace_root and Path(workspace_root).is_dir():
                 proc = _invoke(workspace_root)
             else:
-                with tempfile.TemporaryDirectory(prefix="agora-claude-") as tmp_cwd:
-                    proc = _invoke(tmp_cwd)
+                tmp_cwd = _reserve_isolated_dir()
+                try:
+                    proc = _invoke(str(tmp_cwd))
+                finally:
+                    shutil.rmtree(tmp_cwd, ignore_errors=True)
         except (OSError, subprocess.SubprocessError) as exc:
             return ProviderTurnResult(
                 ok=False, provider_id=self.provider_id, requested_model=model_id,
@@ -253,6 +279,16 @@ class ClaudeCliAdapter(ProviderAdapter):
         reported = str(data.get("model") or "")
         if not reported and isinstance(data.get("modelUsage"), dict) and len(data["modelUsage"]) == 1:
             reported = str(next(iter(data["modelUsage"])))
+        if reported and not _models_match(model_id, reported):
+            return ProviderTurnResult(
+                ok=False,
+                provider_id=self.provider_id,
+                requested_model=model_id,
+                reported_model=reported,
+                text="",
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                error=f"MODEL_MISMATCH: requested '{model_id}' but Claude CLI reported '{reported}'.",
+            )
         reported = reported or model_id
 
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}

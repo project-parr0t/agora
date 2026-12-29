@@ -95,14 +95,27 @@ def resolve_effective_permissions(conn: sqlite3.Connection, agent_id: str) -> di
     effective = copy.deepcopy(DEFAULT_PERMISSIONS)
     sources = {k: "default" for k in BUILTIN_PERMISSION_KEYS}
 
+    srow = conn.execute(
+        "SELECT read_only, allow_adversarial FROM sessions WHERE session_id = ?",
+        (row["session_id"],),
+    ).fetchone()
+
     cluster_id = row["cluster_id"]
+    crow = None
     if cluster_id:
         crow = conn.execute(
-            "SELECT permissions_json FROM clusters WHERE cluster_id = ?",
+            "SELECT posture_mode, permissions_json FROM clusters WHERE cluster_id = ?",
             (cluster_id,),
         ).fetchone()
-        if crow:
-            _merge_layer(effective, sources, json_loads(crow["permissions_json"], {}), f"cluster:{cluster_id}")
+
+    # Adversarial clusters in adversarial sessions allow cluster_attack by default,
+    # before applying cluster/team/agent overrides so explicit revocation blocks attacks.
+    if srow and int(srow["allow_adversarial"]) and crow and str(crow["posture_mode"] or "") == "adversarial":
+        effective["cluster_attack"] = True
+        sources["cluster_attack"] = f"adversarial_cluster_default:{cluster_id}"
+
+    if crow:
+        _merge_layer(effective, sources, json_loads(crow["permissions_json"], {}), f"cluster:{cluster_id}")
 
     team_id = row["team_id"]
     if team_id:
@@ -116,10 +129,6 @@ def resolve_effective_permissions(conn: sqlite3.Connection, agent_id: str) -> di
     _merge_layer(effective, sources, json_loads(row["permissions_json"], {}), f"agent:{agent_id}")
 
     # Enforce session read-only lock above inherited workspace_write grants.
-    srow = conn.execute(
-        "SELECT read_only, allow_adversarial FROM sessions WHERE session_id = ?",
-        (row["session_id"],),
-    ).fetchone()
     if srow:
         if int(srow["read_only"]):
             effective["workspace_write"] = False

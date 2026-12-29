@@ -16,11 +16,6 @@ backups/
 worktrees/
 receipts/
 
-# Node / UI build deps (ui/dist/app.html is intentionally tracked)
-ui/node_modules/
-ui/.vite/
-dist_tmp/
-
 # Local / temp
 .env
 .env.*
