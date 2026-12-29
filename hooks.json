@@ -1,0 +1,50 @@
+{
+  "agora-enforcer": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python -B hooks/enforce_agora.py",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -B hooks/enforce_agora.py",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "agora_.*|call_mcp_tool|run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B hooks/enforce_agora.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "agora_.*|call_mcp_tool|invoke_subagent|manage_subagents",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B hooks/enforce_agora.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -B hooks/enforce_agora.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

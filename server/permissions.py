@@ -1,0 +1,283 @@
+"""Dynamic permissions engine for Agora (Option B default + Coordinator overrides).
+
+Both AGY Native and external provider workers default to workspace_write=True.
+Coordinator can dynamically grant, revoke, set, create custom permissions, or
+delete custom permissions per agent, team, or cluster while keeping an immutable
+safety floor protecting the Hive SQLite DB, backups, hooks, and reset grants.
+"""
+from __future__ import annotations
+
+import copy
+import re
+import sqlite3
+import sys
+from typing import Any
+
+from .hive_db import append_event, json_dumps, json_loads, utc_now
+
+sys.dont_write_bytecode = True
+
+DEFAULT_PERMISSIONS: dict[str, Any] = {
+    "workspace_read": True,
+    "workspace_write": True,
+    "shell_exec": False,
+    "network_access": False,
+    "board_post": True,
+    "board_mention_team": True,
+    "board_mention_cluster": True,
+    "board_mention_all": False,
+    "cluster_attack": False,
+    "spawn_subworker": False,
+    "custom": {},
+}
+
+BUILTIN_PERMISSION_KEYS = frozenset(k for k in DEFAULT_PERMISSIONS if k != "custom")
+
+IMMUTABLE_DENIED_TARGETS: tuple[str, ...] = (
+    "agora.sqlite3",
+    "agora.sqlite3-wal",
+    "agora.sqlite3-shm",
+    "backups/",
+    "hooks/enforce_agora.py",
+    "hooks.json",
+    "hive_reset_grants",
+)
+
+CUSTOM_KEY_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_.:-]{0,63}$")
+
+TARGET_TABLE_MAP = {
+    "cluster": ("clusters", "cluster_id"),
+    "team": ("teams", "team_id"),
+    "agent": ("agents", "agent_id"),
+}
+
+
+class PermissionErrorAgora(ValueError):
+    """Raised when a permission operation is invalid or violates safety invariants."""
+
+
+def _validate_custom_key(key: str) -> str:
+    cleaned = key.strip()
+    if not CUSTOM_KEY_RE.fullmatch(cleaned):
+        raise PermissionErrorAgora(
+            f"Invalid custom permission key {key!r}; use letters/digits/_ . : - (max 64 chars)."
+        )
+    lower = cleaned.lower()
+    if any(tok in lower for tok in ("hive_reset", "bypass_hook", "tamper_db")):
+        raise PermissionErrorAgora(
+            f"Custom permission key {cleaned!r} cannot override immutable Hive safety invariants."
+        )
+    return cleaned
+
+
+def _merge_layer(
+    effective: dict[str, Any],
+    sources: dict[str, str],
+    layer_dict: dict[str, Any],
+    layer_name: str,
+) -> None:
+    for k, v in layer_dict.items():
+        if k == "custom" and isinstance(v, dict):
+            eff_custom = effective.setdefault("custom", {})
+            for ck, cv in v.items():
+                eff_custom[ck] = cv
+                sources[f"custom.{ck}"] = layer_name
+        elif k in BUILTIN_PERMISSION_KEYS:
+            effective[k] = bool(v)
+            sources[k] = layer_name
+
+
+def resolve_effective_permissions(conn: sqlite3.Connection, agent_id: str) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+    if not row:
+        raise PermissionErrorAgora(f"Agent not found: {agent_id}")
+
+    effective = copy.deepcopy(DEFAULT_PERMISSIONS)
+    sources = {k: "default" for k in BUILTIN_PERMISSION_KEYS}
+
+    cluster_id = row["cluster_id"]
+    if cluster_id:
+        crow = conn.execute(
+            "SELECT permissions_json FROM clusters WHERE cluster_id = ?",
+            (cluster_id,),
+        ).fetchone()
+        if crow:
+            _merge_layer(effective, sources, json_loads(crow["permissions_json"], {}), f"cluster:{cluster_id}")
+
+    team_id = row["team_id"]
+    if team_id:
+        trow = conn.execute(
+            "SELECT permissions_json FROM teams WHERE team_id = ?",
+            (team_id,),
+        ).fetchone()
+        if trow:
+            _merge_layer(effective, sources, json_loads(trow["permissions_json"], {}), f"team:{team_id}")
+
+    _merge_layer(effective, sources, json_loads(row["permissions_json"], {}), f"agent:{agent_id}")
+
+    # Enforce session read-only lock above inherited workspace_write grants.
+    srow = conn.execute(
+        "SELECT read_only, allow_adversarial FROM sessions WHERE session_id = ?",
+        (row["session_id"],),
+    ).fetchone()
+    if srow:
+        if int(srow["read_only"]):
+            effective["workspace_write"] = False
+            effective["shell_exec"] = False
+            sources["workspace_write"] = "session_read_only_lock"
+            sources["shell_exec"] = "session_read_only_lock"
+        if not int(srow["allow_adversarial"]):
+            effective["cluster_attack"] = False
+            sources["cluster_attack"] = "session_adversarial_disabled"
+
+    return {
+        "agent_id": agent_id,
+        "effective": effective,
+        "sources": sources,
+        "immutable_denied_targets": list(IMMUTABLE_DENIED_TARGETS),
+    }
+
+
+def _load_target(conn: sqlite3.Connection, target_kind: str, target_id: str) -> tuple[str, str, dict[str, Any], str]:
+    if target_kind not in TARGET_TABLE_MAP:
+        raise PermissionErrorAgora(f"target_kind must be one of {sorted(TARGET_TABLE_MAP)}")
+    table, pk = TARGET_TABLE_MAP[target_kind]
+    row = conn.execute(f"SELECT session_id, permissions_json FROM {table} WHERE {pk} = ?", (target_id,)).fetchone()
+    if not row:
+        raise PermissionErrorAgora(f"{target_kind} not found: {target_id}")
+    return table, pk, json_loads(row["permissions_json"], {}), str(row["session_id"])
+
+
+def manage_permissions(
+    conn: sqlite3.Connection,
+    session_id: str,
+    target_kind: str,
+    target_id: str,
+    action: str,
+    permissions: dict[str, Any] | None = None,
+    actor: str = "coordinator",
+    reason: str = "",
+) -> dict[str, Any]:
+    """Dynamically grant, revoke, set, create_custom, delete_custom, or inspect permissions."""
+    act = action.strip().lower()
+    if act not in ("grant", "revoke", "set", "create_custom", "delete_custom", "inspect"):
+        raise PermissionErrorAgora(f"Unsupported permission action: {action!r}")
+
+    table, pk, current, owner_session_id = _load_target(conn, target_kind, target_id)
+    eff_session_id = session_id or owner_session_id
+    if owner_session_id != eff_session_id:
+        raise PermissionErrorAgora(f"{target_kind} {target_id!r} does not belong to session {eff_session_id!r}")
+
+    if act == "inspect":
+        if target_kind == "agent":
+            return {
+                "target_kind": target_kind,
+                "target_id": target_id,
+                "overrides": current,
+                "resolved": resolve_effective_permissions(conn, target_id),
+            }
+        return {
+            "target_kind": target_kind,
+            "target_id": target_id,
+            "overrides": current,
+            "immutable_denied_targets": list(IMMUTABLE_DENIED_TARGETS),
+        }
+
+    perms = permissions or {}
+    if not isinstance(perms, dict) or not perms:
+        raise PermissionErrorAgora(f"action={act!r} requires a non-empty permissions dict.")
+
+    updated = copy.deepcopy(current)
+    custom = updated.get("custom")
+    if not isinstance(custom, dict):
+        custom = {}
+
+    if act == "grant":
+        for k, v in perms.items():
+            if k == "custom" and isinstance(v, dict):
+                for ck, cv in v.items():
+                    custom[_validate_custom_key(ck)] = cv if cv is not None else True
+                updated["custom"] = custom
+            elif k in BUILTIN_PERMISSION_KEYS:
+                updated[k] = True if v is None else bool(v)
+            else:
+                # Allow granting custom permission keys directly with shorthand.
+                custom[_validate_custom_key(k)] = True if v is None else v
+                updated["custom"] = custom
+
+    elif act == "revoke":
+        for k, v in perms.items():
+            if k == "custom" and isinstance(v, dict):
+                for ck in v:
+                    custom[ck] = False
+                updated["custom"] = custom
+            elif k in BUILTIN_PERMISSION_KEYS:
+                updated[k] = False
+            else:
+                custom[k] = False
+                updated["custom"] = custom
+
+    elif act == "set":
+        for k, v in perms.items():
+            if k == "custom" and isinstance(v, dict):
+                cleaned_custom = {}
+                for ck, cv in v.items():
+                    cleaned_custom[_validate_custom_key(ck)] = cv
+                updated["custom"] = cleaned_custom
+            elif k in BUILTIN_PERMISSION_KEYS:
+                updated[k] = bool(v)
+            else:
+                raise PermissionErrorAgora(
+                    f"Unknown built-in permission {k!r}; use action='create_custom' or nest under 'custom'."
+                )
+
+    elif act == "create_custom":
+        src = perms.get("custom") if isinstance(perms.get("custom"), dict) else perms
+        for ck, cv in src.items():
+            cleaned = _validate_custom_key(ck)
+            custom[cleaned] = cv
+        updated["custom"] = custom
+
+    elif act == "delete_custom":
+        src = perms.get("custom") if isinstance(perms.get("custom"), dict) else perms
+        for ck in src:
+            custom.pop(str(ck).strip(), None)
+        updated["custom"] = custom
+
+    now = utc_now()
+    conn.execute(
+        f"UPDATE {table} SET permissions_json = ?, updated_at = ? WHERE {pk} = ?",
+        (json_dumps(updated), now, target_id),
+    )
+    conn.execute(
+        """
+        INSERT INTO permission_audit_log
+            (session_id, target_kind, target_id, action, permissions_json, actor, reason, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (eff_session_id, target_kind, target_id, act, json_dumps(perms), actor, reason, now),
+    )
+    append_event(
+        conn,
+        eff_session_id,
+        "permissions_updated",
+        {
+            "target_kind": target_kind,
+            "target_id": target_id,
+            "action": act,
+            "permissions": perms,
+            "actor": actor,
+            "reason": reason,
+        },
+    )
+
+    result: dict[str, Any] = {
+        "target_kind": target_kind,
+        "target_id": target_id,
+        "action": act,
+        "overrides": updated,
+        "immutable_denied_targets": list(IMMUTABLE_DENIED_TARGETS),
+    }
+    if target_kind == "agent":
+        result["resolved"] = resolve_effective_permissions(conn, target_id)
+    return result

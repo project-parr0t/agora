@@ -1,0 +1,1638 @@
+#!/usr/bin/env python3
+"""Agora standalone MCP server (pure Python stdlib, newline-delimited JSON-RPC 2.0 over stdio)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import threading
+import traceback
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+_SERVER_DIR = Path(__file__).resolve().parent
+_PLUGIN_ROOT = _SERVER_DIR.parent
+if str(_PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_ROOT))
+
+from server.auth_gate import (  # noqa: E402
+    execute_hive_reset,
+    get_active_grant_status,
+    grant_direct_scope,
+    request_hive_reset,
+    resolve_reset_request,
+    revoke_session_grants,
+)
+from server.combat_engine import (  # noqa: E402
+    adjudicate_attack,
+    annihilate_cluster,
+    cast_elimination_vote,
+    submit_cluster_attack,
+    submit_cluster_defense,
+)
+from server.hive_db import (  # noqa: E402
+    append_event,
+    connect_db,
+    db_path_for_dir,
+    get_default_data_dir,
+    get_hive_meta,
+    init_db,
+    json_dumps,
+    json_loads,
+    list_hive_backups,
+    new_id,
+    utc_now,
+)
+from server.permissions import (  # noqa: E402
+    DEFAULT_PERMISSIONS,
+    IMMUTABLE_DENIED_TARGETS,
+    manage_permissions,
+    resolve_effective_permissions,
+)
+from server.prompt_compiler import compile_agent_prompt  # noqa: E402
+from server.providers.base import ProviderUnavailableError  # noqa: E402
+from server.providers.registry import ProviderRegistry  # noqa: E402
+from server.topology import (  # noqa: E402
+    compute_wakeup_plan,
+    mark_mentions_acknowledged,
+    post_message,
+    verify_nway_panel,
+)
+
+APP_URI = "ui://agora/app.html"
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "agora", "version": "0.1.0"}
+
+PANE_META = {
+    "ui": {"resourceUri": APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Agora", "hideFloatingComposer": True},
+            {"type": "global", "title": "Agora"},
+        ]
+    },
+}
+APP_ONLY_META = {"ui": {"visibility": ["app"]}}
+MODEL_ONLY_META = {"ui": {"visibility": ["model"]}}
+
+
+def _schema(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    s: dict[str, Any] = {"type": "object", "properties": props, "additionalProperties": True}
+    if required:
+        s["required"] = required
+    return s
+
+
+def _tool_result(summary_text: str, data: dict[str, Any], is_error: bool = False) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": summary_text}],
+        "structuredContent": data,
+        "isError": is_error,
+    }
+
+
+def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
+class AgoraService:
+    def __init__(self, data_dir: str | Path, registry: ProviderRegistry | None = None) -> None:
+        self.data_dir = Path(data_dir).resolve()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = db_path_for_dir(self.data_dir)
+        self.backup_dir = self.data_dir / "backups"
+        self.receipts_dir = self.data_dir / "receipts"
+        self.worktrees_dir = self.data_dir / "worktrees"
+        init_db(self.db_path)
+        self.registry = registry or ProviderRegistry()
+        self._lock = threading.RLock()
+
+    def _conn(self) -> sqlite3.Connection:
+        return connect_db(self.db_path)
+
+    def _default_conversation_id(self, explicit: str = "") -> str:
+        return (explicit or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "default").strip()
+
+    def read_app_html(self) -> str:
+        env_html = os.environ.get("AGORA_APP_HTML", "").strip()
+        html_path = Path(env_html) if env_html else (_PLUGIN_ROOT / "ui" / "dist" / "app.html")
+        if html_path.is_file():
+            return html_path.read_text(encoding="utf-8")
+        return (
+            "<!doctype html><html><body style='font-family:system-ui;padding:24px'>"
+            "<h2>Agora UI bundle not built</h2>"
+            "<p>Run <code>npm --prefix ui install &amp;&amp; npm --prefix ui run build</code>.</p>"
+            "</body></html>"
+        )
+
+    def build_hive_snapshot(
+        self,
+        session_id: str = "",
+        conversation_id: str = "",
+        since_event_seq: int = 0,
+        refresh_providers: bool = False,
+    ) -> dict[str, Any]:
+        conv = self._default_conversation_id(conversation_id)
+        conn = self._conn()
+        try:
+            sessions = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC").fetchall()
+            ]
+            active_sid = session_id
+            if not active_sid and sessions:
+                running = [s for s in sessions if s["status"] == "active"]
+                active_sid = (running[0] if running else sessions[0])["session_id"]
+
+            session_detail: dict[str, Any] | None = None
+            clusters: list[dict[str, Any]] = []
+            relations: list[dict[str, Any]] = []
+            teams: list[dict[str, Any]] = []
+            agents: list[dict[str, Any]] = []
+            posts: list[dict[str, Any]] = []
+            attacks: list[dict[str, Any]] = []
+            votes: list[dict[str, Any]] = []
+            events: list[dict[str, Any]] = []
+            wakeup_plan: dict[str, Any] = {}
+            perm_audit: list[dict[str, Any]] = []
+            runs: list[dict[str, Any]] = []
+
+            if active_sid:
+                srow = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (active_sid,)).fetchone()
+                if srow:
+                    session_detail = dict(srow)
+                    for cr in conn.execute(
+                        "SELECT * FROM clusters WHERE session_id = ? ORDER BY created_at ASC", (active_sid,)
+                    ).fetchall():
+                        cd = dict(cr)
+                        cd["permissions"] = json_loads(cd.pop("permissions_json", "{}"), {})
+                        cd["artifacts"] = json_loads(cd.pop("artifacts_json", "[]"), [])
+                        cd["metadata"] = json_loads(cd.pop("metadata_json", "{}"), {})
+                        clusters.append(cd)
+                    relations = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM cluster_relations WHERE session_id = ? ORDER BY source_cluster_id, target_cluster_id",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    for tr in conn.execute(
+                        "SELECT * FROM teams WHERE session_id = ? ORDER BY created_at ASC", (active_sid,)
+                    ).fetchall():
+                        td = dict(tr)
+                        td["alignment"] = json_loads(td.pop("alignment_json", "{}"), {})
+                        td["permissions"] = json_loads(td.pop("permissions_json", "{}"), {})
+                        td["metadata"] = json_loads(td.pop("metadata_json", "{}"), {})
+                        teams.append(td)
+                    for ar in conn.execute(
+                        "SELECT * FROM agents WHERE session_id = ? ORDER BY created_at ASC", (active_sid,)
+                    ).fetchall():
+                        ad = dict(ar)
+                        ad["permission_overrides"] = json_loads(ad.pop("permissions_json", "{}"), {})
+                        ad["metadata"] = json_loads(ad.pop("metadata_json", "{}"), {})
+                        try:
+                            ad["effective_permissions"] = resolve_effective_permissions(conn, ad["agent_id"])["effective"]
+                        except Exception:
+                            ad["effective_permissions"] = dict(DEFAULT_PERMISSIONS)
+                        try:
+                            compiled = compile_agent_prompt(conn, ad["agent_id"])
+                            ad["prompt_layers"] = compiled["layers"]
+                            ad["prompt_sha256"] = compiled["sha256"]
+                            ad["topology_kind"] = compiled["topology_kind"]
+                        except Exception:
+                            ad["prompt_layers"] = {}
+                            ad["prompt_sha256"] = ""
+                            ad["topology_kind"] = "solo"
+                        unread = conn.execute(
+                            "SELECT COUNT(*) AS c FROM mentions WHERE session_id = ? AND target_agent_id = ? AND status = 'unread'",
+                            (active_sid, ad["agent_id"]),
+                        ).fetchone()["c"]
+                        ad["unread_mentions"] = int(unread)
+                        agents.append(ad)
+                    for pr in conn.execute(
+                        "SELECT * FROM posts WHERE session_id = ? ORDER BY seq ASC LIMIT 400", (active_sid,)
+                    ).fetchall():
+                        pd = dict(pr)
+                        pd["citations"] = json_loads(pd.pop("citations_json", "[]"), [])
+                        pd["metadata"] = json_loads(pd.pop("metadata_json", "{}"), {})
+                        mrows = conn.execute(
+                            "SELECT target_agent_id, raw_token, mention_kind, status FROM mentions WHERE post_seq = ?",
+                            (pd["seq"],),
+                        ).fetchall()
+                        pd["mentions"] = [dict(m) for m in mrows]
+                        posts.append(pd)
+                    attacks = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM attacks WHERE session_id = ? ORDER BY created_at DESC", (active_sid,)
+                        ).fetchall()
+                    ]
+                    votes = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM elimination_votes WHERE session_id = ? ORDER BY created_at DESC",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    events = [
+                        {
+                            "event_seq": int(r["event_seq"]),
+                            "session_id": r["session_id"],
+                            "event_type": r["event_type"],
+                            "payload": json_loads(r["payload_json"], {}),
+                            "created_at": r["created_at"],
+                        }
+                        for r in conn.execute(
+                            "SELECT * FROM events WHERE (session_id = ? OR session_id = '') AND event_seq > ? ORDER BY event_seq ASC LIMIT 500",
+                            (active_sid, int(since_event_seq or 0)),
+                        ).fetchall()
+                    ]
+                    wakeup_plan = compute_wakeup_plan(conn, active_sid)
+                    perm_audit = [
+                        {
+                            "audit_id": r["audit_id"],
+                            "target_kind": r["target_kind"],
+                            "target_id": r["target_id"],
+                            "action": r["action"],
+                            "permissions": json_loads(r["permissions_json"], {}),
+                            "actor": r["actor"],
+                            "reason": r["reason"],
+                            "created_at": r["created_at"],
+                        }
+                        for r in conn.execute(
+                            "SELECT * FROM permission_audit_log WHERE session_id = ? ORDER BY audit_id DESC LIMIT 40",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+                    runs = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM provider_runs WHERE session_id = ? ORDER BY created_at DESC LIMIT 40",
+                            (active_sid,),
+                        ).fetchall()
+                    ]
+
+            models_bundle = self.registry.list_models(conn, available_only=False, refresh=refresh_providers)
+            latest_ev = conn.execute("SELECT COALESCE(MAX(event_seq), 0) AS m FROM events").fetchone()["m"]
+
+            return {
+                "hive": {
+                    "reset_epoch": int(get_hive_meta(conn, "reset_epoch", "1") or "1"),
+                    "last_reset_at": get_hive_meta(conn, "last_reset_at", ""),
+                    "last_event_seq": int(latest_ev),
+                    "data_dir": str(self.data_dir),
+                    "backups": list_hive_backups(self.backup_dir),
+                },
+                "conversation_id": conv,
+                "reset_auth": get_active_grant_status(conn, conv),
+                "sessions": sessions,
+                "active_session_id": active_sid,
+                "session": session_detail,
+                "clusters": clusters,
+                "relations": relations,
+                "teams": teams,
+                "agents": agents,
+                "posts": posts,
+                "attacks": attacks,
+                "votes": votes,
+                "events": events,
+                "wakeup_plan": wakeup_plan,
+                "permission_audit": perm_audit,
+                "provider_runs": runs,
+                "providers": models_bundle.get("providers", []),
+                "active_models": models_bundle.get("active_models", []),
+                "unavailable_providers": models_bundle.get("unavailable_providers", []),
+                "default_permissions": dict(DEFAULT_PERMISSIONS),
+                "immutable_denied_targets": list(IMMUTABLE_DENIED_TARGETS),
+            }
+        finally:
+            conn.close()
+
+    def tool_definitions(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": "agora_open",
+                "title": "Agora",
+                "description": "Open the interactive Agora Hive & Swarm board UI in the side pane or global view.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string", "description": "Optional session ID to focus."},
+                        "refresh_providers": {"type": "boolean", "description": "Probe connected providers before rendering."},
+                    }
+                ),
+                "_meta": PANE_META,
+            },
+            {
+                "name": "agora_probe_providers",
+                "description": "Probe AGY Native, OpenCodex, Codex OAuth, and Claude CLI connections and refresh dynamic model catalogs.",
+                "inputSchema": _schema({}),
+            },
+            {
+                "name": "agora_list_models",
+                "description": "List dynamically activated models from currently connected and enabled providers (No Silent Fallback).",
+                "inputSchema": _schema(
+                    {
+                        "available_only": {"type": "boolean", "default": True},
+                        "refresh": {"type": "boolean", "default": False},
+                    }
+                ),
+            },
+            {
+                "name": "agora_configure_provider",
+                "description": "Enable/disable a provider or update its endpoint/concurrency/token cap configuration.",
+                "inputSchema": _schema(
+                    {
+                        "provider_id": {"type": "string"},
+                        "enabled": {"type": "boolean"},
+                        "config": {"type": "object"},
+                    },
+                    ["provider_id"],
+                ),
+            },
+            {
+                "name": "agora_session_create",
+                "description": "Create a new Agora Hive session (freeform, collaborative, trustworthy_audit, nway_competition, or cluster_warfare).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "goal": {"type": "string"},
+                        "preset": {"type": "string"},
+                        "workspace_root": {"type": "string"},
+                        "max_concurrent_active": {"type": "integer"},
+                        "max_mentions_per_post": {"type": "integer"},
+                        "allow_adversarial": {"type": "boolean"},
+                        "elimination_mode": {
+                            "type": "string",
+                            "enum": ["evidence_ko", "integrity_hp", "manual_approval", "vote_elimination"],
+                        },
+                        "defense_window_turns": {"type": "integer"},
+                        "vote_quorum_ratio": {"type": "number"},
+                        "read_only": {"type": "boolean"},
+                        "token_budget": {"type": "integer"},
+                    },
+                    ["title"],
+                ),
+            },
+            {
+                "name": "agora_session_control",
+                "description": "Pause, resume, update settings, or archive an Agora session.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "action": {"type": "string", "enum": ["pause", "resume", "archive", "update"]},
+                        "updates": {"type": "object"},
+                    },
+                    ["session_id", "action"],
+                ),
+            },
+            {
+                "name": "agora_session_close",
+                "description": "Close an Agora session (freezes board read-only, marks active workers stopped, returns AGY handles to kill, expires session grants).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "conversation_id": {"type": "string"},
+                    },
+                    ["session_id"],
+                ),
+            },
+            {
+                "name": "agora_session_clear",
+                "description": "Clear an Agora session board or execution history with pre-clear snapshot (scopes: board_only, board_and_memory, full_session).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "scope": {"type": "string", "enum": ["board_only", "board_and_memory", "full_session"]},
+                        "reason": {"type": "string"},
+                    },
+                    ["session_id"],
+                ),
+            },
+            {
+                "name": "agora_cluster_create",
+                "description": "Create or update a Cluster unit (isolated, collaborative, or adversarial posture) inside a session.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "cluster_id": {"type": "string"},
+                        "name": {"type": "string"},
+                        "mission": {"type": "string"},
+                        "posture_mode": {"type": "string", "enum": ["isolated", "collaborative", "adversarial"]},
+                        "dispatch_policy": {"type": "string", "enum": ["lead_only", "all_leads", "all_active"]},
+                        "workspace_policy": {"type": "string", "enum": ["inherit", "share", "worktree"]},
+                        "workspace_path": {"type": "string"},
+                        "max_integrity_hp": {"type": "integer"},
+                        "token_budget": {"type": "integer"},
+                        "permissions": {"type": "object"},
+                    },
+                    ["session_id", "name"],
+                ),
+            },
+            {
+                "name": "agora_cluster_set_relation",
+                "description": "Set diplomatic/operational relation between two clusters for N-way collaboration or warfare.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "source_cluster_id": {"type": "string"},
+                        "target_cluster_id": {"type": "string"},
+                        "relation": {"type": "string", "enum": ["isolated", "allied", "collaborative", "rival", "hostile"]},
+                        "bidirectional": {"type": "boolean", "default": True},
+                        "notes": {"type": "string"},
+                    },
+                    ["session_id", "source_cluster_id", "target_cluster_id", "relation"],
+                ),
+            },
+            {
+                "name": "agora_team_create",
+                "description": "Create a Team unit with teamwork alignment profile and group mention policy.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "team_id": {"type": "string"},
+                        "cluster_id": {"type": "string"},
+                        "name": {"type": "string"},
+                        "alignment": {"type": "object"},
+                        "mention_policy": {"type": "string", "enum": ["all", "lead_only", "quorum_k", "idle_only"]},
+                        "quorum_k": {"type": "integer"},
+                        "private_room_enabled": {"type": "boolean"},
+                        "permissions": {"type": "object"},
+                    },
+                    ["session_id", "name"],
+                ),
+            },
+            {
+                "name": "agora_agent_register",
+                "description": "Register an agent in a session (optionally under a cluster/team). Validates that provider:model is currently connected (No Silent Fallback).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "agent_id": {"type": "string"},
+                        "display_name": {"type": "string"},
+                        "cluster_id": {"type": "string"},
+                        "team_id": {"type": "string"},
+                        "role": {"type": "string"},
+                        "provider_id": {"type": "string"},
+                        "model_id": {"type": "string"},
+                        "effort": {"type": "string"},
+                        "brief": {"type": "string"},
+                        "runtime_handle": {"type": "string"},
+                        "workspace_mode": {"type": "string"},
+                        "workspace_path": {"type": "string"},
+                        "permissions": {"type": "object"},
+                        "skip_model_check": {"type": "boolean"},
+                    },
+                    ["session_id", "display_name", "provider_id", "model_id"],
+                ),
+            },
+            {
+                "name": "agora_agent_update",
+                "description": "Update an agent's runtime handle, status, cluster/team assignment, or brief.",
+                "inputSchema": _schema(
+                    {
+                        "agent_id": {"type": "string"},
+                        "updates": {"type": "object"},
+                    },
+                    ["agent_id", "updates"],
+                ),
+            },
+            {
+                "name": "agora_manage_permissions",
+                "description": "Dynamically grant, revoke, set, create_custom, delete_custom, or inspect permissions on an agent, team, or cluster.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "target_kind": {"type": "string", "enum": ["agent", "team", "cluster"]},
+                        "target_id": {"type": "string"},
+                        "action": {"type": "string", "enum": ["grant", "revoke", "set", "create_custom", "delete_custom", "inspect"]},
+                        "permissions": {"type": "object"},
+                        "actor": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                    ["target_kind", "target_id", "action"],
+                ),
+            },
+            {
+                "name": "agora_compile_prompt",
+                "description": "Compile the 4-layer prompt (L0 Swarm Base -> L1 Team/Cluster Doctrine -> L2 Role -> L3 Brief/Capabilities) for an agent.",
+                "inputSchema": _schema({"agent_id": {"type": "string"}}, ["agent_id"]),
+            },
+            {
+                "name": "agora_post",
+                "description": "Post a message to an Agora board channel with automatic @agent/@team/@cluster/@role/@faction/@allies/@opponents/@all routing.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "channel": {"type": "string", "default": "#public"},
+                        "author_agent_id": {"type": "string"},
+                        "author_kind": {"type": "string", "enum": ["agent", "user", "system"], "default": "agent"},
+                        "post_type": {"type": "string", "default": "message"},
+                        "body": {"type": "string"},
+                        "reply_to_seq": {"type": "integer"},
+                    },
+                    ["session_id", "body"],
+                ),
+            },
+            {
+                "name": "agora_read_board",
+                "description": "Read board posts by session/channel/since_seq and optionally acknowledge unread mentions for an agent.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "channel": {"type": "string"},
+                        "since_seq": {"type": "integer", "default": 0},
+                        "limit": {"type": "integer", "default": 50},
+                        "ack_agent_id": {"type": "string"},
+                    },
+                    ["session_id"],
+                ),
+            },
+            {
+                "name": "agora_poll_wakeups",
+                "description": "Compute fair N-way LRU wakeup queues split into agy_native_wakeups and external_wakeups.",
+                "inputSchema": _schema({"session_id": {"type": "string"}}, ["session_id"]),
+            },
+            {
+                "name": "agora_dispatch_external",
+                "description": "Dispatch one or more external provider agents (OpenCodex / Codex OAuth / Claude CLI) in bounded parallel and post their replies.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "agent_ids": {"type": "array", "items": {"type": "string"}},
+                        "task_prompt": {"type": "string"},
+                        "channel": {"type": "string", "default": "#public"},
+                        "auto_post": {"type": "boolean", "default": True},
+                    },
+                    ["session_id", "agent_ids"],
+                ),
+            },
+            {
+                "name": "agora_cluster_attack",
+                "description": "Submit an evidence-backed adversarial attack from one cluster to another (requires allow_adversarial=true).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "attacker_cluster_id": {"type": "string"},
+                        "target_cluster_id": {"type": "string"},
+                        "attacker_agent_id": {"type": "string"},
+                        "attack_type": {
+                            "type": "string",
+                            "enum": ["fatal_flaw", "exploit_poc", "counterexample", "benchmark_defeat", "design_refutation"],
+                        },
+                        "target_ref": {"type": "string"},
+                        "evidence": {"type": "string"},
+                    },
+                    ["session_id", "attacker_cluster_id", "target_cluster_id", "attack_type", "evidence"],
+                ),
+            },
+            {
+                "name": "agora_cluster_defend",
+                "description": "Submit a defense/rebuttal for an open cluster attack.",
+                "inputSchema": _schema(
+                    {
+                        "attack_id": {"type": "string"},
+                        "defender_agent_id": {"type": "string"},
+                        "defense_text": {"type": "string"},
+                    },
+                    ["attack_id", "defense_text"],
+                ),
+            },
+            {
+                "name": "agora_adjudicate_attack",
+                "description": "Adjudicate an open cluster attack (hit, critical, knockout, blocked, invalid).",
+                "inputSchema": _schema(
+                    {
+                        "attack_id": {"type": "string"},
+                        "arbiter_id": {"type": "string"},
+                        "verdict": {"type": "string", "enum": ["hit", "critical", "knockout", "blocked", "invalid"]},
+                        "damage": {"type": "integer"},
+                        "rationale": {"type": "string"},
+                    },
+                    ["attack_id", "verdict"],
+                ),
+            },
+            {
+                "name": "agora_vote_eliminate",
+                "description": "Cast an elimination or spare vote on a cluster (triggers annihilation on quorum in vote_elimination mode).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "target_cluster_id": {"type": "string"},
+                        "voter_id": {"type": "string"},
+                        "vote": {"type": "string", "enum": ["eliminate", "spare"]},
+                        "reason": {"type": "string"},
+                    },
+                    ["session_id", "target_cluster_id", "voter_id", "vote"],
+                ),
+            },
+            {
+                "name": "agora_annihilate_cluster",
+                "description": "Annihilate a cluster safely (archive, absorb, or purge_worktree strictly inside plugin temp worktrees).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "cluster_id": {"type": "string"},
+                        "disposition": {"type": "string", "enum": ["archive", "absorb", "purge_worktree"], "default": "archive"},
+                        "victor_cluster_id": {"type": "string"},
+                        "reason": {"type": "string"},
+                        "actor": {"type": "string"},
+                    },
+                    ["session_id", "cluster_id"],
+                ),
+            },
+            {
+                "name": "agora_verify_nway",
+                "description": "Verify N-way panel connectivity, surviving factions, and elimination end state.",
+                "inputSchema": _schema({"session_id": {"type": "string"}}, ["session_id"]),
+            },
+            {
+                "name": "agora_hive_reset",
+                "description": "Reset the entire Hive. ALWAYS requires an explicit user grant (One time or At this session). Without a valid grant, creates a pending approval ticket instead.",
+                "inputSchema": _schema(
+                    {
+                        "conversation_id": {"type": "string"},
+                        "request_id": {"type": "string"},
+                        "mode": {"type": "string", "enum": ["snapshot_reset", "hard_purge"], "default": "snapshot_reset"},
+                        "reason": {"type": "string"},
+                        "confirm_request_only": {"type": "boolean", "default": False},
+                    }
+                ),
+            },
+            {
+                "name": "agora_reset_status",
+                "description": "Check current Hive Reset authorization status (none, one_time, or session) and pending reset requests.",
+                "inputSchema": _schema({"conversation_id": {"type": "string"}}),
+            },
+            # ---- App-Only Tools (NEVER visible to LLM models) ----
+            {
+                "name": "agora_app_sync",
+                "description": "App-only incremental Hive state sync.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "conversation_id": {"type": "string"},
+                        "since_event_seq": {"type": "integer"},
+                        "refresh_providers": {"type": "boolean"},
+                    }
+                ),
+                "_meta": APP_ONLY_META,
+            },
+            {
+                "name": "agora_app_resolve_reset",
+                "description": "App-only user approval/denial for a Hive Reset request (One time / At this session / Deny).",
+                "inputSchema": _schema(
+                    {
+                        "request_id": {"type": "string"},
+                        "conversation_id": {"type": "string"},
+                        "scope": {"type": "string", "enum": ["one_time", "session", "deny"]},
+                    },
+                    ["scope"],
+                ),
+                "_meta": APP_ONLY_META,
+            },
+            {
+                "name": "agora_app_revoke_reset_grant",
+                "description": "App-only revoke of active Hive Reset grants for the current conversation.",
+                "inputSchema": _schema({"conversation_id": {"type": "string"}}),
+                "_meta": APP_ONLY_META,
+            },
+            {
+                "name": "agora_app_post_user",
+                "description": "App-only user message post directly onto an Agora board channel.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "channel": {"type": "string"},
+                        "body": {"type": "string"},
+                        "reply_to_seq": {"type": "integer"},
+                    },
+                    ["session_id", "body"],
+                ),
+                "_meta": APP_ONLY_META,
+            },
+            {
+                "name": "agora_app_control_session",
+                "description": "App-only session pause/resume/clear/close/create trigger.",
+                "inputSchema": _schema(
+                    {
+                        "action": {"type": "string", "enum": ["pause", "resume", "clear", "close", "create", "annihilate"]},
+                        "session_id": {"type": "string"},
+                        "payload": {"type": "object"},
+                    },
+                    ["action"],
+                ),
+                "_meta": APP_ONLY_META,
+            },
+            {
+                "name": "agora_app_manage_entity",
+                "description": "App-only cluster/team/agent/permission CRUD helper.",
+                "inputSchema": _schema(
+                    {
+                        "action": {"type": "string"},
+                        "payload": {"type": "object"},
+                    },
+                    ["action", "payload"],
+                ),
+                "_meta": APP_ONLY_META,
+            },
+            {
+                "name": "agora_app_configure_provider",
+                "description": "App-only provider probe or config update.",
+                "inputSchema": _schema(
+                    {
+                        "action": {"type": "string", "enum": ["probe_all", "configure"]},
+                        "provider_id": {"type": "string"},
+                        "enabled": {"type": "boolean"},
+                        "config": {"type": "object"},
+                    },
+                    ["action"],
+                ),
+                "_meta": APP_ONLY_META,
+            },
+        ]
+
+    def call_tool(self, name: str, args: dict[str, Any] | None) -> dict[str, Any]:
+        params = args if isinstance(args, dict) else {}
+        with self._lock:
+            try:
+                return self._dispatch_tool(name, params)
+            except ProviderUnavailableError as exc:
+                return _tool_result(f"PROVIDER_UNAVAILABLE: {exc}", {"error": "PROVIDER_UNAVAILABLE", "message": str(exc)}, True)
+            except Exception as exc:
+                return _tool_result(f"ERROR ({name}): {exc}", {"error": type(exc).__name__, "message": str(exc)}, True)
+
+    def _dispatch_tool(self, name: str, p: dict[str, Any]) -> dict[str, Any]:
+        if name == "agora_open":
+            snap = self.build_hive_snapshot(
+                session_id=str(p.get("session_id") or ""),
+                refresh_providers=bool(p.get("refresh_providers", False)),
+            )
+            active = snap["active_session_id"] or "none"
+            return _tool_result(
+                f"Agora Hive opened (session={active}, epoch={snap['hive']['reset_epoch']}, active_models={len(snap['active_models'])}).",
+                snap,
+            )
+
+        if name == "agora_app_sync":
+            snap = self.build_hive_snapshot(
+                session_id=str(p.get("session_id") or ""),
+                conversation_id=str(p.get("conversation_id") or ""),
+                since_event_seq=int(p.get("since_event_seq") or 0),
+                refresh_providers=bool(p.get("refresh_providers", False)),
+            )
+            return _tool_result("ok", snap)
+
+        if name == "agora_probe_providers":
+            conn = self._conn()
+            try:
+                statuses = self.registry.probe_all(conn)
+                bundle = self.registry.list_models(conn, available_only=True, refresh=False)
+                return _tool_result(
+                    f"Probed {len(statuses)} providers; {bundle['active_count']} active model(s).",
+                    {"providers": statuses, **bundle},
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_list_models":
+            conn = self._conn()
+            try:
+                bundle = self.registry.list_models(
+                    conn,
+                    available_only=bool(p.get("available_only", True)),
+                    refresh=bool(p.get("refresh", False)),
+                )
+                return _tool_result(
+                    f"{bundle['active_count']} model(s) currently active; {len(bundle['unavailable_providers'])} provider(s) unavailable.",
+                    bundle,
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_configure_provider":
+            conn = self._conn()
+            try:
+                st = self.registry.configure_provider(
+                    conn,
+                    str(p["provider_id"]),
+                    enabled=p.get("enabled"),
+                    config_patch=p.get("config"),
+                )
+                return _tool_result(
+                    f"Provider {st['provider_id']}: status={st['status']}, enabled={st['enabled']}, active_models={st['active_model_count']}.",
+                    st,
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_session_create":
+            conn = self._conn()
+            try:
+                sid = str(p.get("session_id") or new_id("sess")).strip()
+                now = utc_now()
+                preset = str(p.get("preset") or "freeform")
+                allow_adv = 1 if p.get("allow_adversarial", preset == "cluster_warfare") else 0
+                conn.execute(
+                    """
+                    INSERT INTO sessions
+                        (session_id, title, goal, preset, status, revision, workspace_root,
+                         max_concurrent_active, max_mentions_per_post, allow_adversarial,
+                         elimination_mode, defense_window_turns, vote_quorum_ratio, read_only,
+                         token_budget, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        str(p["title"]),
+                        str(p.get("goal") or ""),
+                        preset,
+                        str(p.get("workspace_root") or os.getcwd()),
+                        int(p.get("max_concurrent_active") or 6),
+                        int(p.get("max_mentions_per_post") or 6),
+                        allow_adv,
+                        str(p.get("elimination_mode") or "evidence_ko"),
+                        int(p.get("defense_window_turns") or 2),
+                        float(p.get("vote_quorum_ratio") or 0.66),
+                        1 if p.get("read_only") else 0,
+                        int(p.get("token_budget") or 0),
+                        now,
+                        now,
+                    ),
+                )
+                append_event(conn, sid, "session_created", {"session_id": sid, "title": p["title"], "preset": preset})
+                sdict = dict(conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone())
+                return _tool_result(f"Created Agora session {sid} ({p['title']}).", sdict)
+            finally:
+                conn.close()
+
+        if name == "agora_session_control":
+            conn = self._conn()
+            try:
+                sid = str(p["session_id"])
+                act = str(p["action"])
+                now = utc_now()
+                if act == "pause":
+                    conn.execute("UPDATE sessions SET status = 'paused', updated_at = ? WHERE session_id = ?", (now, sid))
+                elif act == "resume":
+                    conn.execute("UPDATE sessions SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
+                elif act == "archive":
+                    conn.execute("UPDATE sessions SET status = 'archived', updated_at = ? WHERE session_id = ?", (now, sid))
+                elif act == "update":
+                    upd = p.get("updates") or {}
+                    allowed = {
+                        "title", "goal", "revision", "max_concurrent_active", "max_mentions_per_post",
+                        "allow_adversarial", "elimination_mode", "defense_window_turns", "vote_quorum_ratio",
+                        "read_only", "token_budget",
+                    }
+                    cols, vals = [], []
+                    for k, v in upd.items():
+                        if k in allowed:
+                            cols.append(f"{k} = ?")
+                            vals.append(int(v) if isinstance(v, bool) else v)
+                    if cols:
+                        cols.append("updated_at = ?")
+                        vals.extend([now, sid])
+                        conn.execute(f"UPDATE sessions SET {', '.join(cols)} WHERE session_id = ?", vals)
+                append_event(conn, sid, f"session_{act}", {"session_id": sid})
+                srow = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                if not srow:
+                    raise ValueError(f"Session not found: {sid}")
+                return _tool_result(f"Session {sid}: {act} complete (status={srow['status']}).", dict(srow))
+            finally:
+                conn.close()
+
+        if name == "agora_session_close":
+            conn = self._conn()
+            try:
+                sid = str(p["session_id"])
+                srow = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                if not srow:
+                    raise ValueError(f"Session not found: {sid}")
+                now = utc_now()
+                hrows = conn.execute(
+                    "SELECT agent_id, provider_id, runtime_handle FROM agents WHERE session_id = ? AND status NOT IN ('retired','killed','eliminated')",
+                    (sid,),
+                ).fetchall()
+                agy_handles = [str(r["runtime_handle"]) for r in hrows if r["provider_id"] == "agy-native" and r["runtime_handle"]]
+                ext_ids = [str(r["agent_id"]) for r in hrows if r["provider_id"] != "agy-native"]
+                summary = str(p.get("summary") or "Session closed.")
+                conn.execute(
+                    "UPDATE agents SET status = 'retired', updated_at = ? WHERE session_id = ? AND status NOT IN ('eliminated','killed')",
+                    (now, sid),
+                )
+                conn.execute(
+                    "UPDATE mentions SET status = 'cancelled' WHERE session_id = ? AND status = 'unread'",
+                    (sid,),
+                )
+                post_message(
+                    conn, session_id=sid, channel="#public", author_agent_id="",
+                    author_kind="system", body=f"[SESSION CLOSED] {summary}", post_type="system",
+                )
+                conn.execute(
+                    "UPDATE sessions SET status = 'closed', summary = ?, closed_at = ?, updated_at = ? WHERE session_id = ?",
+                    (summary, now, now, sid),
+                )
+                conv = self._default_conversation_id(str(p.get("conversation_id") or ""))
+                revoked = revoke_session_grants(conn, conv, actor="session_close")
+                append_event(conn, sid, "session_closed", {"session_id": sid, "summary": summary})
+                return _tool_result(
+                    f"Session {sid} closed. {len(agy_handles)} AGY handle(s) to stop; reset grant revoked={revoked['revoked_count']}.",
+                    {
+                        "session_id": sid,
+                        "status": "closed",
+                        "summary": summary,
+                        "agy_handles_to_kill": agy_handles,
+                        "external_agent_ids_stopped": ext_ids,
+                        "revoked_reset_grants": revoked["revoked_count"],
+                    },
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_session_clear":
+            conn = self._conn()
+            try:
+                sid = str(p["session_id"])
+                scope = str(p.get("scope") or "board_only")
+                if scope not in ("board_only", "board_and_memory", "full_session"):
+                    raise ValueError(f"Unsupported clear scope: {scope}")
+                srow = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                if not srow:
+                    raise ValueError(f"Session not found: {sid}")
+                from server.hive_db import create_hive_backup
+
+                epoch = int(get_hive_meta(conn, "reset_epoch", "1") or "1")
+                snap_path = create_hive_backup(self.db_path, self.backup_dir, epoch)
+                now = utc_now()
+                conn.execute("DELETE FROM mentions WHERE session_id = ?", (sid,))
+                conn.execute("DELETE FROM posts WHERE session_id = ?", (sid,))
+                if scope in ("board_and_memory", "full_session"):
+                    conn.execute(
+                        "UPDATE agents SET last_read_seq = 0, runtime_handle = CASE WHEN provider_id='agy-native' THEN runtime_handle ELSE '' END, updated_at = ? WHERE session_id = ?",
+                        (now, sid),
+                    )
+                if scope == "full_session":
+                    conn.execute("DELETE FROM attacks WHERE session_id = ?", (sid,))
+                    conn.execute("DELETE FROM elimination_votes WHERE session_id = ?", (sid,))
+                    conn.execute("DELETE FROM provider_runs WHERE session_id = ?", (sid,))
+                    conn.execute("UPDATE clusters SET status = 'active', integrity_hp = max_integrity_hp, updated_at = ? WHERE session_id = ?", (now, sid))
+                    conn.execute("UPDATE teams SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
+                    conn.execute("UPDATE agents SET status = 'idle', tokens_used = 0, updated_at = ? WHERE session_id = ?", (now, sid))
+                    conn.execute("UPDATE sessions SET tokens_used = 0, status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
+                append_event(conn, sid, "session_cleared", {"session_id": sid, "scope": scope, "snapshot_path": snap_path, "reason": str(p.get("reason") or "")})
+                return _tool_result(
+                    f"Session {sid} cleared (scope={scope}). Backup saved to {snap_path}.",
+                    {"session_id": sid, "scope": scope, "snapshot_path": snap_path},
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_cluster_create":
+            conn = self._conn()
+            try:
+                sid = str(p["session_id"])
+                cid = str(p.get("cluster_id") or new_id("cls")).strip()
+                now = utc_now()
+                max_hp = int(p.get("max_integrity_hp") or 100)
+                conn.execute(
+                    """
+                    INSERT INTO clusters
+                        (cluster_id, session_id, name, mission, workspace_policy, workspace_path,
+                         posture_mode, dispatch_policy, integrity_hp, max_integrity_hp,
+                         token_budget, status, permissions_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    ON CONFLICT(cluster_id) DO UPDATE SET
+                        name = excluded.name,
+                        mission = excluded.mission,
+                        posture_mode = excluded.posture_mode,
+                        dispatch_policy = excluded.dispatch_policy,
+                        workspace_policy = excluded.workspace_policy,
+                        workspace_path = excluded.workspace_path,
+                        permissions_json = excluded.permissions_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        cid,
+                        sid,
+                        str(p["name"]),
+                        str(p.get("mission") or ""),
+                        str(p.get("workspace_policy") or "inherit"),
+                        str(p.get("workspace_path") or ""),
+                        str(p.get("posture_mode") or "isolated"),
+                        str(p.get("dispatch_policy") or "lead_only"),
+                        max_hp,
+                        max_hp,
+                        int(p.get("token_budget") or 0),
+                        json_dumps(p.get("permissions") or {}),
+                        now,
+                        now,
+                    ),
+                )
+                append_event(conn, sid, "cluster_created", {"cluster_id": cid, "name": p["name"]})
+                return _tool_result(
+                    f"Cluster {cid} ({p['name']}) ready.",
+                    dict(conn.execute("SELECT * FROM clusters WHERE cluster_id = ?", (cid,)).fetchone()),
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_cluster_set_relation":
+            conn = self._conn()
+            try:
+                sid = str(p["session_id"])
+                src = str(p["source_cluster_id"])
+                dst = str(p["target_cluster_id"])
+                rel = str(p["relation"])
+                notes = str(p.get("notes") or "")
+                now = utc_now()
+                pairs = [(src, dst)]
+                if p.get("bidirectional", True):
+                    pairs.append((dst, src))
+                for a, b in pairs:
+                    conn.execute(
+                        """
+                        INSERT INTO cluster_relations (session_id, source_cluster_id, target_cluster_id, relation, notes, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(session_id, source_cluster_id, target_cluster_id)
+                        DO UPDATE SET relation = excluded.relation, notes = excluded.notes, updated_at = excluded.updated_at
+                        """,
+                        (sid, a, b, rel, notes, now),
+                    )
+                append_event(conn, sid, "relation_updated", {"source": src, "target": dst, "relation": rel})
+                return _tool_result(f"Relation {src} <-> {dst} set to {rel}.", {"source": src, "target": dst, "relation": rel})
+            finally:
+                conn.close()
+
+        if name == "agora_team_create":
+            conn = self._conn()
+            try:
+                sid = str(p["session_id"])
+                tid = str(p.get("team_id") or new_id("tm")).strip()
+                now = utc_now()
+                conn.execute(
+                    """
+                    INSERT INTO teams
+                        (team_id, session_id, cluster_id, name, alignment_json, mention_policy,
+                         quorum_k, private_room_enabled, status, permissions_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    ON CONFLICT(team_id) DO UPDATE SET
+                        cluster_id = excluded.cluster_id,
+                        name = excluded.name,
+                        alignment_json = excluded.alignment_json,
+                        mention_policy = excluded.mention_policy,
+                        quorum_k = excluded.quorum_k,
+                        private_room_enabled = excluded.private_room_enabled,
+                        permissions_json = excluded.permissions_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        tid,
+                        sid,
+                        p.get("cluster_id") or None,
+                        str(p["name"]),
+                        json_dumps(p.get("alignment") or {}),
+                        str(p.get("mention_policy") or "all"),
+                        int(p.get("quorum_k") or 2),
+                        1 if p.get("private_room_enabled", True) else 0,
+                        json_dumps(p.get("permissions") or {}),
+                        now,
+                        now,
+                    ),
+                )
+                append_event(conn, sid, "team_created", {"team_id": tid, "cluster_id": p.get("cluster_id"), "name": p["name"]})
+                return _tool_result(
+                    f"Team {tid} ({p['name']}) ready.",
+                    dict(conn.execute("SELECT * FROM teams WHERE team_id = ?", (tid,)).fetchone()),
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_agent_register":
+            conn = self._conn()
+            try:
+                sid = str(p["session_id"])
+                pid = str(p["provider_id"])
+                mid = str(p["model_id"])
+                if not p.get("skip_model_check"):
+                    self.registry.assert_model_available(conn, pid, mid)
+                aid = str(p.get("agent_id") or new_id("ag")).strip()
+                now = utc_now()
+                role = str(p.get("role") or "worker")
+                cid = p.get("cluster_id") or None
+                tid = p.get("team_id") or None
+                conn.execute(
+                    """
+                    INSERT INTO agents
+                        (agent_id, session_id, cluster_id, team_id, display_name, role,
+                         provider_id, model_id, effort, brief, runtime_handle,
+                         workspace_mode, workspace_path, status, permissions_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)
+                    """,
+                    (
+                        aid, sid, cid, tid, str(p["display_name"]), role,
+                        pid, mid, str(p.get("effort") or "medium"), str(p.get("brief") or ""),
+                        str(p.get("runtime_handle") or ""), str(p.get("workspace_mode") or "inherit"),
+                        str(p.get("workspace_path") or ""), json_dumps(p.get("permissions") or {}), now, now,
+                    ),
+                )
+                if cid and role == "cluster_lead":
+                    conn.execute("UPDATE clusters SET lead_agent_id = ? WHERE cluster_id = ?", (aid, cid))
+                if tid and role == "team_lead":
+                    conn.execute("UPDATE teams SET lead_agent_id = ? WHERE team_id = ?", (aid, tid))
+                compiled = compile_agent_prompt(conn, aid)
+                append_event(conn, sid, "agent_registered", {"agent_id": aid, "provider_id": pid, "model_id": mid, "cluster_id": cid, "team_id": tid})
+                return _tool_result(
+                    f"Registered {aid} ({p['display_name']}) on {pid}:{mid} (topology={compiled['topology_kind']}).",
+                    {
+                        "agent": dict(conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()),
+                        "compiled_prompt": compiled,
+                    },
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_agent_update":
+            conn = self._conn()
+            try:
+                aid = str(p["agent_id"])
+                upd = p.get("updates") or {}
+                allowed = {"display_name", "role", "cluster_id", "team_id", "effort", "brief", "runtime_handle", "status", "workspace_mode", "workspace_path"}
+                cols, vals = [], []
+                for k, v in upd.items():
+                    if k in allowed:
+                        cols.append(f"{k} = ?")
+                        vals.append(v)
+                if cols:
+                    cols.append("updated_at = ?")
+                    vals.extend([utc_now(), aid])
+                    conn.execute(f"UPDATE agents SET {', '.join(cols)} WHERE agent_id = ?", vals)
+                row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+                if not row:
+                    raise ValueError(f"Agent not found: {aid}")
+                return _tool_result(f"Updated agent {aid}.", dict(row))
+            finally:
+                conn.close()
+
+        if name == "agora_manage_permissions":
+            conn = self._conn()
+            try:
+                res = manage_permissions(
+                    conn,
+                    session_id=str(p.get("session_id") or ""),
+                    target_kind=str(p["target_kind"]),
+                    target_id=str(p["target_id"]),
+                    action=str(p["action"]),
+                    permissions=p.get("permissions"),
+                    actor=str(p.get("actor") or "coordinator"),
+                    reason=str(p.get("reason") or ""),
+                )
+                return _tool_result(
+                    f"Permissions {res['action']} on {res['target_kind']}:{res['target_id']} applied.",
+                    res,
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_compile_prompt":
+            conn = self._conn()
+            try:
+                compiled = compile_agent_prompt(conn, str(p["agent_id"]))
+                return _tool_result(
+                    f"Compiled {compiled['topology_kind']} prompt for {compiled['agent_id']} (sha256={compiled['sha256'][:12]}).",
+                    compiled,
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_post":
+            conn = self._conn()
+            try:
+                res = post_message(
+                    conn,
+                    session_id=str(p["session_id"]),
+                    channel=str(p.get("channel") or "#public"),
+                    author_agent_id=str(p.get("author_agent_id") or ""),
+                    author_kind=str(p.get("author_kind") or "agent"),
+                    body=str(p["body"]),
+                    post_type=str(p.get("post_type") or "message"),
+                    reply_to_seq=p.get("reply_to_seq"),
+                )
+                return _tool_result(
+                    f"Posted #{res['seq']} to {res['channel']} (routed {len(res['mentions'])} mention(s)).",
+                    res,
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_read_board":
+            conn = self._conn()
+            try:
+                sid = str(p["session_id"])
+                since = int(p.get("since_seq") or 0)
+                limit = max(1, min(200, int(p.get("limit") or 50)))
+                ch = str(p.get("channel") or "").strip()
+                if ch:
+                    rows = conn.execute(
+                        "SELECT * FROM posts WHERE session_id = ? AND channel = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                        (sid, ch, since, limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM posts WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                        (sid, since, limit),
+                    ).fetchall()
+                posts = []
+                for r in rows:
+                    pd = dict(r)
+                    pd["citations"] = json_loads(pd.pop("citations_json", "[]"), [])
+                    pd["metadata"] = json_loads(pd.pop("metadata_json", "{}"), {})
+                    posts.append(pd)
+                acked = 0
+                if p.get("ack_agent_id"):
+                    max_seq = posts[-1]["seq"] if posts else since
+                    acked = mark_mentions_acknowledged(conn, sid, str(p["ack_agent_id"]), max_seq)
+                return _tool_result(
+                    f"Read {len(posts)} post(s) (acked={acked}).",
+                    {"posts": posts, "acked_mentions": acked},
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_poll_wakeups":
+            conn = self._conn()
+            try:
+                plan = compute_wakeup_plan(conn, str(p["session_id"]))
+                return _tool_result(
+                    f"Wakeup plan: agy={len(plan['agy_native_wakeups'])}, external={len(plan['external_wakeups'])}, slots={plan['available_slots']}.",
+                    plan,
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_dispatch_external":
+            conn = self._conn()
+            try:
+                results = self.registry.dispatch_external_agents(
+                    conn,
+                    session_id=str(p["session_id"]),
+                    agent_ids=[str(x) for x in (p.get("agent_ids") or [])],
+                    task_prompt=str(p.get("task_prompt") or ""),
+                    receipts_dir=self.receipts_dir,
+                    channel=str(p.get("channel") or "#public"),
+                    auto_post=bool(p.get("auto_post", True)),
+                )
+                ok_count = sum(1 for r in results if r.get("ok"))
+                return _tool_result(
+                    f"Dispatched {len(results)} external worker(s): {ok_count} succeeded.",
+                    {"results": results},
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_cluster_attack":
+            conn = self._conn()
+            try:
+                res = submit_cluster_attack(
+                    conn,
+                    session_id=str(p["session_id"]),
+                    attacker_cluster_id=str(p["attacker_cluster_id"]),
+                    target_cluster_id=str(p["target_cluster_id"]),
+                    attacker_agent_id=str(p.get("attacker_agent_id") or ""),
+                    attack_type=str(p["attack_type"]),
+                    evidence=str(p["evidence"]),
+                    target_ref=str(p.get("target_ref") or ""),
+                )
+                return _tool_result(f"Attack {res['attack_id']} submitted against {res['target_cluster_id']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_cluster_defend":
+            conn = self._conn()
+            try:
+                res = submit_cluster_defense(
+                    conn,
+                    attack_id=str(p["attack_id"]),
+                    defender_agent_id=str(p.get("defender_agent_id") or ""),
+                    defense_text=str(p["defense_text"]),
+                )
+                return _tool_result(f"Defense recorded for attack {res['attack_id']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_adjudicate_attack":
+            conn = self._conn()
+            try:
+                res = adjudicate_attack(
+                    conn,
+                    attack_id=str(p["attack_id"]),
+                    arbiter_id=str(p.get("arbiter_id") or "arbiter"),
+                    verdict=str(p["verdict"]),
+                    damage=p.get("damage"),
+                    rationale=str(p.get("rationale") or ""),
+                    plugin_data_dir=self.data_dir,
+                )
+                return _tool_result(f"Attack {res['attack_id']} adjudicated: {res['verdict']} (damage={res['damage']}).", res)
+            finally:
+                conn.close()
+
+        if name == "agora_vote_eliminate":
+            conn = self._conn()
+            try:
+                res = cast_elimination_vote(
+                    conn,
+                    session_id=str(p["session_id"]),
+                    target_cluster_id=str(p["target_cluster_id"]),
+                    voter_id=str(p["voter_id"]),
+                    vote=str(p["vote"]),
+                    reason=str(p.get("reason") or ""),
+                    plugin_data_dir=self.data_dir,
+                )
+                return _tool_result(
+                    f"Vote recorded on {res['target_cluster_id']} ({res['elim_votes']}/{res['required_votes']} eliminate).",
+                    res,
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_annihilate_cluster":
+            conn = self._conn()
+            try:
+                res = annihilate_cluster(
+                    conn,
+                    session_id=str(p["session_id"]),
+                    cluster_id=str(p["cluster_id"]),
+                    disposition=str(p.get("disposition") or "archive"),
+                    reason=str(p.get("reason") or ""),
+                    actor=str(p.get("actor") or "coordinator"),
+                    victor_cluster_id=str(p.get("victor_cluster_id") or ""),
+                    plugin_data_dir=self.data_dir,
+                )
+                return _tool_result(f"Cluster {res['cluster_id']}: {res['status']} ({res.get('disposition_detail', '')}).", res)
+            finally:
+                conn.close()
+
+        if name == "agora_verify_nway":
+            conn = self._conn()
+            try:
+                res = verify_nway_panel(conn, str(p["session_id"]))
+                return _tool_result(f"N-way verification: {res['status']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_reset_status":
+            conn = self._conn()
+            try:
+                st = get_active_grant_status(conn, self._default_conversation_id(str(p.get("conversation_id") or "")))
+                return _tool_result(f"Hive reset grant mode={st['mode']}, pending={len(st['pending_requests'])}.", st)
+            finally:
+                conn.close()
+
+        if name == "agora_hive_reset":
+            res = execute_hive_reset(
+                self.db_path,
+                self.backup_dir,
+                conversation_id=self._default_conversation_id(str(p.get("conversation_id") or "")),
+                request_id=str(p.get("request_id") or ""),
+                mode=str(p.get("mode") or "snapshot_reset"),
+                reason=str(p.get("reason") or ""),
+                confirm_request_only=bool(p.get("confirm_request_only", False)),
+            )
+            return _tool_result(
+                f"Hive reset status: {res['status']}.",
+                res,
+                is_error=(res["status"] == "APPROVAL_REQUIRED" and not p.get("confirm_request_only")),
+            )
+
+        # ---- App-only handlers ----
+        if name == "agora_app_resolve_reset":
+            conn = self._conn()
+            try:
+                req_id = str(p.get("request_id") or "").strip()
+                scope = str(p["scope"])
+                if req_id:
+                    res = resolve_reset_request(conn, req_id, scope, granted_via="app_ui")
+                elif scope in ("one_time", "session"):
+                    res = grant_direct_scope(conn, self._default_conversation_id(str(p.get("conversation_id") or "")), scope, granted_via="app_ui")
+                else:
+                    res = revoke_session_grants(conn, self._default_conversation_id(str(p.get("conversation_id") or "")), actor="app_ui")
+                return _tool_result(f"Reset grant updated: {scope}", res)
+            finally:
+                conn.close()
+
+        if name == "agora_app_revoke_reset_grant":
+            conn = self._conn()
+            try:
+                res = revoke_session_grants(conn, self._default_conversation_id(str(p.get("conversation_id") or "")), actor="app_ui")
+                return _tool_result("Revoked active reset grants.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_app_post_user":
+            conn = self._conn()
+            try:
+                res = post_message(
+                    conn,
+                    session_id=str(p["session_id"]),
+                    channel=str(p.get("channel") or "#public"),
+                    author_agent_id="",
+                    author_kind="user",
+                    body=str(p["body"]),
+                    reply_to_seq=p.get("reply_to_seq"),
+                    author_display="User",
+                )
+                return _tool_result(f"User posted #{res['seq']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_app_control_session":
+            act = str(p["action"])
+            payload = dict(p.get("payload") or {})
+            sid = str(p.get("session_id") or payload.get("session_id") or "")
+            if act in ("pause", "resume"):
+                return self._dispatch_tool("agora_session_control", {"session_id": sid, "action": act})
+            if act == "clear":
+                return self._dispatch_tool("agora_session_clear", {"session_id": sid, "scope": payload.get("scope", "board_only"), "reason": "user_ui"})
+            if act == "close":
+                return self._dispatch_tool("agora_session_close", {"session_id": sid, "summary": payload.get("summary", "Closed from Agora UI.")})
+            if act == "create":
+                return self._dispatch_tool("agora_session_create", payload)
+            if act == "annihilate":
+                return self._dispatch_tool(
+                    "agora_annihilate_cluster",
+                    {
+                        "session_id": sid,
+                        "cluster_id": payload.get("cluster_id"),
+                        "disposition": payload.get("disposition", "archive"),
+                        "reason": payload.get("reason", "Manual user approval in Agora UI"),
+                        "actor": "user_ui",
+                    },
+                )
+            raise ValueError(f"Unknown app session action: {act}")
+
+        if name == "agora_app_manage_entity":
+            act = str(p["action"])
+            payload = dict(p.get("payload") or {})
+            mapping = {
+                "create_cluster": "agora_cluster_create",
+                "create_team": "agora_team_create",
+                "register_agent": "agora_agent_register",
+                "manage_permissions": "agora_manage_permissions",
+                "set_relation": "agora_cluster_set_relation",
+                "vote_eliminate": "agora_vote_eliminate",
+            }
+            if act not in mapping:
+                raise ValueError(f"Unsupported entity action: {act}")
+            return self._dispatch_tool(mapping[act], payload)
+
+        if name == "agora_app_configure_provider":
+            if p["action"] == "probe_all":
+                return self._dispatch_tool("agora_probe_providers", {})
+            return self._dispatch_tool(
+                "agora_configure_provider",
+                {
+                    "provider_id": p["provider_id"],
+                    "enabled": p.get("enabled"),
+                    "config": p.get("config"),
+                },
+            )
+
+        raise ValueError(f"Unknown tool: {name}")
+
+
+class McpStdioServer:
+    def __init__(self, service: AgoraService) -> None:
+        self.service = service
+        self._write_lock = threading.Lock()
+
+    def _send(self, msg: dict[str, Any]) -> None:
+        raw = (json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._write_lock:
+            sys.stdout.buffer.write(raw)
+            sys.stdout.buffer.flush()
+
+    def _reply(self, req_id: Any, result: Any) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def _error(self, req_id: Any, code: int, message: str) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+    def handle_message(self, msg: dict[str, Any]) -> None:
+        method = msg.get("method")
+        req_id = msg.get("id")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        if method == "initialize":
+            self._reply(
+                req_id,
+                {
+                    "protocolVersion": params.get("protocolVersion") or PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                    },
+                    "serverInfo": SERVER_INFO,
+                },
+            )
+            return
+
+        if method and method.startswith("notifications/"):
+            return
+
+        if method == "ping":
+            self._reply(req_id, {})
+            return
+
+        if method == "tools/list":
+            self._reply(req_id, {"tools": self.service.tool_definitions()})
+            return
+
+        if method == "tools/call":
+            tname = str(params.get("name") or "")
+            targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            self._reply(req_id, self.service.call_tool(tname, targs))
+            return
+
+        if method == "resources/list":
+            self._reply(
+                req_id,
+                {
+                    "resources": [
+                        {
+                            "uri": APP_URI,
+                            "name": "Agora Hive Board",
+                            "description": "Interactive Agora Hive & Swarm UI (aux_pane & global).",
+                            "mimeType": "text/html;profile=mcp-app",
+                            "_meta": {"ui": {"prefersBorder": False}},
+                        }
+                    ]
+                },
+            )
+            return
+
+        if method == "resources/read":
+            uri = str(params.get("uri") or "")
+            if uri == APP_URI:
+                self._reply(
+                    req_id,
+                    {
+                        "contents": [
+                            {
+                                "uri": APP_URI,
+                                "mimeType": "text/html;profile=mcp-app",
+                                "text": self.service.read_app_html(),
+                                "_meta": {"ui": {"prefersBorder": False}},
+                            }
+                        ]
+                    },
+                )
+            else:
+                self._error(req_id, -32002, f"Resource not found: {uri}")
+            return
+
+        if req_id is not None:
+            self._error(req_id, -32601, f"Method not found: {method}")
+
+    def run_forever(self) -> int:
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                break
+            text = line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            try:
+                msg = json.loads(text)
+            except ValueError:
+                sys.stderr.write("agora-mcp: ignored malformed JSON line\n")
+                sys.stderr.flush()
+                continue
+            if not isinstance(msg, dict):
+                continue
+            try:
+                self.handle_message(msg)
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
+                if "id" in msg:
+                    self._error(msg.get("id"), -32603, "Internal server error")
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Agora MCP stdio server")
+    parser.add_argument("--data-dir", default="", help="Persistent data directory (defaults to PLUGIN_DATA).")
+    args = parser.parse_args(argv)
+    data_dir = Path(args.data_dir) if args.data_dir else get_default_data_dir()
+    service = AgoraService(data_dir)
+    server = McpStdioServer(service)
+    return server.run_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
