@@ -467,7 +467,9 @@
 .pane .hv-svg.fresh .hv-ln.beam { animation: hv-fade .35s ease-out; }
 .pane .hv-bd { fill: color-mix(in srgb, var(--o2-info) 70%, var(--o2-fg)); opacity: .9; }
 .pane .hv-ah { fill: var(--o2-warn); opacity: .6; }
-.pane .hv-ah.attack { fill: var(--o2-bad); opacity: .75; }
+.pane .hv-ah.attack { fill: var(--o2-bad); opacity: .82; }
+.pane .hv-ah.counter { fill: var(--df-cnt); opacity: .9; }
+.pane .hv-ah.defense { fill: var(--df-def); opacity: .9; }
 @keyframes hv-march { to { stroke-dashoffset: -8; } }
 @keyframes hv-fade { from { opacity: 0; } }
 .pane .hv-bee {

@@ -52,8 +52,6 @@ IMMUTABLE_DENIED_TARGETS: tuple[str, ...] = (
     "agora.sqlite3-wal",
     "agora.sqlite3-shm",
     "backups/",
-    "hooks/enforce_agora.py",
-    "hooks.json",
     "hive_reset_grants",
 )
 
@@ -77,11 +75,26 @@ def _validate_custom_key(key: str) -> str:
             f"Invalid custom permission key {key!r}; use letters/digits/_ . : - (max 64 chars)."
         )
     lower = cleaned.lower()
-    if any(tok in lower for tok in ("hive_reset", "bypass_hook", "tamper_db")):
+    # Reserve exact/override safety-floor identifiers without blocking benign names like hive_reset_audit.
+    reserved_exact = {"hive_reset", "allow_hive_reset", "override_hive_reset", "bypass_hook", "tamper_db", "disable_safety_floor"}
+    is_override_safety = (
+        lower in reserved_exact
+        or (("override" in lower or "bypass" in lower or "disable" in lower or "tamper" in lower)
+            and any(t in lower for t in ("hive_reset", "reset_grant", "hook", "sqlite", "db")))
+    )
+    if is_override_safety:
         raise PermissionErrorAgora(
             f"Custom permission key {cleaned!r} cannot override immutable Hive safety invariants."
         )
     return cleaned
+
+
+def _strict_perm_bool(key: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise PermissionErrorAgora(
+            f"Permission {key!r} must be a boolean (true/false), got {type(value).__name__} ({value!r})."
+        )
+    return value
 
 
 def _merge_layer(
@@ -97,8 +110,16 @@ def _merge_layer(
                 eff_custom[ck] = cv
                 sources[f"custom.{ck}"] = layer_name
         elif k in BUILTIN_PERMISSION_KEYS:
-            effective[k] = bool(v)
-            sources[k] = layer_name
+            if isinstance(v, bool):
+                effective[k] = v
+                sources[k] = layer_name
+            elif isinstance(v, int) and v in (0, 1):
+                effective[k] = bool(v)
+                sources[k] = layer_name
+            else:
+                raise PermissionErrorAgora(
+                    f"Permission {k!r} in {layer_name} must be a boolean (true/false), got {v!r}."
+                )
 
 
 def resolve_effective_permissions(conn: sqlite3.Connection, agent_id: str) -> dict[str, Any]:
@@ -256,7 +277,7 @@ def manage_permissions(
                     custom[_validate_custom_key(ck)] = cv if cv is not None else True
                 updated["custom"] = custom
             elif k in BUILTIN_PERMISSION_KEYS:
-                updated[k] = True if v is None else bool(v)
+                updated[k] = True if v is None else _strict_perm_bool(k, v)
             else:
                 # Allow granting custom permission keys directly with shorthand.
                 custom[_validate_custom_key(k)] = True if v is None else v
@@ -282,7 +303,7 @@ def manage_permissions(
                     cleaned_custom[_validate_custom_key(ck)] = cv
                 updated["custom"] = cleaned_custom
             elif k in BUILTIN_PERMISSION_KEYS:
-                updated[k] = bool(v)
+                updated[k] = _strict_perm_bool(k, v)
             else:
                 raise PermissionErrorAgora(
                     f"Unknown built-in permission {k!r}; use action='create_custom' or nest under 'custom'."

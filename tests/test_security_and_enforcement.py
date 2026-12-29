@@ -46,69 +46,35 @@ class TestSecurityAndEnforcement(unittest.TestCase):
     # --- B1: conversation_id sync across hook, AgoraService, and auth_gate ---
 
     def test_b1_conversation_id_sync_and_strict_request_binding(self):
-        hook_conv = "conv-sync-987"
-        res = self._run_hook(
-            {
-                "hookEventName": "PreToolUse",
-                "conversationId": hook_conv,
-                "toolCall": {"name": "read_file", "args": {"Path": "/tmp/notes.txt"}},
-            }
-        )
-        self.assertEqual(res["decision"], "allow")
-
-        conn = connect_db(self.svc.db_path)
-        try:
-            self.assertEqual(get_hive_meta(conn, "active_conversation_id", ""), hook_conv)
-        finally:
-            conn.close()
-
-        # Without ANTIGRAVITY_CONVERSATION_ID env var, AgoraService resolves the hook-persisted ID.
+        # Global hive_meta.active_conversation_id MUST NOT leak across conversations.
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
-            self.assertEqual(self.svc._default_conversation_id(), hook_conv)
+            self.assertEqual(self.svc._default_conversation_id(), "")
+            self.assertEqual(self.svc._default_conversation_id(fallback_default=True), "default")
             self.assertEqual(self.svc._default_conversation_id("explicit-conv"), "explicit-conv")
 
-            # Create a reset ticket under hook_conv; approve via app UI without passing conversation_id.
+            # Create a reset ticket explicitly under conv-bound-X; approve strictly binds to it.
             ticket = self.svc.call_tool(
                 "agora_hive_reset",
-                {"confirm_request_only": True, "reason": "sync test"},
+                {"conversation_id": "conv-bound-X", "confirm_request_only": True, "reason": "sync test"},
             )
             self.assertFalse(ticket["isError"])
             req_id = ticket["structuredContent"]["request_id"]
-            self.assertEqual(ticket["structuredContent"]["conversation_id"], hook_conv)
+            self.assertEqual(ticket["structuredContent"]["conversation_id"], "conv-bound-X")
 
             approved = self.svc.call_tool(
                 "agora_app_resolve_reset",
                 {"request_id": req_id, "scope": "one_time"},
             )
             self.assertFalse(approved["isError"])
-            self.assertEqual(approved["structuredContent"]["conversation_id"], hook_conv)
+            self.assertEqual(approved["structuredContent"]["conversation_id"], "conv-bound-X")
 
-        # Hook check for the same conversation now sees the active one_time grant and allows reset.
-        hook_allow = self._run_hook(
-            {
-                "hookEventName": "PreToolUse",
-                "conversationId": hook_conv,
-                "lastUserInput": "summarize",
-                "toolCall": {"name": "agora_hive_reset", "args": {}},
-            }
-        )
-        self.assertEqual(hook_allow["decision"], "allow")
-
-        # Hook check for a DIFFERENT conversation MUST still deny!
-        hook_deny = self._run_hook(
-            {
-                "hookEventName": "PreToolUse",
-                "conversationId": "conv-other-000",
-                "lastUserInput": "summarize",
-                "toolCall": {"name": "agora_hive_reset", "args": {}},
-            }
-        )
-        self.assertEqual(hook_deny["decision"], "deny")
-
-        # resolve_reset_request binds strictly to req["conversation_id"] even if caller passes another conv elsewhere.
+        # Server-side auth_gate strictly isolates grants per conversation_id.
         conn = connect_db(self.svc.db_path)
         try:
+            self.assertEqual(get_active_grant_status(conn, "conv-bound-X")["mode"], "one_time")
+            self.assertEqual(get_active_grant_status(conn, "conv-other-000")["mode"], "none")
+
             req2 = request_hive_reset(conn, "conv-bound-A", reason="strict bind")
             resolved = resolve_reset_request(conn, req2["request_id"], "session", granted_via="app_ui")
             self.assertEqual(resolved["conversation_id"], "conv-bound-A")
@@ -125,43 +91,48 @@ class TestSecurityAndEnforcement(unittest.TestCase):
         finally:
             conn.close()
 
-    # --- B2: PreToolUse fail-closed on exception ---
+    # --- B2: Server-side fail-closed enforcement (replaces removed global lifecycle hooks) ---
 
-    def test_b2_pretooluse_fails_closed_on_corrupt_db(self):
-        bad_dir = Path(self.tmp.name) / "corrupt_data"
-        bad_dir.mkdir()
-        (bad_dir / "agora.sqlite3").write_bytes(b"NOT A VALID SQLITE DATABASE" * 16)
-        bad_env = dict(self.env)
-        bad_env["PLUGIN_DATA"] = str(bad_dir)
+    def test_b2_sidecar_allowlist_and_conversation_mismatch_fail_closed(self):
+        from server.sidecar_api import run_action
 
-        decision = self._run_hook(
-            {
-                "hookEventName": "PreToolUse",
-                "conversationId": "conv-corrupt",
-                "toolCall": {"name": "agora_hive_reset", "args": {}},
-            },
-            env=bad_env,
+        # Non-allowlisted model tool is denied at sidecar UI action boundary.
+        out_bad_tool = run_action(
+            self.tmp.name,
+            tool="agora_session_create",
+            args={"title": "Blocked"},
+            conversation_id="conv-a",
         )
-        self.assertEqual(decision["decision"], "deny")
-        self.assertIn("FAIL-CLOSED", decision.get("reason", ""))
+        self.assertTrue(out_bad_tool["isError"])
+        self.assertEqual(out_bad_tool["data"]["error"], "PERMISSION_DENIED")
 
-    def test_b2_pretooluse_fails_closed_on_unwritable_db_path(self):
-        # Point PLUGIN_DATA at a regular file so mkdir/sqlite init raises an exception.
-        blocker = Path(self.tmp.name) / "not_a_dir"
-        blocker.write_text("file", encoding="utf-8")
-        bad_env = dict(self.env)
-        bad_env["PLUGIN_DATA"] = str(blocker)
-
-        decision = self._run_hook(
-            {
-                "hookEventName": "PreToolUse",
-                "conversationId": "conv-unwritable",
-                "toolCall": {"name": "read_file", "args": {"Path": "/tmp/a.txt"}},
-            },
-            env=bad_env,
+        # agora_hive_reset via sidecar UI MUST set confirm_request_only=True.
+        out_reset = run_action(
+            self.tmp.name,
+            tool="agora_hive_reset",
+            args={"mode": "snapshot_reset"},
+            conversation_id="conv-a",
         )
-        self.assertEqual(decision["decision"], "deny")
-        self.assertIn("FAIL-CLOSED", decision.get("reason", ""))
+        self.assertTrue(out_reset["isError"])
+        self.assertEqual(out_reset["data"]["error"], "PERMISSION_DENIED")
+
+        # Host conversation_id mismatch is rejected fail-closed.
+        out_mismatch = run_action(
+            self.tmp.name,
+            tool="agora_hive_reset",
+            args={"confirm_request_only": True, "conversation_id": "conv-b"},
+            conversation_id="conv-a",
+        )
+        self.assertTrue(out_mismatch["isError"])
+        self.assertEqual(out_mismatch["data"]["error"], "CONVERSATION_MISMATCH")
+
+    def test_b2_server_reset_fails_closed_without_grant(self):
+        res = self.svc.call_tool(
+            "agora_hive_reset",
+            {"conversation_id": "conv-ungranted", "mode": "snapshot_reset", "reason": "no grant"},
+        )
+        self.assertTrue(res["isError"])
+        self.assertIn("APPROVAL_REQUIRED", res["content"][0]["text"])
 
     # --- B3: Dynamic permission enforcement ---
 

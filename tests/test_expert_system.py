@@ -68,8 +68,8 @@ class TestExpertSystem(unittest.TestCase):
     def test_schema_v3_tables_and_metadata(self):
         conn = connect_db(self.svc.db_path)
         try:
-            self.assertEqual(SCHEMA_VERSION, 4)
-            self.assertEqual(get_hive_meta(conn, "schema_version"), "4")
+            self.assertEqual(SCHEMA_VERSION, 5)
+            self.assertEqual(get_hive_meta(conn, "schema_version"), "5")
             tables = {
                 str(r["name"])
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()

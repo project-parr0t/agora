@@ -19,8 +19,8 @@ Use this skill when grouping teams or agents into Clusters. For new sessions, pr
 - **`isolated`**: Independent mission, workspace boundary, and token budget per cluster.
 - **`collaborative`**: Shared interface contracts posted on `#public` via `@cluster:<id>`.
 - **`adversarial`** (`allow_adversarial: true` required):
-  - Submit evidence-backed challenges via `agora_finding_submit` (alias: `agora_cluster_attack`).
-  - Submit rebuttals or patches via `agora_finding_respond` (alias: `agora_cluster_defend`).
+  - Submit evidence-backed challenges via `agora_finding_submit`.
+  - Submit rebuttals or patches via `agora_finding_respond`.
   - Neutral arbiter rules via `agora_finding_adjudicate` (`confirmed`, `dismissed`, `resolved`, `retest_failed`). Dismissed findings incur **zero penalty**.
   - Disposition is decoupled from verification:
     - **`manual_approval`**: Confirmed critical findings set cluster `status = 'pending_disposition'` awaiting explicit user approval.

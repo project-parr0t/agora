@@ -280,11 +280,27 @@ def validate_and_prepare_combat_metadata(
             if str(frow["combat_status"]) != "active":
                 raise ValueError("FIGHTER_ALREADY_SURRENDERED: Surrendered fighters cannot re-enter the brawl.")
 
-    if not combat:
+    if combat is None:
         return None, None
 
+    if isinstance(combat, str):
+        parsed_combat: Any = None
+        try:
+            parsed_combat = json.loads(combat)
+        except (ValueError, TypeError):
+            parsed_combat = None
+        if not isinstance(parsed_combat, dict):
+            raise ValueError(
+                'combat must be a nested JSON object, not a string. '
+                'Example: "combat":{"action":"attack","target_cluster_id":"<rival_cluster_id>","reply_to_seq":1}'
+            )
+        combat = parsed_combat
+
     if not isinstance(combat, dict):
-        raise ValueError("combat metadata must be an object.")
+        raise ValueError(
+            'combat must be a nested JSON object, not a string or list. '
+            'Example: "combat":{"action":"attack","target_cluster_id":"<rival_cluster_id>","reply_to_seq":1}'
+        )
 
     action = str(combat.get("action") or "").strip().lower()
     if action in DOGFIGHT_SERVER_ACTIONS:
@@ -322,7 +338,11 @@ def validate_and_prepare_combat_metadata(
     if eff_reply is None:
         eff_reply = reply_to_seq
     if eff_reply is not None:
-        eff_reply = int(eff_reply)
+        if isinstance(eff_reply, bool) or not isinstance(eff_reply, int):
+            if isinstance(eff_reply, float) and eff_reply.is_integer():
+                eff_reply = int(eff_reply)
+            else:
+                raise ValueError(f"combat.reply_to_seq must be an integer, got {eff_reply!r}.")
         rrow = conn.execute(
             "SELECT seq, channel FROM posts WHERE session_id = ? AND seq = ?",
             (session_id, eff_reply),

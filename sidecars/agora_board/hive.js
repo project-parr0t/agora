@@ -765,22 +765,38 @@
     }
 
     let findingsHtml = '';
-    if (String(session?.preset || '').toLowerCase() === 'dogfight' && snap.dogfight) {
-      const df = snap.dogfight;
-      const fChips = (df.factions || []).map((f, idx) => {
+    if (String(session?.preset || '').toLowerCase() === 'dogfight') {
+      const df = snap.dogfight || null;
+      const cm = _dfCM(snap);
+      const factions = df?.factions?.length
+        ? df.factions
+        : clusters.map((c) => {
+          const cAgents = workers.filter((a) => a.cluster_id === c.cluster_id);
+          const standing = cAgents.filter((a) => !isDeadStatus(a.status)).length;
+          return {
+            cluster_id: c.cluster_id,
+            name: c.name,
+            standing,
+            roster_size: cAgents.length,
+            combat_status: c.status === 'annihilated' ? 'eliminated' : 'active',
+          };
+        });
+      const fChips = factions.map((f) => {
         const isOut = f.combat_status === 'eliminated';
-        const isWin = df.victor && df.victor.cluster_id === f.cluster_id;
-        return `<li class="o2-runrow"><span class="df-dot" style="--df-accent:var(--df-c${idx % 6});align-self:center"></span>` +
+        const isWin = df?.victor && df.victor.cluster_id === f.cluster_id;
+        const accent = cm.get(f.cluster_id) || 'var(--sw-fg-muted)';
+        return `<li class="o2-runrow"><span class="df-dot" style="--df-accent:${accent};align-self:center"></span>` +
           `<div class="o2-runmain"><div class="o2-runtop"><b class="o2-runt">${esc(f.name)}</b>` +
           `<span class="o2-pill ${isOut ? 'bad' : isWin ? 'ok' : ''}">${isOut ? '⚑ OUT' : isWin ? '★ VICTOR' : `${f.standing} standing`}</span></div>` +
           `<p class="o2-runnote">${f.standing}/${f.roster_size} fighters active</p></div></li>`;
       }).join('');
-      const termCls = df.status === 'SURRENDER_VICTORY' || df.status === 'CONVERGENCE' ? 'ok' : df.status === 'STOPPED' ? '' : 'warn';
+      const dfStatus = df?.status || String(session?.status || 'ACTIVE').toUpperCase();
+      const termCls = dfStatus === 'SURRENDER_VICTORY' || dfStatus === 'CONVERGENCE' ? 'ok' : dfStatus === 'STOPPED' ? '' : 'warn';
       findingsHtml = `<section class="o2-run" data-testid="agora-dogfight-overview-card">` +
         `<div class="o2-runh"><span class="o2-rundot" style="background:var(--df-atk)" aria-hidden="true"></span><b>Dogfight Standings</b>` +
-        `<span class="o2-pill ${termCls}">${esc(df.status)}</span><span class="spacer"></span>` +
-        `<button type="button" class="o2-btn sm" data-open-tab="graph">Open Arena</button></div>` +
-        `<ul class="o2-runlist">${fChips}</ul></section>`;
+        `<span class="o2-pill ${termCls}">${esc(dfStatus)}</span><span class="spacer"></span>` +
+        `<button type="button" class="o2-btn sm" data-open-tab="graph">Open Brawl</button></div>` +
+        `<ul class="o2-runlist">${fChips || '<li class="o2-runrow"><p class="o2-runnote">No factions registered yet.</p></li>'}</ul></section>`;
     } else if (openFindings.length) {
       const fRows = openFindings.slice(0, 4).map((f) => {
         const sevCls = f.severity === 'critical' ? 'bad' : f.severity === 'major' ? 'warn' : '';
@@ -1502,7 +1518,7 @@
     },
   };
 
-  const DF={sessionId:null,seenSeq:-1,activeEvent:null,queue:[],generation:0,timerId:0,focusFactionId:null,inspectSeq:null,geomById:{},agentPos:{},badgeBoxes:[]};
+  const DF={sessionId:null,seenSeq:-1,activeEvent:null,queue:[],generation:0,timerId:0,focusFactionId:null,inspectSeq:null,geomById:{},agentPos:{},badgeBoxes:[],renderedFxSeq:null,renderedFxLayout:''};
   const _DF_LBL={attack:'⚔ ATTACK',defense:'🛡 DEFENSE',counter:'↺ COUNTER',proposal:'★ PROPOSAL',agreement:'✓ AGREE',surrender:'⚑ SURRENDER',elimination:'✕ OUT',conclusion:'★ CONCLUDED'};
   const _dfLbl=(a)=>_DF_LBL[String(a||'').toLowerCase()]||String(a||'').toUpperCase();
   const _dfCM=(s)=>{const m=new Map();(s?.clusters||[]).slice().sort((a,b)=>String(a.cluster_id).localeCompare(String(b.cluster_id))).forEach((c,i)=>m.set(c.cluster_id,`var(--df-c${i%6})`));return m;};
@@ -1517,7 +1533,10 @@
     return'';
   };
   const _dfDrawFx=()=>{
-    const fx=HV.root?.querySelector('.df-effects');if(!fx)return;const ev=DF.activeEvent;if(!ev){fx.innerHTML='';return;}
+    const fx=HV.root?.querySelector('.df-effects');if(!fx)return;
+    if(HV.level!=='L0'){fx.innerHTML='';DF.renderedFxSeq=null;DF.renderedFxLayout='';return;}
+    const ev=DF.activeEvent;if(!ev){fx.innerHTML='';DF.renderedFxSeq=null;DF.renderedFxLayout='';return;}
+    const layoutSig=fx.ownerSVGElement?.getAttribute('viewBox')||'';
     const still=_dfStill(),ga=ev.srcCluster?DF.geomById[ev.srcCluster]:null,gb=ev.dstCluster?DF.geomById[ev.dstCluster]:null;let h='';
     const hulls=Object.values(DF.geomById||{}).map((g)=>({x:g.bounds.minX,y:g.bounds.minY,w:g.bounds.maxX-g.bounds.minX,h:g.bounds.maxY-g.bounds.minY})),avoid=(DF.badgeBoxes||[]).concat(hulls);
     const nodeCands=(g)=>[[g.cx,Math.max(14,g.bounds.minY-14)],[g.cx,g.bounds.maxY+26],[g.cx,g.bounds.minY-30]];
@@ -1537,22 +1556,24 @@
     else if(ev.action==='elimination'&&gb){if(!still){gb.exposedEdges.slice(0,6).forEach((e)=>{h+=`<line class="df-fragment" x1="${e.x1.toFixed(1)}" y1="${e.y1.toFixed(1)}" x2="${e.x2.toFixed(1)}" y2="${e.y2.toFixed(1)}" style="--dx:${(e.nx*18).toFixed(1)}px;--dy:${(e.ny*18).toFixed(1)}px"/>`;});}h+=_dfPlacePill(fx,'elimination',nodeCands(gb),avoid);}
     else if(['proposal','agreement','conclusion'].includes(ev.action)&&ga){h+=_dfPlacePill(fx,ev.action,nodeCands(ga),avoid);}
     fx.innerHTML=h;
+    DF.renderedFxSeq=ev.seq??null;
+    DF.renderedFxLayout=layoutSig;
   };
   const _dfIsLive=()=>HV.args?.replayIdx==null&&DF.inspectSeq==null;
   const _dfDrain=()=>{
-    DF.timerId=0;if(!DF.queue.length)return;const ev=DF.queue.shift(),gen=DF.generation;DF.activeEvent=ev;_dfDrawFx();_dfRenderHud();HV.args?.hooks?.onDogfightSpotlight?.(ev.seq,_dfIsLive());
+    DF.timerId=0;if(!DF.queue.length)return;const ev=DF.queue.shift(),gen=DF.generation;DF.activeEvent=ev;DF.renderedFxSeq=null;_dfDrawFx();_dfRenderHud();HV.args?.hooks?.onDogfightSpotlight?.(ev.seq,_dfIsLive());
     const dur=_dfStill()?180:(ev.action==='counter'?1800:1450);
-    if(DF.queue.length)DF.timerId=setTimeout(()=>{DF.timerId=0;if(gen===DF.generation)_dfDrain();},dur);
+    DF.timerId=setTimeout(()=>{DF.timerId=0;if(gen===DF.generation)_dfDrain();},dur);
   };
   const _dfEnqueue=(ev,imm=false)=>{
-    if(!ev)return;if(imm){_dfCancel();DF.activeEvent=ev;_dfDrawFx();_dfRenderHud();HV.args?.hooks?.onDogfightSpotlight?.(ev.seq,_dfIsLive());return;}
+    if(!ev)return;if(imm){_dfCancel();DF.activeEvent=ev;DF.renderedFxSeq=null;_dfDrawFx();_dfRenderHud();HV.args?.hooks?.onDogfightSpotlight?.(ev.seq,_dfIsLive());return;}
     const cr=['surrender','elimination','conclusion'];
     if(DF.queue.length>=6){const i=DF.queue.findIndex((x)=>!cr.includes(x.action));if(i>=0)DF.queue.splice(i,1);else if(!cr.includes(ev.action))return;}
     DF.queue.push(ev);if(!DF.timerId)_dfDrain();
   };
   const _dfRenderHud=()=>{
     const hud=HV.root?.querySelector('.df-hud');if(!hud||!HV.args?.snap)return;
-    const{snap,replayIdx,posts}=HV.args,isDf=String(snap.session?.preset||'').toLowerCase()==='dogfight';hud.hidden=!isDf;if(!isDf)return;
+    const{snap,replayIdx,posts}=HV.args,isDf=String(snap.session?.preset||'').toLowerCase()==='dogfight';hud.hidden=!isDf||HV.level!=='L0';if(!isDf||HV.level!=='L0')return;
     const df=snap.dogfight||{},rs=computeReplayState(snap,replayIdx,posts),cm=_dfCM(snap);
     const nm=new Map((snap.clusters||[]).map((c)=>[c.cluster_id,c.name])),am=new Map((snap.agents||[]).map((a)=>[a.agent_id,a.display_name||a.agent_id]));
     const chips=(df.factions||[]).map((f)=>{const cst=rs.clusters.get(f.cluster_id),st=replayIdx!=null&&cst?.standing!=null?cst.standing:f.standing,out=st<=0&&f.roster_size>0,win=replayIdx==null&&df.victor?.cluster_id===f.cluster_id,foc=DF.focusFactionId===f.cluster_id;
@@ -1866,13 +1887,13 @@
     return layout;
   }
 
-  function _arrowHead(fx, fy, x, y, cls) {
+  function _arrowHead(fx, fy, x, y, cls, style = '') {
     const l = Math.hypot(x - fx, y - fy) || 1;
     const tx = (x - fx) / l;
     const ty = (y - fy) / l;
     const bx = x - tx * 8;
     const by = y - ty * 8;
-    return `<path class="hv-ah${cls ? ' ' + cls : ''}" d="M${x.toFixed(1)} ${y.toFixed(1)}L${(bx - ty * 3.8).toFixed(1)} ${(by + tx * 3.8).toFixed(1)}L${(bx + ty * 3.8).toFixed(1)} ${(by - tx * 3.8).toFixed(1)}Z"/>`;
+    return `<path class="hv-ah${cls ? ' ' + cls : ''}"${style} d="M${x.toFixed(1)} ${y.toFixed(1)}L${(bx - ty * 3.8).toFixed(1)} ${(by + tx * 3.8).toFixed(1)}L${(bx + ty * 3.8).toFixed(1)} ${(by - tx * 3.8).toFixed(1)}Z"/>`;
   }
 
   function _buildIslandsModel(snap, rs) {
@@ -2808,6 +2829,7 @@
 
     // Route renderer: Royal Hive Org Chart for expert_system vs Tactical Honeycomb Archipelago otherwise.
     if (isExpert) {
+      DF.geomById = {};
       viewEl.hidden = true;
       focusConnsEl.hidden = true;
       orgHost.hidden = false;
@@ -2978,20 +3000,31 @@
 
       // Event-driven Adversarial Overlays (port-to-port arrows + hex-edge shields + collision-free ×N badges)
       const pairCounts = new Map();
+      const defenseShields = new Map();
       if (isDf) {
-        const upToSeq = (replayIdx != null && curPost) ? Number(curPost.seq) : Infinity;
+        const upToSeq = replayIdx != null ? (curPost ? Number(curPost.seq) : -1) : Infinity;
         for (const post of posts || []) {
           if (Number(post.seq) > upToSeq) continue;
           const ev = _dfExtractEvent(post, agentById);
-          if (!ev || !ev.srcCluster || !ev.dstCluster || ev.srcCluster === ev.dstCluster) continue;
-          if (!geomById[ev.srcCluster] || !geomById[ev.dstCluster]) continue;
-          if (!['attack', 'counter', 'defense'].includes(ev.action)) continue;
+          if (!ev || !ev.srcCluster || !geomById[ev.srcCluster]) continue;
+          if (ev.action === 'defense') {
+            const dk = `${ev.srcCluster}|${ev.dstCluster || ''}`;
+            defenseShields.set(dk, { defId: ev.srcCluster, attackerId: (ev.dstCluster && ev.dstCluster !== ev.srcCluster && geomById[ev.dstCluster]) ? ev.dstCluster : '' });
+            continue;
+          }
+          if (!ev.dstCluster || ev.srcCluster === ev.dstCluster || !geomById[ev.dstCluster]) continue;
+          if (!['attack', 'counter'].includes(ev.action)) continue;
           const pk = `${ev.srcCluster}->${ev.dstCluster}`;
           const cur = pairCounts.get(pk) || { srcId: ev.srcCluster, dstId: ev.dstCluster, count: 0, defended: false, kind: ev.action };
           cur.count++;
-          if (ev.action === 'defense') cur.defended = true;
           cur.kind = ev.action;
           pairCounts.set(pk, cur);
+        }
+        for (const ds of defenseShields.values()) {
+          if (ds.attackerId) {
+            const inc = pairCounts.get(`${ds.attackerId}->${ds.defId}`);
+            if (inc) inc.defended = true;
+          }
         }
       } else {
         for (const fnd of openFindingsList) {
@@ -2999,7 +3032,7 @@
           const dstId = fnd.target_cluster_id;
           if (!srcId || !dstId || srcId === dstId || !geomById[srcId] || !geomById[dstId]) continue;
           const pk = `${srcId}->${dstId}`;
-          const cur = pairCounts.get(pk) || { srcId, dstId, count: 0, defended: false };
+          const cur = pairCounts.get(pk) || { srcId, dstId, count: 0, defended: false, kind: 'attack' };
           cur.count++;
           if (fnd.status === 'challenged' || fnd.status === 'patch_submitted') cur.defended = true;
           pairCounts.set(pk, cur);
@@ -3022,15 +3055,34 @@
         const d = `M${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q${mx.toFixed(1)} ${my.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
         const dimArr = (focusId && p.srcId !== focusId && p.dstId !== focusId) ? ' df-dim' : '';
         const drawCls = fresh && !still ? ' fresh df-draw-in' : '';
-        const strokeAttr = isDf ? ` style="stroke:${p.kind === 'counter' ? 'var(--df-cnt)' : p.kind === 'defense' ? 'var(--df-def)' : (dfColors.get(p.srcId) || 'var(--df-atk)')}"` : '';
-        attacksSvg += `<path class="hv-atk-line${drawCls}${dimArr}" pathLength="1" d="${d}"${strokeAttr}/>` +
-          _arrowHead(mx, my, p2.x, p2.y, `attack${dimArr}`);
-        if (p.defended) {
+        const pathLenAttr = drawCls ? ' pathLength="1"' : '';
+        const arrowColor = isDf ? (p.kind === 'counter' ? 'var(--df-cnt)' : (dfColors.get(p.srcId) || 'var(--df-atk)')) : '';
+        const strokeAttr = arrowColor ? ` style="stroke:${arrowColor}"` : '';
+        const headStyle = arrowColor ? ` style="fill:${arrowColor}"` : '';
+        const headKind = p.kind === 'counter' ? 'counter' : 'attack';
+        attacksSvg += `<path class="hv-atk-line${drawCls}${dimArr}"${pathLenAttr} d="${d}"${strokeAttr}/>` +
+          _arrowHead(mx, my, p2.x, p2.y, `${headKind}${dimArr}`, headStyle);
+        if (!isDf && p.defended) {
           const sh = _buildHexShield(gb, ga.cx, ga.cy, 6);
           if (sh.path) shieldsSvg += `<path class="hv-shield" d="${sh.path}"/>`;
           if (sh.bbox) shieldBoxes.push(sh.bbox);
         }
         if (p.count > 1) plannedArrows.push({ p, p1, p2, mx, my, dx, dy, len });
+      }
+      if (isDf) {
+        for (const ds of defenseShields.values()) {
+          const gDef = geomById[ds.defId];
+          if (!gDef) continue;
+          const dimSh = (focusId && ds.defId !== focusId && ds.attackerId !== focusId) ? ' df-dim' : '';
+          if (ds.attackerId && geomById[ds.attackerId]) {
+            const gAtk = geomById[ds.attackerId];
+            const sh = _buildHexShield(gDef, gAtk.cx, gAtk.cy, 6);
+            if (sh.path) shieldsSvg += `<path class="hv-shield${dimSh}" d="${sh.path}"/>`;
+            if (sh.bbox) shieldBoxes.push(sh.bbox);
+          } else {
+            shieldsSvg += `<path class="hv-shield${dimSh}" d="${gDef.hullPath}"/>`;
+          }
+        }
       }
       DF.geomById = geomById;
 
@@ -3064,6 +3116,7 @@
       }
       DF.badgeBoxes = badgeBoxes;
     } else {
+      DF.geomById = {};
       DF.badgeBoxes = [];
       // L1 Cluster Zoom or L2 Team Honeycomb Zoom (unified hexagonal language across L0 -> L1 -> L2).
       const isl = focusIsland;
@@ -3215,9 +3268,19 @@
         (openFindingsList.length ? `<span class="warn"><i></i>${openFindingsList.length} open finding${openFindingsList.length === 1 ? '' : 's'}</span>` : '');
     }
 
+    const prevVb = svg.getAttribute('viewBox') || '';
+    const nextVb = `0 0 ${W} ${stageH}`;
+    const prevFxNode = (
+      isDf && HV.level === 'L0' &&
+      DF.activeEvent &&
+      DF.activeEvent.seq === DF.renderedFxSeq &&
+      prevVb === nextVb &&
+      DF.renderedFxLayout === nextVb
+    ) ? svg.querySelector('.df-effects') : null;
+
     stage.style.width = W + 'px';
     stage.style.height = stageH + 'px';
-    svg.setAttribute('viewBox', `0 0 ${W} ${stageH}`);
+    svg.setAttribute('viewBox', nextVb);
     svg.innerHTML = defsSvg +
       `<g class="hv-relations">${relationsSvg}</g>` +
       `<g class="hv-attacks">${attacksSvg}</g>` +
@@ -3228,9 +3291,16 @@
       `<g class="hv-labels">${labelsSvg}</g>`;
     DF.agentPos = beePositions;
     if (isDf && HV.level === 'L0') {
-      _dfDrawEffects();
+      if (prevFxNode) {
+        const placeholder = svg.querySelector('.df-effects');
+        if (placeholder) placeholder.replaceWith(prevFxNode);
+      } else {
+        _dfDrawEffects();
+      }
       _dfRenderHud();
     } else {
+      DF.renderedFxSeq = null;
+      DF.renderedFxLayout = '';
       const hud = root.querySelector('.df-hud');
       if (hud) hud.hidden = true;
     }
@@ -3304,6 +3374,8 @@
       DF.sessionId = sid;
       DF.seenSeq = -1;
       DF.activeEvent = null;
+      DF.renderedFxSeq = null;
+      DF.renderedFxLayout = '';
       DF.focusFactionId = null;
       DF.inspectSeq = null;
       HV.inspect.closedScopeKey = '';
@@ -3421,12 +3493,20 @@
       const allP = opts.posts || snap.posts || [];
       const am = new Map((snap.agents || []).map((a) => [a.agent_id, a]));
       if (DF.seenSeq < 0) {
-        // Initial load: seed cursor and render latest combat blow statically without animation storm.
+        // Initial load: seed cursor, spotlight latest blow, and animate it once cleanly.
         DF.seenSeq = allP.length ? Number(allP[allP.length - 1].seq) || 0 : 0;
+        let latestEv = null;
         for (let i = allP.length - 1; i >= 0; i--) {
           const ev = _dfExtractEvent(allP[i], am);
-          if (ev) { DF.activeEvent = ev; break; }
+          if (ev) { latestEv = ev; break; }
         }
+        DF.activeEvent = latestEv;
+        DF.renderedFxSeq = null;
+        hiveDraw();
+        if (latestEv) {
+          hooks?.onDogfightSpotlight?.(latestEv.seq, _dfIsLive());
+        }
+        return;
       } else if (opts.replayIdx == null && DF.inspectSeq == null) {
         const fresh = [];
         let maxSeq = DF.seenSeq;
@@ -3474,14 +3554,38 @@
     setInspectTab: (tab) => { HV.inspect.tab = tab; hiveDraw(); },
     selectMember: (aid) => { uiState.selectedAgentId = aid; },
     triggerCombatPost: (post, { inspect = false } = {}) => {
-      const ev = _dfExtractEvent(post);
+      const am = new Map((HV.args?.snap?.agents || []).map((a) => [a.agent_id, a]));
+      const ev = _dfExtractEvent(post, am);
       if (!ev) return;
       DF.inspectSeq = inspect ? ev.seq : null;
       _dfEnqueueEvent(ev, true);
     },
+    syncDogfightReplay: (post) => {
+      _dfCancelAnim();
+      DF.inspectSeq = null;
+      const am = new Map((HV.args?.snap?.agents || []).map((a) => [a.agent_id, a]));
+      DF.activeEvent = post ? _dfExtractEvent(post, am) : null;
+      DF.renderedFxSeq = null;
+      _dfDrawEffects();
+      _dfRenderHud();
+    },
     setDogfightFocus:(cid)=>{DF.focusFactionId=cid||null;hiveDraw();},
     getDogfightFocus:()=>DF.focusFactionId,
-    resetDogfightLive:()=>{DF.inspectSeq=null;_dfCancelAnim();hiveDraw();},
+    resetDogfightLive:()=>{
+      DF.inspectSeq=null;
+      _dfCancelAnim();
+      const allP = HV.args?.posts || HV.args?.snap?.posts || [];
+      const am = new Map((HV.args?.snap?.agents || []).map((a) => [a.agent_id, a]));
+      let latestEv = null;
+      for (let i = allP.length - 1; i >= 0; i--) {
+        const ev = _dfExtractEvent(allP[i], am);
+        if (ev) { latestEv = ev; break; }
+      }
+      DF.activeEvent = latestEv;
+      DF.renderedFxSeq = null;
+      HV.args?.hooks?.onDogfightSpotlight?.(latestEv?.seq || null, true);
+      hiveDraw();
+    },
     isLive:_dfIsLive,
     dfFactionColor:_dfFC,
     dfExtractEvent:_dfEx,

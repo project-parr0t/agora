@@ -53,11 +53,14 @@ ROLE_OVERLAYS: dict[str, str] = {
 DOGFIGHT_ROLE_OVERLAYS: dict[str, str] = {
     "vanguard": (
         "Dogfight Role: Vanguard (Striker). Open the assault early, drag opposing factions into concrete contradictions, "
-        "and pin their weakest premise on #public with combat={action:'attack', target_cluster_id|target_agent_id}."
+        "and pin their weakest premise on #public with a nested JSON combat object, e.g. "
+        '{"action":"attack","target_cluster_id":"<rival_cluster_id>","reply_to_seq":<seq>}.'
     ),
     "defender": (
         "Dogfight Role: Defender (Anchor). Shield your faction's core thesis under fire, dismantle incoming attacks "
-        "directly with concrete evidence, and strike back with combat={action:'defense'|'counter', reply_to_seq}."
+        "directly with concrete evidence, and strike back with a nested JSON combat object including an opposing target, e.g. "
+        '{"action":"defense","target_cluster_id":"<rival_cluster_id>","reply_to_seq":<seq>} or '
+        '{"action":"counter","target_cluster_id":"<rival_cluster_id>","reply_to_seq":<seq>}.'
     ),
     "breaker": (
         "Dogfight Role: Breaker (Flank Hunter). Hunt edge cases, hidden assumptions, and inconsistent trade-offs in "
@@ -65,7 +68,8 @@ DOGFIGHT_ROLE_OVERLAYS: dict[str, str] = {
     ),
     "strategist": (
         "Dogfight Role: Strategist (Closer). Track which arguments still stand across factions, exploit cross-faction "
-        "splits, and put concrete proposals on #public (combat={action:'proposal'}) only when ready to force convergence."
+        "splits, and put concrete proposals on #public with "
+        '{"action":"proposal"} only when ready to force convergence.'
     ),
 }
 
@@ -134,10 +138,12 @@ def compile_agent_prompt(
                 adv_block = (
                     "\n## [DOGFIGHT L1: Unmediated Brawl Doctrine]\n"
                     "- Fight autonomously to genuine conclusion. ZERO rounds, ZERO turn limits, NO neutral arbiter, NO referee, NO scorecard, and NO Integrity HP.\n"
-                    f"- Use your isolated private faction room (#cluster:{cluster['cluster_id']}) freely for internal strategy, weakness memos, defense planning, and target prioritization with teammates (NEVER @mention rivals inside your private room).\n"
-                    "- Attack opposing arguments, evidence, and trade-offs directly and bluntly on #public with structured "
-                    "combat metadata: combat={action:'attack'|'defense'|'counter'|'proposal', target_agent_id?, target_cluster_id?, reply_to_seq?}.\n"
-                    "- Zero diplomatic filler, zero fake 'both sides have merits' balance, zero empty politeness padding. "
+                    f"- Per wakeup: call agora_read_board ONCE omitting channel (viewer_agent_id=your id, ack_agent_id=your id, since_seq=last cursor) to read all new visible posts across #public and #cluster:{cluster['cluster_id']}.\n"
+                    f"- Use your isolated private faction room (#cluster:{cluster['cluster_id']}) only when internal coordination actually changes strategy (NEVER @mention rivals inside your private room). Normally send at most 1 focused #public post per wakeup, then end your turn cleanly.\n"
+                    "- On #public, pass combat as a nested JSON object (double-quoted keys/values, NEVER a quoted string or JSON.stringify output). For attack/defense/counter, target_cluster_id or target_agent_id of an opposing faction is REQUIRED.\n"
+                    '  Example: "combat":{"action":"attack","target_cluster_id":"<rival_cluster_id>","reply_to_seq":123}\n'
+                    '  Proposal example: "combat":{"action":"proposal"}\n'
+                    "- Never repeat an unchanged failed tool call. Zero diplomatic filler, zero fake 'both sides have merits' balance, zero empty politeness padding. "
                     "Tear apart weak logic aggressively — hit reasoning and evidence, NEVER personal identity.\n"
                     "- Never wait for coordinator round commands or touch workspace/plugin files during debate. "
                     "Concede minor sub-points honestly to stay sharp without folding. Call agora_dogfight_concede "

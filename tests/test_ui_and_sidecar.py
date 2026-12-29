@@ -75,22 +75,20 @@ class TestUiAndSidecar(unittest.TestCase):
         self.assertFalse(pkg.get("dependencies"), "sidecar package.json must have zero dependencies")
         self.assertFalse(pkg.get("devDependencies"), "sidecar package.json must have zero devDependencies")
 
-    def test_read_app_html_inlines_cleanly_and_compact(self):
+    def test_read_app_html_is_lightweight_sidecar_launcher(self):
         svc = AgoraService(self.tmp.name)
         html = svc.read_app_html()
         self.assertIn("<!doctype html>", html.lower())
+        self.assertIn("sidecar://agora/agora_board/", html)
         self.assertNotIn("/preload.js", html)
         self.assertIsNone(re.search(r"""<script\b[^>]*\bsrc\s*=""", html, flags=re.IGNORECASE))
         self.assertIsNone(re.search(r"""<link\b[^>]*\brel=["']stylesheet["'][^>]*\bhref\s*=""", html, flags=re.IGNORECASE))
         self.assertNotIn("fonts.googleapis.com", html.lower())
         self.assertNotIn("fonts.gstatic.com", html.lower())
-        self.assertIn("<style>", html)
-        self.assertIn("<script>", html)
-        # Sanity cap: compact zero-dependency Swarm-parity bundle (< 512 KB total, <= 403 KB target).
+        self.assertNotIn("<script>", html.lower())
         html_bytes = len(html.encode("utf-8"))
-        self.assertLess(html_bytes, 512 * 1024)
-        self.assertLessEqual(html_bytes, 403 * 1024, f"APP_HTML_BYTES exceeded target budget: {html_bytes}")
-        self.assertGreater(html_bytes, 10 * 1024)
+        self.assertLess(html_bytes, 4 * 1024, f"Launcher card must stay tiny (<4 KB), got {html_bytes}")
+        self.assertGreater(html_bytes, 128)
 
     def test_agora_open_has_no_duplicate_ui_entrypoints(self):
         svc = AgoraService(self.tmp.name)
@@ -111,8 +109,10 @@ class TestUiAndSidecar(unittest.TestCase):
         self.assertFalse((ROOT / "skills" / "agora-nway").exists())
         forbidden = ("skywolf46", "miniconda3", "OPENCODEX_ASTRA_", "TWA_")
         hits = []
-        for sub in ("plugin.json", "mcp_config.json", "hooks.json", "README.md", "rules", "skills", "agents", "hooks", "server", "sidecars"):
+        for sub in ("plugin.json", "mcp_config.json", "README.md", "rules", "skills", "agents", "server", "sidecars"):
             target = ROOT / sub
+            if not target.exists():
+                continue
             files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file() and p.suffix.lower() not in (".pyc", ".png")]
             for fp in files:
                 txt = fp.read_text(encoding="utf-8", errors="ignore")
@@ -138,26 +138,30 @@ class TestUiAndSidecar(unittest.TestCase):
     def test_sidecar_api_snapshot_and_action_subprocess_roundtrip(self):
         script = str(ROOT / "server" / "sidecar_api.py")
 
-        # 1. Create a session via action subprocess.
-        act_payload = json.dumps(
-            {
-                "tool": "agora_session_create",
-                "args": {"title": "SidecarRoundtrip", "goal": "Verify CLI bridge"},
-                "conversation_id": "conv-sidecar-1",
-            }
+        # 1. Create session via AgoraService; sidecar action endpoint MUST deny non-allowlisted model tools.
+        svc = AgoraService(self.tmp.name)
+        created = svc.call_tool(
+            "agora_session_create",
+            {"title": "SidecarRoundtrip", "goal": "Verify CLI bridge", "conversation_id": "conv-sidecar-1"},
         )
-        p_act = subprocess.run(
+        self.assertFalse(created["isError"])
+        sid = created["structuredContent"]["session_id"]
+
+        denied_act = subprocess.run(
             [sys.executable, "-B", script, "action", "--data-dir", self.tmp.name],
-            input=act_payload,
+            input=json.dumps({
+                "tool": "agora_session_create",
+                "args": {"title": "ShouldBlock"},
+                "conversation_id": "conv-sidecar-1",
+            }),
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(p_act.returncode, 0, p_act.stderr)
-        act_out = json.loads(p_act.stdout)
-        self.assertTrue(act_out["ok"])
-        self.assertFalse(act_out["isError"])
-        sid = act_out["data"]["session_id"]
+        self.assertEqual(denied_act.returncode, 0, denied_act.stderr)
+        denied_out = json.loads(denied_act.stdout)
+        self.assertFalse(denied_out["ok"])
+        self.assertTrue(denied_out["isError"])
 
         # 2. Fetch snapshot twice -> identical etag.
         p_snap1 = subprocess.run(
@@ -202,6 +206,7 @@ class TestUiAndSidecar(unittest.TestCase):
                 sys.executable, "-B", script, "snapshot",
                 "--data-dir", self.tmp.name,
                 "--session-id", sid,
+                "--conversation-id", "conv-sidecar-1",
                 "--since-event-seq", str(prev_ev_seq),
             ],
             capture_output=True,

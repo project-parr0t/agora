@@ -16,13 +16,11 @@ DEFAULT_DEST = Path.home() / ".gemini" / "config" / "plugins" / "agora"
 INCLUDE_ITEMS = (
     "plugin.json",
     "mcp_config.json",
-    "hooks.json",
     "README.md",
     "assets",
     "rules",
     "skills",
     "agents",
-    "hooks",
     "server",
     "sidecars",
 )

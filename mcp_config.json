@@ -4,7 +4,7 @@
       "command": "python",
       "args": [
         "-B",
-        "${PLUGIN_ROOT}/server/mcp_server.py",
+        "${PLUGIN_ROOT}/server/mcp_launcher.py",
         "--data-dir",
         "${PLUGIN_DATA}"
       ]

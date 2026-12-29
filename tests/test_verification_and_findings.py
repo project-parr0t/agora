@@ -122,16 +122,21 @@ class TestVerificationAndSecurityHardening(unittest.TestCase):
         with mock.patch("server.providers.opencodex_adapter._http_json", return_value=(200, {"data": [{"id": "gpt-6.3-astra"}]})):
             self.assertTrue(adapter.probe({"url": "http://127.0.0.1:10100"}).capabilities["can_run_shell"])
 
-    def test_nc_h5_hook_blocks_python_sqlite_and_backups(self):
-        for cmd in (
-            'python -c "import sqlite3; sqlite3.connect(\'agora.sqlite3\').execute(\'DELETE FROM hive_reset_grants\')"',
-            'sqlite3 agora.sqlite3 "UPDATE hive_reset_grants SET scope=\'session\'"',
-            r'Remove-Item -Force C:\x\agora\backups\snap.sqlite3',
-        ):
-            out = self._run_hook(
-                {"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
-            )
-            self.assertEqual(out["decision"], "deny", f"Hook failed to block: {cmd}")
+    def test_nc_h5_server_immutable_targets_and_reset_authorization(self):
+        from server.permissions import IMMUTABLE_DENIED_TARGETS, PermissionErrorAgora
+
+        for protected in ("agora.sqlite3", "backups/", "hive_reset_grants"):
+            self.assertIn(protected, IMMUTABLE_DENIED_TARGETS)
+
+        sid = self.svc.call_tool("agora_session_create", {"title": "SafetyFloor"})["structuredContent"]["session_id"]
+        cid = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "FloorCls"})["structuredContent"]["cluster_id"]
+        conn = connect_db(self.svc.db_path)
+        try:
+            for bad_key in ("override_hive_reset", "allow_hive_reset", "tamper_db"):
+                with self.assertRaisesRegex(PermissionErrorAgora, "immutable"):
+                    manage_permissions(conn, sid, "cluster", cid, "create_custom", {bad_key: True})
+        finally:
+            conn.close()
 
     def test_nc_h6_claude_multi_key_model_usage_and_codex_unverified(self):
         c_adapter = ClaudeCliAdapter()
@@ -221,7 +226,7 @@ class TestVerificationAndSecurityHardening(unittest.TestCase):
     def test_sidecar_fingerprint_tracks_all_snapshot_tables(self):
         from server.sidecar_api import _compute_db_fingerprint
 
-        sid = self.svc.call_tool("agora_session_create", {"title": "FpTest"})["structuredContent"]["session_id"]
+        sid = self.svc.call_tool("agora_session_create", {"title": "FpTest", "conversation_id": "c"})["structuredContent"]["session_id"]
         conn = connect_db(self.svc.db_path)
         try:
             fp0 = _compute_db_fingerprint(conn, sid, "c", 0, "")
@@ -528,6 +533,7 @@ const resolvePythonBin = () => 'python';
 const resolveSidecarApiPath = () => '/fake/sidecar_api.py';
 const dirname = (p) => p;
 const BRIDGE_TIMEOUT_MS = 5000;
+const computeBuildId = () => 'build-test-1';
 """ + bridge_src + r"""
 (async () => {
   const b = new PersistentBridge();

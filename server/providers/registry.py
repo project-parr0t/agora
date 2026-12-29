@@ -589,6 +589,61 @@ def _build_agora_board_tools(
     return tools, _executor, recorded_actions
 
 
+ALLOWED_PROVIDER_CONFIG_KEYS = frozenset(
+    {
+        "url",
+        "api_mode",
+        "max_concurrent",
+        "max_total_tokens",
+        "timeout_sec",
+        "custom_models",
+        "cli_path",
+        "extra_args",
+    }
+)
+
+
+def _validate_provider_config_patch(config_patch: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(config_patch, dict):
+        raise ValueError("Provider config must be a JSON object.")
+    cleaned: dict[str, Any] = {}
+    for k, v in config_patch.items():
+        if k not in ALLOWED_PROVIDER_CONFIG_KEYS:
+            hint = ""
+            if k in ("token_budget", "token_cap", "max_tokens", "budget", "token_limit"):
+                hint = " Did you mean 'max_total_tokens'? (0 = unlimited)"
+            raise ValueError(
+                f"Unknown provider config key {k!r}.{hint} Allowed keys: {sorted(ALLOWED_PROVIDER_CONFIG_KEYS)}."
+            )
+        if k == "max_total_tokens":
+            ival = _strict_int(v, "max_total_tokens")
+            if ival < 0:
+                raise ValueError("'max_total_tokens' must be >= 0 (0 = unlimited).")
+            cleaned[k] = ival
+        elif k == "max_concurrent":
+            ival = _strict_int(v, "max_concurrent")
+            if ival < 1:
+                raise ValueError("'max_concurrent' must be >= 1.")
+            cleaned[k] = ival
+        elif k == "timeout_sec":
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+                raise ValueError("'timeout_sec' must be a positive number.")
+            cleaned[k] = float(v)
+        elif k == "custom_models":
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                raise ValueError("'custom_models' must be a list of strings.")
+            cleaned[k] = [x.strip() for x in v if x.strip()]
+        elif k == "extra_args":
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                raise ValueError("'extra_args' must be a list of strings.")
+            cleaned[k] = list(v)
+        else:
+            if not isinstance(v, str):
+                raise ValueError(f"Provider config key {k!r} must be a string.")
+            cleaned[k] = v.strip()
+    return cleaned
+
+
 class ProviderRegistry:
     def __init__(self, adapters: list[ProviderAdapter] | None = None) -> None:
         items = adapters or [
@@ -624,8 +679,8 @@ class ProviderRegistry:
         cur_enabled, cur_cfg = self.get_provider_row(conn, provider_id)
         new_enabled = cur_enabled if enabled is None else bool(enabled)
         new_cfg = dict(cur_cfg)
-        if config_patch:
-            new_cfg.update(config_patch)
+        if config_patch is not None:
+            new_cfg.update(_validate_provider_config_patch(config_patch))
         now = utc_now()
         conn.execute(
             """
@@ -639,6 +694,15 @@ class ProviderRegistry:
             (provider_id, 1 if new_enabled else 0, json_dumps(new_cfg), now),
         )
         status = self.probe_one(conn, provider_id)
+        used_global = int(
+            conn.execute(
+                "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS s FROM provider_runs WHERE provider_id = ?",
+                (provider_id,),
+            ).fetchone()["s"]
+        )
+        eff_cfg = {k: v for k, v in new_cfg.items() if k in ALLOWED_PROVIDER_CONFIG_KEYS}
+        status["effective_config"] = eff_cfg
+        status["used_global"] = used_global
         append_event(conn, "", "provider_updated", {"provider_id": provider_id, "enabled": new_enabled, "status": status["status"]})
         return status
 

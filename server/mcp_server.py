@@ -80,6 +80,7 @@ from server.dogfight import (  # noqa: E402
 )
 from server.hive_db import (  # noqa: E402
     append_event,
+    compute_plugin_build_id,
     connect_db,
     db_path_for_dir,
     get_default_data_dir,
@@ -106,7 +107,12 @@ from server.providers.base import (  # noqa: E402
     sanitize_diagnostic_obj,
     truncate_utf8_bytes,
 )
-from server.providers.registry import AutonomousSessionRunner, ProviderRegistry  # noqa: E402
+from server.providers.registry import (  # noqa: E402
+    ALLOWED_PROVIDER_CONFIG_KEYS,
+    AutonomousSessionRunner,
+    ProviderRegistry,
+    _check_token_budget,
+)
 from server.topology import (  # noqa: E402
     authorize_channel_access,
     can_agent_view_channel,
@@ -143,6 +149,67 @@ def _tool_result(summary_text: str, data: dict[str, Any], is_error: bool = False
     }
 
 
+def session_belongs_to_conversation(conn: sqlite3.Connection, session_id: str, conversation_id: str) -> bool:
+    """Return True when session_id belongs to conversation_id directly or via session_conversations."""
+    sid = (session_id or "").strip()
+    conv = (conversation_id or "").strip()
+    if not sid or not conv:
+        return False
+    row = conn.execute(
+        """
+        SELECT 1 FROM sessions
+        WHERE session_id = ?
+          AND (
+            conversation_id = ?
+            OR session_id IN (SELECT session_id FROM session_conversations WHERE conversation_id = ?)
+          )
+        LIMIT 1
+        """,
+        (sid, conv, conv),
+    ).fetchone()
+    return row is not None
+
+
+def _default_annotations(name: str) -> dict[str, bool]:
+    read_only = {
+        "agora_open",
+        "agora_compile_prompt",
+        "agora_verify_dogfight",
+        "agora_autonomous_status",
+        "agora_poll_wakeups",
+        "agora_reset_status",
+        "agora_expert_dispatch_plan",
+        "agora_app_sync",
+    }
+    destructive = {
+        "agora_hive_reset",
+        "agora_session_clear",
+        "agora_annihilate_cluster",
+        "agora_vote_eliminate",
+    }
+    idempotent = read_only | {
+        "agora_cluster_set_relation",
+        "agora_autonomous_stop",
+    }
+    open_world = {
+        "agora_open",
+        "agora_app_sync",
+        "agora_probe_providers",
+        "agora_list_models",
+        "agora_configure_provider",
+        "agora_session_bootstrap",
+        "agora_dispatch_external",
+        "agora_autonomous_start",
+        "agora_app_configure_provider",
+    }
+    return {
+        "readOnlyHint": name in read_only,
+        "destructiveHint": name in destructive,
+        "idempotentHint": name in idempotent,
+        "openWorldHint": name in open_world,
+    }
+
+
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
@@ -163,112 +230,46 @@ class AgoraService:
     def _conn(self) -> sqlite3.Connection:
         return connect_db(self.db_path)
 
-    def _default_conversation_id(self, explicit: str = "") -> str:
+    def _default_conversation_id(self, explicit: str = "", *, fallback_default: bool = False) -> str:
         val = (explicit or "").strip()
         if val:
             return val
         env_val = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
         if env_val:
             return env_val
-        conn = self._conn()
-        try:
-            meta_val = get_hive_meta(conn, "active_conversation_id", "").strip()
-            if meta_val:
-                return meta_val
-        finally:
-            conn.close()
-        return "default"
+        return "default" if fallback_default else ""
+
+    def can_recycle_worker(self) -> bool:
+        """Return True when no autonomous runner is currently running or draining."""
+        with self._lock:
+            for runner in self._autonomous_runners.values():
+                if runner.running or not runner.is_drained():
+                    return False
+        return True
 
     def read_app_html(self) -> str:
-        env_html = os.environ.get("AGORA_APP_HTML", "").strip()
-        html_path = (
-            Path(env_html).resolve()
-            if env_html
-            else (_PLUGIN_ROOT / "sidecars" / "agora_board" / "index.html").resolve()
+        # Native Sidecar (sidecars/agora_board/) is the single canonical UI;
+        # keep the MCP App inline resource as a tiny static launcher card (< 4 KB).
+        return (
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>Agora</title>"
+            "<style>"
+            "body{margin:0;font-family:system-ui,-apple-system,sans-serif;padding:20px;"
+            "background:var(--background,#f7f7f8);color:var(--foreground,#1f2328)}"
+            ".card{max-width:460px;margin:0 auto;padding:18px 20px;border-radius:12px;"
+            "border:1px solid rgba(128,128,128,.25);background:var(--card,#fff)}"
+            "h2{margin:0 0 8px;font-size:16px}"
+            "p{margin:0 0 12px;font-size:13px;line-height:1.5;opacity:.85}"
+            "a{display:inline-block;padding:7px 14px;border-radius:8px;text-decoration:none;"
+            "font-size:13px;font-weight:600;background:#2563eb;color:#fff}"
+            "code{font-family:ui-monospace,monospace;font-size:12px}"
+            "</style></head><body><div class=\"card\">"
+            "<h2>Agora Board</h2>"
+            "<p>The interactive Agora Hive &amp; Brawl board runs in the native Antigravity Sidecar pane.</p>"
+            "<a href=\"sidecar://agora/agora_board/\">Open Agora Sidecar</a>"
+            "</div></body></html>"
         )
-        if not html_path.is_file():
-            return (
-                "<!doctype html><html><body style='font-family:system-ui;padding:24px'>"
-                "<h2>Agora UI source missing</h2>"
-                "<p>Expected <code>sidecars/agora_board/index.html</code>.</p>"
-                "</body></html>"
-            )
-
-        base_dir = html_path.parent.resolve()
-        html = html_path.read_text(encoding="utf-8")
-
-        def _is_external(href: str) -> bool:
-            low = href.strip().lower()
-            return low.startswith(("http://", "https://", "//", "data:"))
-
-        def _resolve_asset(href: str) -> Path | None:
-            rel = href.strip().split("?", 1)[0].split("#", 1)[0].lstrip("/")
-            if not rel:
-                return None
-            cand = (base_dir / rel).resolve()
-            if not is_strictly_inside(cand, base_dir) or not cand.is_file():
-                return None
-            return cand
-
-        # Strip /preload.js script tags and Google Fonts <link> tags for strict CSP default-src 'none'.
-        html = re.sub(
-            r"""<script\b[^>]*\bsrc=["'][^"']*preload\.js(?:\?[^"']*)?["'][^>]*>\s*</script\s*>""",
-            "",
-            html,
-            flags=re.IGNORECASE,
-        )
-        html = re.sub(
-            r"""<link\b[^>]*\bhref=["']https?://fonts\.(?:googleapis|gstatic)\.com[^"']*["'][^>]*>""",
-            "",
-            html,
-            flags=re.IGNORECASE,
-        )
-
-        # Inline local stylesheet links (styles.css, hive.css, etc.).
-        def _inline_css(match: re.Match[str]) -> str:
-            tag = match.group(0)
-            if not re.search(r"""\brel=["']stylesheet["']""", tag, flags=re.IGNORECASE):
-                return tag
-            hm = re.search(r"""\bhref=["']([^"']+)["']""", tag, flags=re.IGNORECASE)
-            if not hm:
-                return tag
-            href = hm.group(1)
-            if _is_external(href):
-                return ""
-            asset = _resolve_asset(href)
-            if asset is None:
-                return ""
-            css_text = asset.read_text(encoding="utf-8")
-            css_text = re.sub(r"/\*.*?\*/", "", css_text, flags=re.DOTALL)
-            css_text = "\n".join(ln.strip() for ln in css_text.splitlines() if ln.strip())
-            css_text = re.sub(r"</style", r"<\\/style", css_text, flags=re.IGNORECASE)
-            return f"<style>\n{css_text}\n</style>"
-
-        html = re.sub(r"<link\b[^>]*>", _inline_css, html, flags=re.IGNORECASE)
-
-        # Inline local script tags (mcp_bridge.js, hive.js, app.js, etc.).
-        def _inline_js(match: re.Match[str]) -> str:
-            tag = match.group(0)
-            sm = re.search(r"""\bsrc=["']([^"']+)["']""", tag, flags=re.IGNORECASE)
-            if not sm:
-                return tag
-            src = sm.group(1)
-            if _is_external(src):
-                return ""
-            asset = _resolve_asset(src)
-            if asset is None:
-                return ""
-            js_text = asset.read_text(encoding="utf-8")
-            js_text = re.sub(r"</script", r"<\\/script", js_text, flags=re.IGNORECASE)
-            return f"<script>\n{js_text}\n</script>"
-
-        html = re.sub(
-            r"""<script\b[^>]*\bsrc=["'][^"']+["'][^>]*>\s*</script\s*>""",
-            _inline_js,
-            html,
-            flags=re.IGNORECASE,
-        )
-        return html
 
     def build_hive_snapshot(
         self,
@@ -278,18 +279,41 @@ class AgoraService:
         refresh_providers: bool = False,
         view_as_agent_id: str = "",
     ) -> dict[str, Any]:
-        conv = self._default_conversation_id(conversation_id)
+        conv = self._default_conversation_id(conversation_id, fallback_default=False)
+        reset_conv = conv or "default"
         view_as = (view_as_agent_id or "").strip()
         conn = self._conn()
         try:
-            sessions = [
-                dict(r)
-                for r in conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC").fetchall()
-            ]
-            active_sid = session_id
-            if not active_sid and sessions:
-                running = [s for s in sessions if s["status"] == "active"]
-                active_sid = (running[0] if running else sessions[0])["session_id"]
+            mismatch_error = ""
+            req_sid = (session_id or "").strip()
+            if conv:
+                sessions = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT * FROM sessions
+                        WHERE conversation_id = ?
+                           OR session_id IN (SELECT session_id FROM session_conversations WHERE conversation_id = ?)
+                        ORDER BY updated_at DESC, session_id DESC
+                        """,
+                        (conv, conv),
+                    ).fetchall()
+                ]
+                if req_sid and not session_belongs_to_conversation(conn, req_sid, conv):
+                    active_sid = ""
+                    mismatch_error = f"CONVERSATION_MISMATCH: session_id '{req_sid}' does not belong to conversation '{conv}'."
+                else:
+                    active_sid = req_sid
+                    if not active_sid and sessions:
+                        running = [s for s in sessions if s["status"] == "active"]
+                        active_sid = (running[0] if running else sessions[0])["session_id"]
+            elif req_sid:
+                s_only = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (req_sid,)).fetchone()
+                sessions = [dict(s_only)] if s_only else []
+                active_sid = req_sid
+            else:
+                sessions = []
+                active_sid = ""
 
             session_detail: dict[str, Any] | None = None
             clusters: list[dict[str, Any]] = []
@@ -545,15 +569,17 @@ class AgoraService:
                     "reset_epoch": int(get_hive_meta(conn, "reset_epoch", "1") or "1"),
                     "last_reset_at": get_hive_meta(conn, "last_reset_at", ""),
                     "last_event_seq": int(latest_ev),
+                    "build_id": compute_plugin_build_id(_PLUGIN_ROOT),
                     "data_dir": str(self.data_dir),
                     "storage": storage_info,
                     "backups": list_hive_backups(self.backup_dir),
                 },
                 "conversation_id": conv,
                 "view_as_agent_id": view_as,
-                "reset_auth": get_active_grant_status(conn, conv),
+                "reset_auth": get_active_grant_status(conn, reset_conv),
                 "sessions": sessions,
                 "active_session_id": active_sid,
+                **({"error": "CONVERSATION_MISMATCH", "error_detail": mismatch_error} if mismatch_error else {}),
                 "session": session_detail,
                 "dogfight": dogfight_bundle,
                 "clusters": clusters,
@@ -588,11 +614,11 @@ class AgoraService:
             conn.close()
 
     def tool_definitions(self) -> list[dict[str, Any]]:
-        return [
+        tools: list[dict[str, Any]] = [
             {
                 "name": "agora_open",
                 "title": "Agora",
-                "description": "Open the interactive Agora Hive & Swarm board UI in the side pane or global view.",
+                "description": "Return the native Agora Sidecar launcher link (sidecar://agora/agora_board/) and live session status.",
                 "inputSchema": _schema(
                     {
                         "session_id": {"type": "string", "description": "Optional session ID to focus."},
@@ -618,12 +644,25 @@ class AgoraService:
             },
             {
                 "name": "agora_configure_provider",
-                "description": "Enable/disable a provider or update its endpoint/concurrency/token cap configuration.",
+                "description": "Enable/disable a provider or update its endpoint, concurrency, or opt-in token cap (max_total_tokens: 0 = unlimited).",
                 "inputSchema": _schema(
                     {
                         "provider_id": {"type": "string"},
                         "enabled": {"type": "boolean"},
-                        "config": {"type": "object"},
+                        "config": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "url": {"type": "string"},
+                                "api_mode": {"type": "string"},
+                                "max_concurrent": {"type": "integer", "minimum": 1},
+                                "max_total_tokens": {"type": "integer", "minimum": 0, "description": "0 = unlimited (default)."},
+                                "timeout_sec": {"type": "number", "exclusiveMinimum": 0},
+                                "custom_models": {"type": "array", "items": {"type": "string"}},
+                                "cli_path": {"type": "string"},
+                                "extra_args": {"type": "array", "items": {"type": "string"}},
+                            },
+                        },
                     },
                     ["provider_id"],
                 ),
@@ -632,12 +671,13 @@ class AgoraService:
                 "name": "agora_session_bootstrap",
                 "description": (
                     "Atomically create a full Agora session (session, clusters, teams, relations, agents, "
-                    "optional opening #public post, and compiled prompts) in a single MCP call with "
-                    "single-pass parallel provider probing and zero partial rows on failure."
+                    "optional opening #public post, compiled prompts, and optional autonomous runner start) "
+                    "in a single MCP call with single-pass parallel provider probing and zero partial rows on failure."
                 ),
                 "inputSchema": _schema(
                     {
                         "session_id": {"type": "string"},
+                        "conversation_id": {"type": "string"},
                         "title": {"type": "string"},
                         "goal": {"type": "string"},
                         "preset": {"type": "string", "default": "freeform"},
@@ -656,6 +696,9 @@ class AgoraService:
                         "agents": {"type": "array", "items": {"type": "object"}},
                         "opening_post": {"type": ["string", "object"]},
                         "compile_prompts": {"type": "boolean", "default": True},
+                        "include_native_prompts_in_text": {"type": "boolean", "default": True},
+                        "start_autonomous": {"type": "boolean", "default": False},
+                        "runner_options": {"type": "object"},
                         "skip_model_check": {"type": "boolean", "default": False},
                     },
                     ["title"],
@@ -663,10 +706,11 @@ class AgoraService:
             },
             {
                 "name": "agora_session_create",
-                "description": "Create a new Agora Hive session (freeform, collaborative, trustworthy_audit, dogfight, nway_competition, cluster_warfare, or expert_system).",
+                "description": "Create a new Agora Hive session (freeform, collaborative, trustworthy_audit, dogfight, cluster_warfare, or expert_system).",
                 "inputSchema": _schema(
                     {
                         "session_id": {"type": "string"},
+                        "conversation_id": {"type": "string"},
                         "title": {"type": "string"},
                         "goal": {"type": "string"},
                         "preset": {"type": "string"},
@@ -802,13 +846,19 @@ class AgoraService:
             },
             {
                 "name": "agora_agent_update",
-                "description": "Update an agent's runtime handle, status, cluster/team assignment, or brief.",
+                "description": "Update one agent (agent_id + updates) or multiple agents atomically (batch: [{agent_id, updates}]).",
                 "inputSchema": _schema(
                     {
                         "agent_id": {"type": "string"},
                         "updates": {"type": "object"},
-                    },
-                    ["agent_id", "updates"],
+                        "batch": {
+                            "type": "array",
+                            "items": _schema(
+                                {"agent_id": {"type": "string"}, "updates": {"type": "object"}},
+                                ["agent_id", "updates"],
+                            ),
+                        },
+                    }
                 ),
             },
             {
@@ -846,7 +896,9 @@ class AgoraService:
                         "reply_to_seq": {"type": "integer"},
                         "combat": {
                             "type": "object",
-                            "description": "Optional dogfight combat event metadata (action: attack|defense|counter|proposal).",
+                            "description": "Optional nested JSON combat object (NEVER pass a quoted string). Required target_cluster_id or target_agent_id for attack/defense/counter.",
+                            "additionalProperties": False,
+                            "required": ["action"],
                             "properties": {
                                 "action": {"type": "string", "enum": list(DOGFIGHT_PUBLIC_ACTIONS)},
                                 "target_agent_id": {"type": "string"},
@@ -955,8 +1007,19 @@ class AgoraService:
             },
             {
                 "name": "agora_autonomous_status",
-                "description": "Inspect live status of a session's built-in autonomous runner.",
-                "inputSchema": _schema({"session_id": {"type": "string"}}, ["session_id"]),
+                "description": "Read-only status of a session's autonomous runner, optionally bundling dogfight verification, wakeup plan, and recent board posts in 1 call (never acks mentions).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "include_dogfight": {"type": "boolean", "default": False},
+                        "include_wakeups": {"type": "boolean", "default": False},
+                        "include_board": {"type": "boolean", "default": False},
+                        "viewer_agent_id": {"type": "string", "description": "Optional agent_id whose board visibility to enforce when include_board=true. Omit for #public only."},
+                        "since_seq": {"type": "integer", "default": 0},
+                        "limit": {"type": "integer", "default": 20},
+                    },
+                    ["session_id"],
+                ),
             },
             {
                 "name": "agora_autonomous_stop",
@@ -1060,54 +1123,6 @@ class AgoraService:
                 ),
             },
             {
-                "name": "agora_cluster_attack",
-                "description": "Alias for agora_finding_submit: submit an evidence-backed challenge from one cluster to another onto #public.",
-                "inputSchema": _schema(
-                    {
-                        "session_id": {"type": "string"},
-                        "attacker_cluster_id": {"type": "string"},
-                        "target_cluster_id": {"type": "string"},
-                        "attacker_agent_id": {"type": "string"},
-                        "attack_type": {"type": "string", "enum": list(VALID_FINDING_CATEGORIES)},
-                        "severity": {"type": "string", "enum": list(VALID_SEVERITIES), "default": "major"},
-                        "target_ref": {"type": "string"},
-                        "evidence": {"type": "string"},
-                    },
-                    ["session_id", "attacker_cluster_id", "target_cluster_id", "attack_type", "evidence"],
-                ),
-            },
-            {
-                "name": "agora_cluster_defend",
-                "description": "Alias for agora_finding_respond: submit a defense/rebuttal or patch for an open Finding.",
-                "inputSchema": _schema(
-                    {
-                        "attack_id": {"type": "string"},
-                        "finding_id": {"type": "string"},
-                        "defender_agent_id": {"type": "string"},
-                        "response_type": {"type": "string", "enum": ["rebuttal", "patch"], "default": "rebuttal"},
-                        "defense_text": {"type": "string"},
-                        "patch_ref": {"type": "string"},
-                    },
-                    ["defense_text"],
-                ),
-            },
-            {
-                "name": "agora_adjudicate_attack",
-                "description": "Alias for agora_finding_adjudicate: rule on an open Finding/challenge (confirmed, dismissed, resolved, retest_failed).",
-                "inputSchema": _schema(
-                    {
-                        "attack_id": {"type": "string"},
-                        "finding_id": {"type": "string"},
-                        "arbiter_id": {"type": "string"},
-                        "verdict": {"type": "string", "enum": list(VALID_FINDING_VERDICTS)},
-                        "severity": {"type": "string", "enum": list(VALID_SEVERITIES)},
-                        "rationale": {"type": "string"},
-                        "trigger_disposition": {"type": "boolean", "default": False},
-                    },
-                    ["verdict"],
-                ),
-            },
-            {
                 "name": "agora_vote_eliminate",
                 "description": "Cast an elimination or spare vote on a cluster (triggers annihilation on quorum in vote_elimination mode).",
                 "inputSchema": _schema(
@@ -1135,11 +1150,6 @@ class AgoraService:
                     },
                     ["session_id", "cluster_id"],
                 ),
-            },
-            {
-                "name": "agora_verify_nway",
-                "description": "Verify N-way panel connectivity, surviving factions, and elimination end state.",
-                "inputSchema": _schema({"session_id": {"type": "string"}}, ["session_id"]),
             },
             # ---- Expert System Tools ----
             {
@@ -1378,6 +1388,10 @@ class AgoraService:
                 "_meta": APP_ONLY_META,
             },
         ]
+        for t in tools:
+            if "annotations" not in t:
+                t["annotations"] = _default_annotations(t["name"])
+        return tools
 
     def call_tool(self, name: str, args: dict[str, Any] | None) -> dict[str, Any]:
         params = args if isinstance(args, dict) else {}
@@ -1395,11 +1409,12 @@ class AgoraService:
         if name == "agora_open":
             snap = self.build_hive_snapshot(
                 session_id=str(p.get("session_id") or ""),
+                conversation_id=str(p.get("conversation_id") or ""),
                 refresh_providers=bool(p.get("refresh_providers", False)),
             )
             active = snap["active_session_id"] or "none"
             return _tool_result(
-                f"Agora Hive opened (session={active}, epoch={snap['hive']['reset_epoch']}, active_models={len(snap['active_models'])}).",
+                f"Agora Sidecar: [Agora](sidecar://agora/agora_board/) (session={active}, epoch={snap['hive']['reset_epoch']}, active_models={len(snap['active_models'])}).",
                 snap,
             )
 
@@ -1471,8 +1486,13 @@ class AgoraService:
                     enabled=p.get("enabled"),
                     config_patch=p.get("config"),
                 )
+                eff_cfg = st.get("effective_config") or {}
+                cap = int(eff_cfg.get("max_total_tokens") or 0)
+                cap_lbl = "0 (unlimited)" if cap == 0 else str(cap)
+                used_g = int(st.get("used_global") or 0)
                 return _tool_result(
-                    f"Provider {st['provider_id']}: status={st['status']}, enabled={st['enabled']}, active_models={st['active_model_count']}.",
+                    f"Provider {st['provider_id']}: status={st['status']}, enabled={st['enabled']}, "
+                    f"active_models={st['active_model_count']}, max_total_tokens={cap_lbl}, used_global={used_g}.",
                     st,
                 )
             finally:
@@ -1483,6 +1503,7 @@ class AgoraService:
             conn = self._conn()
             try:
                 sid = str(p.get("session_id") or new_id("sess")).strip()
+                conv_id = self._default_conversation_id(str(p.get("conversation_id") or ""), fallback_default=False)
                 now = utc_now()
                 preset = str(p.get("preset") or "freeform")
                 is_df = preset.strip().lower() == "dogfight"
@@ -1493,6 +1514,21 @@ class AgoraService:
                 ver_mode = str(p.get("verification_mode") or ("claims_findings" if preset == "nway_competition" else "findings_gates"))
                 ws_root_default = str(p.get("workspace_root") or os.getcwd())
                 compile_prompts = bool(p.get("compile_prompts", True))
+                include_native_prompts_in_text = bool(p.get("include_native_prompts_in_text", True))
+                start_autonomous = bool(p.get("start_autonomous", False))
+                raw_runner_options = p.get("runner_options")
+                if raw_runner_options is not None and not isinstance(raw_runner_options, dict):
+                    raise ValueError("INVALID_RUNNER_OPTIONS: runner_options must be an object.")
+                runner_options = raw_runner_options if isinstance(raw_runner_options, dict) else {}
+                allowed_runner_keys = {"max_concurrent", "max_total_turns", "max_runtime_sec", "idle_nudge_sec"}
+                if "session_id" in runner_options:
+                    raise ValueError("INVALID_RUNNER_OPTIONS: 'session_id' cannot be overridden via runner_options.")
+                bad_runner_keys = sorted(k for k in runner_options.keys() if k not in allowed_runner_keys)
+                if bad_runner_keys:
+                    raise ValueError(
+                        f"INVALID_RUNNER_OPTIONS: unsupported key(s) {bad_runner_keys}; allowed: {sorted(allowed_runner_keys)}."
+                    )
+                validated_runner_options = {k: runner_options[k] for k in allowed_runner_keys if k in runner_options}
                 skip_model_check = bool(p.get("skip_model_check", False))
 
                 raw_clusters = p.get("clusters") if isinstance(p.get("clusters"), list) else []
@@ -1503,15 +1539,22 @@ class AgoraService:
                 cluster_specs: list[dict[str, Any]] = []
                 team_specs: list[dict[str, Any]] = []
                 agent_specs: list[dict[str, Any]] = []
-                cluster_ref_map: dict[str, str] = {}
+                cluster_id_set: set[str] = set()
+                cluster_name_map: dict[str, str] = {}
+                ambiguous_cluster_names: set[str] = set()
 
                 for c_in in raw_clusters:
                     if not isinstance(c_in, dict):
                         continue
                     c_name = str(c_in["name"])
                     cid = str(c_in.get("cluster_id") or new_id("cls")).strip()
-                    cluster_ref_map[cid] = cid
-                    cluster_ref_map[c_name] = cid
+                    if cid in cluster_id_set:
+                        raise ValueError(f"Duplicate cluster_id in bootstrap: {cid!r}")
+                    cluster_id_set.add(cid)
+                    if c_name in cluster_name_map and cluster_name_map[c_name] != cid:
+                        ambiguous_cluster_names.add(c_name)
+                    else:
+                        cluster_name_map[c_name] = cid
                     cluster_specs.append({**c_in, "_cid": cid, "_name": c_name})
                     for t_in in c_in.get("teams") or []:
                         if not isinstance(t_in, dict):
@@ -1524,10 +1567,19 @@ class AgoraService:
                     for m_in in c_in.get("members") or []:
                         if isinstance(m_in, dict):
                             agent_specs.append({**m_in, "_cid": cid, "_tid": m_in.get("team_id") or None})
+
+                def _resolve_cluster_ref(raw_ref: Any) -> str:
+                    ref = str(raw_ref or "").strip()
+                    if ref in cluster_id_set:
+                        return ref
+                    if ref in ambiguous_cluster_names:
+                        raise ValueError(f"Ambiguous cluster name {ref!r}; reference by exact cluster_id.")
+                    return cluster_name_map.get(ref, ref)
+
                 for m_in in raw_top_agents:
                     if isinstance(m_in, dict):
                         raw_c = m_in.get("cluster_id")
-                        resolved_c = cluster_ref_map.get(str(raw_c), str(raw_c)) if raw_c else None
+                        resolved_c = _resolve_cluster_ref(raw_c) if raw_c else None
                         agent_specs.append({**m_in, "_cid": resolved_c, "_tid": m_in.get("team_id") or None})
 
                 # Pre-probe & validate EVERY agent model BEFORE opening the write transaction (zero partial rows).
@@ -1556,20 +1608,25 @@ class AgoraService:
                     conn.execute(
                         """
                         INSERT INTO sessions
-                            (session_id, title, goal, preset, status, revision, workspace_root,
+                            (session_id, title, goal, preset, status, revision, workspace_root, conversation_id,
                              max_concurrent_active, max_mentions_per_post, allow_adversarial,
                              verification_mode, elimination_mode, defense_window_turns, vote_quorum_ratio, read_only,
                              token_budget, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            sid, str(p["title"]), str(p.get("goal") or ""), preset, ws_root_default,
+                            sid, str(p["title"]), str(p.get("goal") or ""), preset, ws_root_default, conv_id,
                             int(p.get("max_concurrent_active") or 6), int(p.get("max_mentions_per_post") or 6),
                             allow_adv, ver_mode, elim_mode, int(p.get("defense_window_turns") or 2),
                             float(p.get("vote_quorum_ratio") or 0.66), 1 if p.get("read_only") else 0,
                             int(p.get("token_budget") or 0), now, now,
                         ),
                     )
+                    if conv_id:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO session_conversations (session_id, conversation_id, role, created_at) VALUES (?, ?, 'coordinator', ?)",
+                            (sid, conv_id, now),
+                        )
                     append_event(conn, sid, "session_created", {"session_id": sid, "title": p["title"], "preset": preset, "bootstrap": True})
                     if is_df:
                         ensure_dogfight_state(conn, sid)
@@ -1624,10 +1681,8 @@ class AgoraService:
                     for rel in raw_relations:
                         if not isinstance(rel, dict):
                             continue
-                        src_raw = str(rel.get("source") or rel.get("source_cluster_id") or "")
-                        dst_raw = str(rel.get("target") or rel.get("target_cluster_id") or "")
-                        src = cluster_ref_map.get(src_raw, src_raw)
-                        dst = cluster_ref_map.get(dst_raw, dst_raw)
+                        src = _resolve_cluster_ref(rel.get("source") or rel.get("source_cluster_id") or "")
+                        dst = _resolve_cluster_ref(rel.get("target") or rel.get("target_cluster_id") or "")
                         r_kind = str(rel["relation"])
                         r_notes = str(rel.get("notes") or "")
                         pairs = [(src, dst)]
@@ -1718,19 +1773,54 @@ class AgoraService:
                     summary_lines.append(
                         f"- {ag.get('agent_id')} | cluster={ag.get('cluster_id') or '-'} | role={ag.get('role')} | {ag.get('provider_id')}:{ag.get('model_id')}"
                     )
-                return _tool_result(
-                    "\n".join(summary_lines),
-                    {
-                        "session": sdict,
-                        "clusters": created_clusters,
-                        "teams": created_teams,
-                        "relations": created_relations,
-                        "agents": created_agents,
-                        "opening_post_seq": opening_post_seq,
-                        "active_models": active_models,
-                        "elapsed_ms": elapsed_ms,
-                    },
-                )
+                if compile_prompts and include_native_prompts_in_text:
+                    native_entries = [ca for ca in created_agents if (ca.get("agent") or {}).get("provider_id") == "agy-native" and ca.get("compiled_prompt")]
+                    if native_entries:
+                        summary_lines.append("\nAGY-Native Compiled Prompts (ready for invoke_subagent):")
+                        used_bytes = len("\n".join(summary_lines).encode("utf-8"))
+                        max_boot_bytes = 24000
+                        for ne in native_entries:
+                            ag = ne["agent"]
+                            cp = str(ne["compiled_prompt"].get("compiled_prompt") or "")
+                            block = f"\n--- [{ag['agent_id']}] ({ag['model_id']}, effort={ag['effort']}) ---\n{cp}"
+                            blen = len(block.encode("utf-8"))
+                            if used_bytes + blen <= max_boot_bytes:
+                                summary_lines.append(block)
+                                used_bytes += blen
+                            else:
+                                avail = max(0, max_boot_bytes - used_bytes - 120)
+                                if avail > 200:
+                                    cut, _ = truncate_utf8_bytes(block, avail)
+                                    summary_lines.append(cut + "\n... (truncated; full prompt in structuredContent.agents)")
+                                break
+                runner_out: dict[str, Any] | None = None
+                if start_autonomous:
+                    ext_cnt = sum(1 for ca in created_agents if (ca.get("agent") or {}).get("provider_id") != "agy-native")
+                    if ext_cnt > 0:
+                        r_res = self._dispatch_tool(
+                            "agora_autonomous_start",
+                            {**validated_runner_options, "session_id": sid},
+                        )
+                        runner_out = {
+                            "ok": not bool(r_res.get("isError")),
+                            "summary": (r_res.get("content") or [{}])[0].get("text", ""),
+                            "data": r_res.get("structuredContent") or {},
+                        }
+                        summary_lines.append("\nAutonomous runner: " + runner_out["summary"])
+                summary_lines.append("Board UI: [Agora](sidecar://agora/agora_board/)")
+                out_payload: dict[str, Any] = {
+                    "session": sdict,
+                    "clusters": created_clusters,
+                    "teams": created_teams,
+                    "relations": created_relations,
+                    "agents": created_agents,
+                    "opening_post_seq": opening_post_seq,
+                    "active_models": active_models,
+                    "elapsed_ms": elapsed_ms,
+                }
+                if runner_out is not None:
+                    out_payload["autonomous_runner"] = runner_out
+                return _tool_result("\n".join(summary_lines), out_payload)
             finally:
                 conn.close()
 
@@ -1738,6 +1828,7 @@ class AgoraService:
             conn = self._conn()
             try:
                 sid = str(p.get("session_id") or new_id("sess")).strip()
+                conv_id = self._default_conversation_id(str(p.get("conversation_id") or ""), fallback_default=False)
                 now = utc_now()
                 preset = str(p.get("preset") or "freeform")
                 is_df = preset.strip().lower() == "dogfight"
@@ -1749,11 +1840,11 @@ class AgoraService:
                 conn.execute(
                     """
                     INSERT INTO sessions
-                        (session_id, title, goal, preset, status, revision, workspace_root,
+                        (session_id, title, goal, preset, status, revision, workspace_root, conversation_id,
                          max_concurrent_active, max_mentions_per_post, allow_adversarial,
                          verification_mode, elimination_mode, defense_window_turns, vote_quorum_ratio, read_only,
                          token_budget, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         sid,
@@ -1761,6 +1852,7 @@ class AgoraService:
                         str(p.get("goal") or ""),
                         preset,
                         str(p.get("workspace_root") or os.getcwd()),
+                        conv_id,
                         int(p.get("max_concurrent_active") or 6),
                         int(p.get("max_mentions_per_post") or 6),
                         allow_adv,
@@ -1774,6 +1866,11 @@ class AgoraService:
                         now,
                     ),
                 )
+                if conv_id:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO session_conversations (session_id, conversation_id, role, created_at) VALUES (?, ?, 'coordinator', ?)",
+                        (sid, conv_id, now),
+                    )
                 append_event(conn, sid, "session_created", {"session_id": sid, "title": p["title"], "preset": preset})
                 if is_df:
                     ensure_dogfight_state(conn, sid)
@@ -2167,26 +2264,59 @@ class AgoraService:
         if name == "agora_agent_update":
             conn = self._conn()
             try:
-                aid = str(p["agent_id"])
-                upd = p.get("updates") or {}
                 allowed = {"display_name", "role", "cluster_id", "team_id", "effort", "brief", "runtime_handle", "status", "workspace_mode", "workspace_path"}
-                if "role" in upd:
-                    arow_upd = conn.execute("SELECT session_id FROM agents WHERE agent_id = ?", (aid,)).fetchone()
-                    if arow_upd and is_dogfight_session(conn, str(arow_upd["session_id"])):
+                raw_batch = p.get("batch")
+                if raw_batch is not None:
+                    if not isinstance(raw_batch, list) or not raw_batch:
+                        raise ValueError("'batch' must be a non-empty list of {agent_id, updates}.")
+                    items = raw_batch
+                else:
+                    if not p.get("agent_id") or not isinstance(p.get("updates"), dict):
+                        raise ValueError("Provide either (agent_id, updates) or non-empty batch=[{agent_id, updates}].")
+                    items = [{"agent_id": p["agent_id"], "updates": p["updates"]}]
+
+                # Validate every item before writing so batch updates are atomic.
+                prepared: list[tuple[str, dict[str, Any], sqlite3.Row]] = []
+                for it in items:
+                    if not isinstance(it, dict):
+                        raise ValueError("Each batch entry must be an object with agent_id and updates.")
+                    aid = str(it.get("agent_id") or "").strip()
+                    upd = it.get("updates")
+                    if not aid or not isinstance(upd, dict) or not upd:
+                        raise ValueError(f"Agent update for {aid or '?'} requires a non-empty updates object.")
+                    bad_keys = sorted(k for k in upd if k not in allowed)
+                    if bad_keys:
+                        raise ValueError(f"Unsupported agent update key(s) for {aid}: {bad_keys}. Allowed: {sorted(allowed)}.")
+                    arow_upd = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+                    if not arow_upd:
+                        raise ValueError(f"Agent not found: {aid}")
+                    if "role" in upd and is_dogfight_session(conn, str(arow_upd["session_id"])):
                         assert_role_allowed_in_dogfight("dogfight", str(upd["role"]))
-                cols, vals = [], []
-                for k, v in upd.items():
-                    if k in allowed:
-                        cols.append(f"{k} = ?")
-                        vals.append(v)
-                if cols:
-                    cols.append("updated_at = ?")
-                    vals.extend([utc_now(), aid])
-                    conn.execute(f"UPDATE agents SET {', '.join(cols)} WHERE agent_id = ?", vals)
-                row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()
-                if not row:
-                    raise ValueError(f"Agent not found: {aid}")
-                return _tool_result(f"Updated agent {aid}.", dict(row))
+                    prepared.append((aid, upd, arow_upd))
+
+                now = utc_now()
+                updated_rows: list[dict[str, Any]] = []
+                with write_transaction(conn):
+                    for aid, upd, arow_upd in prepared:
+                        cols = [f"{k} = ?" for k in upd]
+                        vals = [upd[k] for k in upd]
+                        cols.append("updated_at = ?")
+                        vals.extend([now, aid])
+                        conn.execute(f"UPDATE agents SET {', '.join(cols)} WHERE agent_id = ?", vals)
+                        rh = str(upd.get("runtime_handle") or "").strip()
+                        if rh and str(arow_upd["provider_id"]) == "agy-native":
+                            conn.execute(
+                                "INSERT OR IGNORE INTO session_conversations (session_id, conversation_id, role, created_at) VALUES (?, ?, 'fighter', ?)",
+                                (str(arow_upd["session_id"]), rh, now),
+                            )
+                        updated_rows.append(dict(conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()))
+
+                if raw_batch is not None:
+                    return _tool_result(
+                        f"Updated {len(updated_rows)} agent(s): {', '.join(r['agent_id'] for r in updated_rows)}.",
+                        {"agents": updated_rows, "count": len(updated_rows)},
+                    )
+                return _tool_result(f"Updated agent {updated_rows[0]['agent_id']}.", updated_rows[0])
             finally:
                 conn.close()
 
@@ -2525,12 +2655,38 @@ class AgoraService:
                     df_r = conn.execute("SELECT terminal_status FROM dogfight_state WHERE session_id = ?", (sid,)).fetchone()
                     if df_r and str(df_r["terminal_status"]) != "IN_PROGRESS":
                         raise ValueError(f"DOGFIGHT_CONCLUDED: {df_r['terminal_status']}")
+                # Pre-check budgets for external agents so dead runners fail fast with exact cause.
+                ext_rows = conn.execute(
+                    "SELECT agent_id, cluster_id, provider_id FROM agents WHERE session_id = ? AND provider_id != 'agy-native' AND status NOT IN ('retired','killed','eliminated')",
+                    (sid,),
+                ).fetchall()
+                if ext_rows:
+                    blocked_errs: list[str] = []
+                    runnable = 0
+                    for er in ext_rows:
+                        _, p_cfg = self.registry.get_provider_row(conn, str(er["provider_id"]))
+                        b_hit = _check_token_budget(conn, sid, er["cluster_id"], str(er["provider_id"]), p_cfg)
+                        if b_hit:
+                            scope, used, bud = b_hit
+                            msg = f"{er['agent_id']}: {scope} ({used}/{bud})"
+                            if msg not in blocked_errs:
+                                blocked_errs.append(msg)
+                        else:
+                            runnable += 1
+                    if runnable == 0:
+                        raise ValueError(
+                            "BUDGET_EXCEEDED: All external agents are blocked before start: "
+                            + "; ".join(blocked_errs[:5])
+                            + ". Raise or set max_total_tokens=0 via agora_configure_provider."
+                        )
             finally:
                 conn.close()
             raw_turns = p.get("max_total_turns")
             raw_rt = p.get("max_runtime_sec")
+            raw_nudge = p.get("idle_nudge_sec")
             eff_turns = int(raw_turns) if raw_turns is not None and int(raw_turns) > 0 else None
             eff_rt = float(raw_rt) if raw_rt is not None and float(raw_rt) > 0 else None
+            eff_nudge = float(raw_nudge) if raw_nudge is not None else 10.0
             with self._lock:
                 existing = self._autonomous_runners.get(sid)
                 if existing is not None and (existing.running or not existing.is_drained()):
@@ -2548,7 +2704,7 @@ class AgoraService:
                     max_concurrent=int(p.get("max_concurrent") or 8),
                     max_total_turns=eff_turns,
                     max_runtime_sec=eff_rt,
-                    idle_nudge_sec=float(p.get("idle_nudge_sec") or 10.0),
+                    idle_nudge_sec=eff_nudge,
                 )
                 self._autonomous_runners[sid] = runner
                 try:
@@ -2566,22 +2722,94 @@ class AgoraService:
 
         if name == "agora_autonomous_status":
             sid = str(p["session_id"])
+            inc_df = bool(p.get("include_dogfight", False))
+            inc_wk = bool(p.get("include_wakeups", False))
+            inc_bd = bool(p.get("include_board", False))
             with self._lock:
                 runner = self._autonomous_runners.get(sid)
             if runner is None:
-                return _tool_result(f"No autonomous runner active for {sid}.", {"session_id": sid, "running": False, "stopping": False, "workers_alive": 0})
-            st = runner.status()
-            extra = ""
-            if st.get("disabled_agents"):
-                extra += f", disabled={list(st['disabled_agents'].keys())}"
-            if st.get("last_error"):
-                extra += f", last_error={redact_diagnostic_text(st['last_error'], 200)}"
-            return _tool_result(
-                f"Autonomous runner {sid}: running={st['running']}, stopping={st['stopping']}, workers_alive={st['workers_alive']}, "
-                f"turns={st['turns_completed']}, failed={st['turns_failed']}, in_flight={st['in_flight']}, idle_sec={st['idle_sec']}, "
-                f"reason={st['stopped_reason'] or '-'}{extra}.",
-                st,
-            )
+                st: dict[str, Any] = {"session_id": sid, "running": False, "stopping": False, "workers_alive": 0}
+                lines = [f"No autonomous runner active for {sid}."]
+            else:
+                st = runner.status()
+                extra = ""
+                if st.get("disabled_agents"):
+                    extra += f", disabled={list(st['disabled_agents'].keys())}"
+                if st.get("last_error"):
+                    extra += f", last_error={redact_diagnostic_text(st['last_error'], 200)}"
+                lines = [
+                    f"Autonomous runner {sid}: running={st['running']}, stopping={st['stopping']}, workers_alive={st['workers_alive']}, "
+                    f"turns={st['turns_completed']}, failed={st['turns_failed']}, in_flight={st['in_flight']}, idle_sec={st['idle_sec']}, "
+                    f"reason={st['stopped_reason'] or '-'}{extra}."
+                ]
+            if inc_df or inc_wk or inc_bd:
+                conn = self._conn()
+                try:
+                    if inc_df and is_dogfight_session(conn, sid):
+                        df_res = verify_dogfight(conn, sid)
+                        st["dogfight"] = df_res
+                        lines.append(
+                            f"Dogfight: {df_res['status']} (terminal={df_res['terminal']}, "
+                            f"factions={df_res['active_factions']}/{df_res['total_factions']}, standing={df_res['active_fighters']}/{df_res['total_fighters']})."
+                        )
+                    if inc_wk:
+                        wk_res = compute_wakeup_plan(conn, sid)
+                        st["wakeup_plan"] = wk_res
+                        lines.append(
+                            f"Wakeups: agy={len(wk_res['agy_native_wakeups'])}, external={len(wk_res['external_wakeups'])}, slots={wk_res['available_slots']}."
+                        )
+                    if inc_bd:
+                        req_viewer = str(p.get("viewer_agent_id") or "").strip()
+                        req_since = int(p.get("since_seq") or 0)
+                        req_limit = max(1, min(200, int(p.get("limit") or 20)))
+                        if req_viewer:
+                            b_res = self._dispatch_tool(
+                                "agora_read_board",
+                                {
+                                    "session_id": sid,
+                                    "since_seq": req_since,
+                                    "limit": req_limit,
+                                    "viewer_agent_id": req_viewer,
+                                    "viewer_kind": "agent",
+                                },
+                            )
+                            st["board"] = b_res.get("structuredContent") or {}
+                            b_txt = (b_res.get("content") or [{}])[0].get("text", "")
+                            if b_txt:
+                                lines.append(b_txt)
+                        else:
+                            rows = conn.execute(
+                                "SELECT * FROM posts WHERE session_id = ? AND channel = '#public' AND seq > ? ORDER BY seq ASC LIMIT ?",
+                                (sid, req_since, req_limit + 1),
+                            ).fetchall()
+                            has_more = len(rows) > req_limit
+                            pub_posts: list[dict[str, Any]] = []
+                            for r in rows[:req_limit]:
+                                pd = dict(r)
+                                pd["citations"] = json_loads(pd.pop("citations_json", "[]"), [])
+                                pd["metadata"] = json_loads(pd.pop("metadata_json", "{}"), {})
+                                if isinstance(pd["metadata"].get("combat"), dict):
+                                    pd["combat"] = pd["metadata"]["combat"]
+                                pub_posts.append(pd)
+                            next_cursor = int(pub_posts[-1]["seq"]) if pub_posts else req_since
+                            st["board"] = {
+                                "session_id": sid,
+                                "channel": "#public",
+                                "posts": pub_posts,
+                                "acked": 0,
+                                "has_more": has_more,
+                                "next_cursor": next_cursor,
+                            }
+                            if pub_posts:
+                                lines.append(f"Public board: {len(pub_posts)} post(s) (has_more={has_more}, next_cursor={next_cursor}).")
+                                for pd in pub_posts[-5:]:
+                                    lines.append(
+                                        f"#{pd['seq']} [#public] {pd.get('author_agent_id') or pd.get('author_display') or 'system'} "
+                                        f"({pd.get('post_type')}): {str(pd.get('body') or '')[:240]}"
+                                    )
+                finally:
+                    conn.close()
+            return _tool_result("\n".join(lines), st)
 
         if name == "agora_autonomous_stop":
             sid = str(p["session_id"])
@@ -2979,7 +3207,7 @@ class AgoraService:
         if name == "agora_reset_status":
             conn = self._conn()
             try:
-                st = get_active_grant_status(conn, self._default_conversation_id(str(p.get("conversation_id") or "")))
+                st = get_active_grant_status(conn, self._default_conversation_id(str(p.get("conversation_id") or ""), fallback_default=True))
                 return _tool_result(f"Hive reset grant mode={st['mode']}, pending={len(st['pending_requests'])}.", st)
             finally:
                 conn.close()
@@ -2988,7 +3216,7 @@ class AgoraService:
             res = execute_hive_reset(
                 self.db_path,
                 self.backup_dir,
-                conversation_id=self._default_conversation_id(str(p.get("conversation_id") or "")),
+                conversation_id=self._default_conversation_id(str(p.get("conversation_id") or ""), fallback_default=True),
                 request_id=str(p.get("request_id") or ""),
                 mode=str(p.get("mode") or "snapshot_reset"),
                 reason=str(p.get("reason") or ""),
@@ -3009,9 +3237,9 @@ class AgoraService:
                 if req_id:
                     res = resolve_reset_request(conn, req_id, scope, granted_via="app_ui")
                 elif scope in ("one_time", "session"):
-                    res = grant_direct_scope(conn, self._default_conversation_id(str(p.get("conversation_id") or "")), scope, granted_via="app_ui")
+                    res = grant_direct_scope(conn, self._default_conversation_id(str(p.get("conversation_id") or ""), fallback_default=True), scope, granted_via="app_ui")
                 else:
-                    res = revoke_session_grants(conn, self._default_conversation_id(str(p.get("conversation_id") or "")), actor="app_ui")
+                    res = revoke_session_grants(conn, self._default_conversation_id(str(p.get("conversation_id") or ""), fallback_default=True), actor="app_ui")
                 return _tool_result(f"Reset grant updated: {scope}", res)
             finally:
                 conn.close()
@@ -3019,7 +3247,7 @@ class AgoraService:
         if name == "agora_app_revoke_reset_grant":
             conn = self._conn()
             try:
-                res = revoke_session_grants(conn, self._default_conversation_id(str(p.get("conversation_id") or "")), actor="app_ui")
+                res = revoke_session_grants(conn, self._default_conversation_id(str(p.get("conversation_id") or ""), fallback_default=True), actor="app_ui")
                 return _tool_result("Revoked active reset grants.", res)
             finally:
                 conn.close()
@@ -3138,6 +3366,10 @@ class McpStdioServer:
 
         if method == "ping":
             self._reply(req_id, {})
+            return
+
+        if method == "agora/can_recycle":
+            self._reply(req_id, {"can_recycle": self.service.can_recycle_worker()})
             return
 
         if method == "tools/list":

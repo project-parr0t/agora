@@ -4,8 +4,9 @@
  * Uses a persistent Python JSON-line bridge (`server/sidecar_api.py serve`)
  * so background polling never spawns cold Python processes per tick.
  */
+import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,16 +65,69 @@ function resolveDataDir() {
   return '';
 }
 
+const BUILD_ID_TTL_MS = 1500;
+const NO_CACHE_HEADERS = { 'Cache-Control': 'no-store, max-age=0' };
+
+let cachedBuildId = '';
+let cachedBuildIdAt = 0;
+
+function collectBuildEntries(rootDir, subDir, exts, out) {
+  const base = join(rootDir, subDir);
+  if (!existsSync(base)) return;
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === '__pycache__' || ent.name === 'node_modules' || ent.name.startsWith('.')) continue;
+        walk(full);
+      } else if (ent.isFile() && exts.some((e) => ent.name.endsWith(e))) {
+        try {
+          const st = statSync(full);
+          const rel = full.slice(rootDir.length + 1).replace(/\\/g, '/');
+          out.push(`${rel}:${st.size}:${Math.trunc(st.mtimeMs * 1000)}`);
+        } catch {
+          // Ignore transient race during atomic write.
+        }
+      }
+    }
+  };
+  walk(base);
+}
+
+function computeBuildId(force = false) {
+  const now = Date.now();
+  if (!force && cachedBuildId && now - cachedBuildIdAt < BUILD_ID_TTL_MS) {
+    return cachedBuildId;
+  }
+  const scriptPath = resolveSidecarApiPath();
+  const pluginRoot = dirname(dirname(scriptPath));
+  const entries = [];
+  collectBuildEntries(pluginRoot, 'server', ['.py'], entries);
+  collectBuildEntries(pluginRoot, join('sidecars', 'agora_board'), ['.html', '.js', '.css', '.mjs'], entries);
+  entries.sort();
+  const digest = createHash('sha256').update(entries.join('\n')).digest('hex').slice(0, 12);
+  cachedBuildId = digest;
+  cachedBuildIdAt = now;
+  return digest;
+}
+
 class PersistentBridge {
   constructor() {
     this.child = null;
     this.dataDir = '';
+    this.workerBuildId = '';
     this.nextId = 1;
     this.pending = new Map();
     this.closed = false;
   }
 
-  _spawn(dataDir) {
+  _spawn(dataDir, buildId) {
     const pyBin = resolvePythonBin();
     const scriptPath = resolveSidecarApiPath();
     if (!existsSync(scriptPath)) {
@@ -95,6 +149,7 @@ class PersistentBridge {
     });
     this.child = child;
     this.dataDir = dataDir;
+    this.workerBuildId = buildId;
     let buf = '';
     child.stdout.setEncoding('utf8');
 
@@ -139,14 +194,20 @@ class PersistentBridge {
 
   _ensure(dataDir) {
     if (this.closed) throw new Error('Bridge closed');
-    if (this.child && this.child.exitCode === null && !this.child.killed && this.dataDir === dataDir) {
-      return;
+    const curBuildId = computeBuildId();
+    const alive = this.child && this.child.exitCode === null && !this.child.killed;
+    if (alive && this.dataDir === dataDir) {
+      if (this.workerBuildId === curBuildId || this.pending.size > 0) {
+        return curBuildId;
+      }
+      // Code changed on disk while idle: recycle Python bridge cleanly.
     }
     if (this.child) {
       try { this.child.kill(); } catch {}
       this.child = null;
     }
-    this._spawn(dataDir);
+    this._spawn(dataDir, curBuildId);
+    return curBuildId;
   }
 
   request(cmd, params, dataDir = '') {
@@ -191,12 +252,21 @@ process.on('SIGTERM', () => { bridge.shutdown(); process.exit(0); });
 
 const app = new SidecarApp();
 
-app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
+app.page(
+  '/',
+  () => new Response(readFileSync(join(__dirname, 'index.html'), 'utf-8'), {
+    contentType: 'text/html; charset=utf-8',
+    headers: NO_CACHE_HEADERS,
+  }),
+);
 
 for (const [route, [file, contentType]] of Object.entries(STATIC)) {
   app.api(
     route,
-    () => new Response(readFileSync(join(__dirname, file), 'utf-8'), { contentType }),
+    () => new Response(readFileSync(join(__dirname, file), 'utf-8'), {
+      contentType,
+      headers: NO_CACHE_HEADERS,
+    }),
     'GET',
   );
 }
@@ -211,8 +281,9 @@ app.api(
     const reqEtag = String(data.etag || '').trim();
     const viewAs = String(data.viewAs || data.view_as_agent_id || '').trim();
     const dataDir = resolveDataDir();
+    const buildId = computeBuildId();
 
-    return bridge.request(
+    const out = await bridge.request(
       'snapshot',
       {
         session_id: sessionId,
@@ -224,6 +295,10 @@ app.api(
       },
       dataDir,
     );
+    if (out && typeof out === 'object' && !Array.isArray(out)) {
+      return { ...out, build_id: buildId };
+    }
+    return out;
   },
   'GET',
 );

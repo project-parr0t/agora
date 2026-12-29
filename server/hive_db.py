@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import datetime as _dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Any, Iterator
 
 sys.dont_write_bytecode = True
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS hive_meta (
@@ -30,6 +31,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     status TEXT NOT NULL DEFAULT 'active',
     revision TEXT NOT NULL DEFAULT 'r1',
     workspace_root TEXT NOT NULL DEFAULT '',
+    conversation_id TEXT NOT NULL DEFAULT '',
     max_concurrent_active INTEGER NOT NULL DEFAULT 6,
     max_mentions_per_post INTEGER NOT NULL DEFAULT 6,
     allow_adversarial INTEGER NOT NULL DEFAULT 0,
@@ -492,6 +494,17 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_session_work ON artifacts(session_id, w
 CREATE INDEX IF NOT EXISTS idx_reviews_session_work ON reviews(session_id, work_id);
 CREATE INDEX IF NOT EXISTS idx_dogfight_fighters_cluster ON dogfight_fighters(session_id, cluster_id, combat_status);
 CREATE INDEX IF NOT EXISTS idx_dogfight_agreements_prop ON dogfight_agreements(session_id, proposal_seq);
+CREATE INDEX IF NOT EXISTS idx_sessions_conv_status_updated ON sessions(conversation_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS session_conversations (
+    session_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'coordinator',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, conversation_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_session_convs_conv ON session_conversations(conversation_id, session_id);
 """
 
 DEFAULT_PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
@@ -509,7 +522,7 @@ DEFAULT_PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
             "url": "",
             "api_mode": "auto",
             "max_concurrent": 4,
-            "max_total_tokens": 800000,
+            "max_total_tokens": 0,
             "timeout_sec": 180,
         },
     },
@@ -517,7 +530,7 @@ DEFAULT_PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
         "enabled": True,
         "config": {
             "max_concurrent": 3,
-            "max_total_tokens": 600000,
+            "max_total_tokens": 0,
             "timeout_sec": 240,
             "custom_models": [],
         },
@@ -526,7 +539,7 @@ DEFAULT_PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
         "enabled": True,
         "config": {
             "max_concurrent": 3,
-            "max_total_tokens": 600000,
+            "max_total_tokens": 0,
             "timeout_sec": 240,
             "custom_models": [],
         },
@@ -666,6 +679,32 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
+def compute_plugin_build_id(plugin_root: str | Path) -> str:
+    """Fast deterministic build fingerprint for server Python and sidecar UI sources."""
+    root = Path(plugin_root).resolve()
+    h = hashlib.sha256()
+    candidates: list[Path] = []
+    srv = root / "server"
+    if srv.is_dir():
+        for p in sorted(srv.rglob("*.py")):
+            if "__pycache__" in p.parts:
+                continue
+            candidates.append(p)
+    sc = root / "sidecars" / "agora_board"
+    if sc.is_dir():
+        for p in sorted(sc.iterdir()):
+            if p.is_file() and p.suffix.lower() in (".html", ".js", ".css", ".mjs"):
+                candidates.append(p)
+    for p in candidates:
+        try:
+            st = p.stat()
+            rel = p.relative_to(root).as_posix()
+            h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+        except OSError:
+            continue
+    return h.hexdigest()[:12]
+
+
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     """Idempotent schema migrations for pre-existing Agora SQLite databases."""
     s_cols = _table_columns(conn, "sessions")
@@ -673,6 +712,26 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sessions ADD COLUMN verification_mode TEXT NOT NULL DEFAULT 'findings_gates'")
     if "execution_generation" not in s_cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN execution_generation INTEGER NOT NULL DEFAULT 1")
+    if "conversation_id" not in s_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_conv_status_updated ON sessions(conversation_id, status, updated_at DESC)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS session_conversations (
+            session_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'coordinator',
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (session_id, conversation_id),
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_session_convs_conv ON session_conversations(conversation_id, session_id)"
+    )
 
     a_cols = _table_columns(conn, "agents")
     if "lease_id" not in a_cols:
@@ -734,6 +793,23 @@ def init_db(db_path: str | Path) -> Path:
                 """,
                 (pid, 1 if cfg["enabled"] else 0, json_dumps(cfg["config"]), now),
             )
+        # One-time opt-in migration: clear untouched legacy factory default caps (800k/600k) -> 0 (unlimited).
+        if get_hive_meta(conn, "default_provider_caps_v1", "") != "1":
+            legacy_defaults = {"opencodex": 800000, "codex-oauth": 600000, "claude-cli": 600000}
+            for pid, legacy_cap in legacy_defaults.items():
+                prow = conn.execute(
+                    "SELECT config_json FROM provider_configs WHERE provider_id = ?", (pid,)
+                ).fetchone()
+                if not prow:
+                    continue
+                cur = json_loads(prow["config_json"], {})
+                if isinstance(cur, dict) and cur.get("max_total_tokens") == legacy_cap:
+                    cur["max_total_tokens"] = 0
+                    conn.execute(
+                        "UPDATE provider_configs SET config_json = ?, updated_at = ? WHERE provider_id = ?",
+                        (json_dumps(cur), now, pid),
+                    )
+            set_hive_meta(conn, "default_provider_caps_v1", "1")
     finally:
         conn.close()
     return p

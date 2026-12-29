@@ -27,8 +27,8 @@ _PLUGIN_ROOT = _SERVER_DIR.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from server.hive_db import connect_db, get_default_data_dir, utc_now  # noqa: E402
-from server.mcp_server import AgoraService  # noqa: E402
+from server.hive_db import compute_plugin_build_id, connect_db, get_default_data_dir, utc_now  # noqa: E402
+from server.mcp_server import AgoraService, session_belongs_to_conversation  # noqa: E402
 
 
 def resolve_data_dir(explicit: str = "") -> Path:
@@ -45,6 +45,21 @@ def compute_etag(payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical).hexdigest()[:16]
 
 
+UI_ALLOWED_ACTION_TOOLS = frozenset(
+    {
+        "agora_app_sync",
+        "agora_app_resolve_reset",
+        "agora_app_revoke_reset_grant",
+        "agora_app_post_user",
+        "agora_app_control_session",
+        "agora_app_manage_entity",
+        "agora_app_configure_provider",
+        "agora_post",
+        "agora_hive_reset",
+    }
+)
+
+
 def _compute_db_fingerprint(
     conn: sqlite3.Connection,
     session_id: str,
@@ -52,60 +67,92 @@ def _compute_db_fingerprint(
     since_event_seq: int,
     view_as_agent_id: str,
 ) -> str:
-    """Fast scalar SQLite fingerprint avoiding full snapshot build & prompt recompiles when idle."""
+    """Fast SQLite fingerprint scoped to target session/conversation (no global data_version churn)."""
+    conv = (conversation_id or "").strip()
+    sid = (session_id or "").strip()
+    mismatch = False
+    if conv:
+        if sid and not session_belongs_to_conversation(conn, sid, conv):
+            sid = ""
+            mismatch = True
+        elif not sid:
+            row = conn.execute(
+                """
+                SELECT session_id FROM sessions
+                WHERE conversation_id = ?
+                   OR session_id IN (SELECT session_id FROM session_conversations WHERE conversation_id = ?)
+                ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, updated_at DESC, session_id DESC
+                LIMIT 1
+                """,
+                (conv, conv),
+            ).fetchone()
+            sid = str(row["session_id"]) if row else ""
+
     parts: list[Any] = [
-        session_id,
-        conversation_id,
+        compute_plugin_build_id(_PLUGIN_ROOT),
+        sid,
+        conv,
+        "conversation_mismatch" if mismatch else "",
         int(since_event_seq or 0),
         view_as_agent_id,
     ]
     now_iso = utc_now()
-    scalar_queries: tuple[tuple[str, tuple[Any, ...]], ...] = (
-        ("SELECT COALESCE(MAX(event_seq), 0), COUNT(*) FROM events", ()),
-        ("SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM posts", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(mention_id), 0), SUM(CASE WHEN status='unread' THEN 1 ELSE 0 END) FROM mentions", ()),
-        ("SELECT COALESCE(GROUP_CONCAT(key || '=' || value, '|'), '') FROM (SELECT key, value FROM hive_meta ORDER BY key)", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM sessions", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM clusters", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(GROUP_CONCAT(source_cluster_id || ':' || target_cluster_id || ':' || relation, '|'), '') FROM (SELECT source_cluster_id, target_cluster_id, relation, updated_at FROM cluster_relations ORDER BY source_cluster_id, target_cluster_id)", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM teams", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM agents", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM findings", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM quality_gates", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM claims", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM elimination_votes", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM role_assignments", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM work_items", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM work_dependencies", ()),
-        (
-            "SELECT COUNT(*), COALESCE(MAX(leased_at), ''), COALESCE(MAX(released_at), ''), "
-            "COALESCE(MAX(expires_at), ''), COALESCE(MIN(CASE WHEN status='active' THEN expires_at END), ''), "
-            "COALESCE(SUM(CASE WHEN status='active' AND expires_at > ? THEN 1 ELSE 0 END), 0), "
-            "COALESCE(SUM(CASE WHEN status='active' AND expires_at <= ? THEN 1 ELSE 0 END), 0) "
-            "FROM task_leases",
-            (now_iso, now_iso),
-        ),
-        (
-            "SELECT COALESCE(GROUP_CONCAT(lease_id || ':' || expires_at, '|'), '') "
-            "FROM (SELECT lease_id, expires_at FROM task_leases WHERE status = 'active' ORDER BY lease_id)",
-            (),
-        ),
-        ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM artifacts", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM reviews", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(resolved_at), ''), COALESCE(MAX(created_at), '') FROM decisions", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM budget_allocations", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(audit_id), 0) FROM permission_audit_log", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM provider_runs", ()),
+    scalar_queries: list[tuple[str, tuple[Any, ...]]] = [
+        ("SELECT COALESCE(GROUP_CONCAT(key || '=' || value, '|'), '') FROM (SELECT key, value FROM hive_meta WHERE key != 'active_conversation_id' ORDER BY key)", ()),
         ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM provider_configs", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(resolved_at), ''), COALESCE(MAX(created_at), '') FROM hive_reset_requests", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(revoked_at), ''), COALESCE(MAX(consumed_at), ''), COALESCE(MAX(granted_at), '') FROM hive_reset_grants", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(GROUP_CONCAT(session_id || ':' || terminal_status || ':' || roster_sealed || ':' || COALESCE(conclusion_seq, 0), '|'), '') FROM (SELECT session_id, terminal_status, roster_sealed, conclusion_seq, updated_at FROM dogfight_state ORDER BY session_id)", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(CASE WHEN combat_status='active' THEN 1 ELSE 0 END), 0) FROM dogfight_fighters", ()),
-        ("SELECT COUNT(*), COALESCE(MAX(created_at), ''), COALESCE(MAX(proposal_seq), 0) FROM dogfight_agreements", ()),
-    )
-    dv = conn.execute("PRAGMA data_version").fetchone()
-    if dv:
-        parts.append(int(dv[0]))
+        ("SELECT COUNT(*), COALESCE(MAX(resolved_at), ''), COALESCE(MAX(created_at), '') FROM hive_reset_requests WHERE conversation_id = ? OR ? = ''", (conv or "default", conv)),
+        ("SELECT COUNT(*), COALESCE(MAX(revoked_at), ''), COALESCE(MAX(consumed_at), ''), COALESCE(MAX(granted_at), '') FROM hive_reset_grants WHERE conversation_id = ? OR ? = ''", (conv or "default", conv)),
+    ]
+    if conv:
+        scalar_queries.append(
+            (
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM sessions "
+                "WHERE conversation_id = ? OR session_id IN (SELECT session_id FROM session_conversations WHERE conversation_id = ?)",
+                (conv, conv),
+            )
+        )
+    elif sid:
+        scalar_queries.append(("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM sessions WHERE session_id = ?", (sid,)))
+    else:
+        parts.append("unscoped")
+
+    if sid:
+        scalar_queries.extend(
+            [
+                ("SELECT COALESCE(MAX(event_seq), 0), COUNT(*) FROM events WHERE session_id = ? OR session_id = ''", (sid,)),
+                ("SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM posts WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(mention_id), 0), SUM(CASE WHEN status='unread' THEN 1 ELSE 0 END) FROM mentions WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM clusters WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(GROUP_CONCAT(source_cluster_id || ':' || target_cluster_id || ':' || relation, '|'), '') FROM (SELECT source_cluster_id, target_cluster_id, relation, updated_at FROM cluster_relations WHERE session_id = ? ORDER BY source_cluster_id, target_cluster_id)", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM teams WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM agents WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM findings WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM quality_gates WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM claims WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM elimination_votes WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM role_assignments WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM work_items WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM work_dependencies WHERE session_id = ?", (sid,)),
+                (
+                    "SELECT COUNT(*), COALESCE(MAX(leased_at), ''), COALESCE(MAX(released_at), ''), "
+                    "COALESCE(MAX(expires_at), ''), COALESCE(MIN(CASE WHEN status='active' THEN expires_at END), ''), "
+                    "COALESCE(SUM(CASE WHEN status='active' AND expires_at > ? THEN 1 ELSE 0 END), 0), "
+                    "COALESCE(SUM(CASE WHEN status='active' AND expires_at <= ? THEN 1 ELSE 0 END), 0) "
+                    "FROM task_leases WHERE session_id = ?",
+                    (now_iso, now_iso, sid),
+                ),
+                ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM artifacts WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM reviews WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(resolved_at), ''), COALESCE(MAX(created_at), '') FROM decisions WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM budget_allocations WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(audit_id), 0) FROM permission_audit_log WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM provider_runs WHERE session_id = ?", (sid,)),
+                ("SELECT COALESCE(terminal_status, ''), COALESCE(roster_sealed, 0), COALESCE(conclusion_seq, 0), COALESCE(updated_at, '') FROM dogfight_state WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(CASE WHEN combat_status='active' THEN 1 ELSE 0 END), 0) FROM dogfight_fighters WHERE session_id = ?", (sid,)),
+                ("SELECT COUNT(*), COALESCE(MAX(created_at), ''), COALESCE(MAX(proposal_seq), 0) FROM dogfight_agreements WHERE session_id = ?", (sid,)),
+            ]
+        )
+
     for sql, qparams in scalar_queries:
         try:
             row = conn.execute(sql, qparams).fetchone()
@@ -158,9 +205,45 @@ def _run_action_with_service(
     args: dict[str, Any] | None = None,
     conversation_id: str = "",
 ) -> dict[str, Any]:
+    if tool not in UI_ALLOWED_ACTION_TOOLS:
+        return {
+            "ok": False,
+            "isError": True,
+            "summary": f"PERMISSION_DENIED: Tool '{tool}' is not permitted via sidecar UI action.",
+            "data": {"error": "PERMISSION_DENIED", "tool": tool},
+        }
     call_args = dict(args or {})
-    if conversation_id and not call_args.get("conversation_id"):
-        call_args["conversation_id"] = conversation_id
+    if tool == "agora_hive_reset" and not bool(call_args.get("confirm_request_only")):
+        return {
+            "ok": False,
+            "isError": True,
+            "summary": "PERMISSION_DENIED: Sidecar UI may only submit confirm_request_only Hive reset tickets.",
+            "data": {"error": "PERMISSION_DENIED", "tool": tool},
+        }
+    host_conv = (conversation_id or "").strip()
+    arg_conv = str(call_args.get("conversation_id") or "").strip()
+    if host_conv and arg_conv and host_conv != arg_conv:
+        return {
+            "ok": False,
+            "isError": True,
+            "summary": f"PERMISSION_DENIED: conversation_id mismatch ({arg_conv!r} != host {host_conv!r}).",
+            "data": {"error": "CONVERSATION_MISMATCH"},
+        }
+    if host_conv and not arg_conv:
+        call_args["conversation_id"] = host_conv
+    target_sid = str(call_args.get("session_id") or "").strip()
+    if host_conv and target_sid:
+        conn = svc._conn()
+        try:
+            if not session_belongs_to_conversation(conn, target_sid, host_conv):
+                return {
+                    "ok": False,
+                    "isError": True,
+                    "summary": f"PERMISSION_DENIED: session_id '{target_sid}' does not belong to conversation '{host_conv}'.",
+                    "data": {"error": "CONVERSATION_MISMATCH", "session_id": target_sid},
+                }
+        finally:
+            conn.close()
     res = svc.call_tool(tool, call_args)
     is_error = bool(res.get("isError", False))
     content = res.get("content") or []
@@ -221,7 +304,14 @@ def serve_loop(data_dir: str | Path = "") -> int:
                 params = req.get("params") if isinstance(req.get("params"), dict) else {}
 
                 if cmd == "ping":
-                    _emit_json({"id": req_id, "ok": True, "result": {"ok": True, "pid": my_pid}}, newline=True)
+                    _emit_json(
+                        {
+                            "id": req_id,
+                            "ok": True,
+                            "result": {"ok": True, "pid": my_pid, "build_id": compute_plugin_build_id(_PLUGIN_ROOT)},
+                        },
+                        newline=True,
+                    )
                     continue
 
                 if cmd == "snapshot":
@@ -238,6 +328,7 @@ def serve_loop(data_dir: str | Path = "") -> int:
                     cached = cache.get(ckey)
                     if not refresh and cached and cached[0] == fp:
                         cached_etag, cached_snap = cached[1], cached[2]
+                        b_id = (cached_snap.get("hive") or {}).get("build_id") or compute_plugin_build_id(_PLUGIN_ROOT)
                         if req_etag and req_etag == cached_etag:
                             _emit_json(
                                 {
@@ -246,6 +337,7 @@ def serve_loop(data_dir: str | Path = "") -> int:
                                     "result": {
                                         "unchanged": True,
                                         "etag": cached_etag,
+                                        "build_id": b_id,
                                         "conversation_id": cached_snap.get("conversation_id") or conv,
                                         "pid": my_pid,
                                     },
@@ -253,7 +345,7 @@ def serve_loop(data_dir: str | Path = "") -> int:
                                 newline=True,
                             )
                             continue
-                        _emit_json({"id": req_id, "ok": True, "result": {"pid": my_pid, **cached_snap}}, newline=True)
+                        _emit_json({"id": req_id, "ok": True, "result": {"pid": my_pid, "build_id": b_id, **cached_snap}}, newline=True)
                         continue
 
                     snap = svc.build_hive_snapshot(
@@ -264,7 +356,8 @@ def serve_loop(data_dir: str | Path = "") -> int:
                         view_as_agent_id=view_as,
                     )
                     etag = compute_etag(snap)
-                    full_snap = {"etag": etag, **snap}
+                    b_id = (snap.get("hive") or {}).get("build_id") or compute_plugin_build_id(_PLUGIN_ROOT)
+                    full_snap = {"etag": etag, "build_id": b_id, **snap}
                     if len(cache) > 32:
                         cache.clear()
                     cache[ckey] = (fp, etag, full_snap)
@@ -276,6 +369,7 @@ def serve_loop(data_dir: str | Path = "") -> int:
                                 "result": {
                                     "unchanged": True,
                                     "etag": etag,
+                                    "build_id": b_id,
                                     "conversation_id": snap.get("conversation_id") or conv,
                                     "pid": my_pid,
                                 },

@@ -38,6 +38,8 @@
     tab: 'overview',
     graphView: 'hive',    // 'hive' | 'mentions' (Hive default)
     rawKind: 'snapshot',  // 'snapshot' | 'events' | 'permissions' | 'providers'
+    buildId: '',
+    hasExplicitTab: false,
     etag: '',
     lastSnapSig: '',
     snap: null,
@@ -469,7 +471,7 @@
     $('board').classList.toggle('hidden', view !== 'board');
     $('empty').classList.toggle('hidden', view !== 'empty');
     if (view === 'board' && state.snap) {
-      if (state.tab === 'graph') renderGraph();
+      if (state.tab === 'graph') { renderGraph(); renderSideFeed(); }
       if (state.tab === 'feed') { measureClamps(); keepPinned(); updateJump(); }
     }
   }
@@ -516,11 +518,15 @@
     }
 
     const newSeqs = [];
+    const newDfPosts = [];
     const posts = snap.posts || [];
     for (const p of posts) {
       if (!state.seenSeqs.has(p.seq)) {
         state.seenSeqs.add(p.seq);
-        if (!state.firstLoad) newSeqs.push(p.seq);
+        if (!state.firstLoad) {
+          newSeqs.push(p.seq);
+          newDfPosts.push(p);
+        }
       }
     }
     if (state.firstLoad) {
@@ -534,6 +540,23 @@
     if (typeof snap.etag === 'string') state.etag = snap.etag;
     rebuildIndexes(snap);
 
+    const isDfSession = String(snap.session?.preset || '').toLowerCase() === 'dogfight';
+    const dfNewCount = isDfSession
+      ? newDfPosts.filter((p) => (p.channel || '#public') === '#public' && dfMatch(p)).length
+      : 0;
+    if (state.firstLoad && isDfSession && !state.hasExplicitTab && state.tab !== 'graph') {
+      state.tab = 'graph';
+      document.querySelectorAll('.tab').forEach((b) => {
+        const on = b.dataset.tab === 'graph';
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', String(on));
+        b.tabIndex = on ? 0 : -1;
+      });
+      document.querySelectorAll('.tab-body').forEach((s) => s.classList.toggle('active', s.id === 'tab-graph'));
+      document.body.classList.toggle('on-feed', false);
+      document.body.classList.toggle('on-df-wide', true);
+    }
+
     renderHeaderAndBadges();
     if (state.tab === 'overview') renderOverview();
     if (state.tab === 'members') renderMembers();
@@ -541,7 +564,7 @@
     renderChannels();
     renderComposerOptions();
     if (state.tab === 'feed' || state.firstLoad) renderFeed(new Set(newSeqs));
-    if (state.tab === 'graph') { renderGraph(); renderSideFeed(newSeqs.length); }
+    if (state.tab === 'graph') { renderGraph(); renderSideFeed(dfNewCount); }
     if (state.tab === 'providers') renderProviders();
     if (state.tab === 'raw') renderRaw();
 
@@ -572,6 +595,10 @@
     const ovBadge = pendingResets + pendingDisp + alerts;
     $('tab-badge-overview').textContent = ovBadge ? String(ovBadge) : '';
     $('tab-badge-overview').classList.toggle('hidden', !ovBadge);
+
+    const isDf = String(s.session?.preset || '').toLowerCase() === 'dogfight';
+    const gBtn = $('tabbtn-graph');
+    if (gBtn) gBtn.textContent = isDf ? 'Brawl' : 'Graph';
 
     $('tab-badge-providers').textContent = pendingResets ? String(pendingResets) : '';
     $('tab-badge-providers').classList.toggle('hidden', !pendingResets);
@@ -801,7 +828,7 @@
     h.innerHTML=`<div class="df-sf-head"><div class="df-sf-top"><b>Brawl Feed</b><span class="tab-count">${posts.length}</span><span class="spacer"></span><span class="select sm"><select data-df-faction aria-label="Filter faction"><option value="">All factions</option>${opts}</select></span></div><div class="df-sf-filters">${[['all','All'],['attacks','Attacks'],['defenses','Defenses'],['kos','KOs']].map(([k,l])=>`<button type="button" class="cat-pill${state.dfFilter===k?' on':''}" data-df-cat="${k}" aria-pressed="${state.dfFilter===k}">${l}</button>`).join('')}</div></div><div class="df-sf-list">${cards}${np}</div>`;
     const le=h.querySelector('.df-sf-list');if(le){le.scrollTop=nb?le.scrollHeight:ps;le.onscroll=()=>{if(le.scrollHeight-le.scrollTop-le.clientHeight<=48&&state.dfUnread>0){state.dfUnread=0;le.querySelector('.df-sf-new')?.remove();}};}
   }
-  function jumpToBlow(seq){const p=state.msgBySeq.get(seq);if(!p)return;const all=graphPosts(),i=all.findIndex((x)=>+x.seq===+seq);selectTab('graph',false);if(i>=0){replayStop();replay.idx=i+1;renderGraph();}window.AgoraHive?.triggerCombatPost?.(p,{inspect:true});renderSideFeed();}
+  function jumpToBlow(seq){const p=state.msgBySeq.get(seq);if(!p)return;const all=graphPosts(),i=all.findIndex((x)=>+x.seq===+seq);state.graphView='hive';selectTab('graph',false);window.AgoraHive?.setSemanticView?.('L0');if(i>=0){replayStop();replay.idx=i+1;renderGraph();}window.AgoraHive?.triggerCombatPost?.(p,{inspect:true});renderSideFeed();}
   const dfCombatInfo=dfInfo,dfFactionColor=dfCol,matchesDfFilter=dfMatch;
 
   function visiblePosts() {
@@ -1183,7 +1210,7 @@
       const drawCls = isCur && animateCur && !stillMotion ? 'draw-in' : '';
       edgesSvg += `<path ${eid ? `id="${eid}"` : ''} class="edge ${e.direct ? '' : 'via-all'} ${isCur ? 'cur' : ''} ${drawCls} ${replaying && !isCur ? 'past' : ''}" ${drawCls ? 'pathLength="1"' : ''} d="${d}" stroke-width="${w.toFixed(2)}" marker-end="url(#arrow)"><title>${esc(from)} → ${esc(to)}: ${n}</title></path>`;
       if (n > 1) countsSvg += `<text class="count" x="${mx}" y="${my + 3}" text-anchor="middle">${n}</text>`;
-      if (eid && animateCur) {
+      if (eid && animateCur && !stillMotion) {
         dots += `<circle class="msg-dot" r="4.5"><animateMotion class="dot-anim" dur="0.8s" begin="indefinite" fill="freeze"><mpath href="#${eid}"/></animateMotion></circle>`;
       } else if (eid) {
         dots += `<circle class="msg-dot" r="4.5" cx="${end.x}" cy="${end.y}"/>`;
@@ -1249,7 +1276,7 @@
       lbl.innerHTML = `<b>${upto}</b> of ${total}` + (current ? ` · #${current.seq} at ${esc(fmtClock(postMs(current)))}` : ' · start');
     }
 
-    const isLiveNow = replay.idx === null && (window.AgoraHive?.isLive ? window.AgoraHive.isLive() : true);
+    const isLiveNow = replay.idx === null;
     renderCombatCaption(current, { isLive: isLiveNow, allPosts: all });
   }
 
@@ -1258,14 +1285,26 @@
     const cap = $('replay-caption');
     if (!cap) return;
     const isDf = String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight';
-    let target = post || null;
-    if (!target && isDf && isLive) {
-      if (state.dfActiveSeq) target = state.msgBySeq.get(Number(state.dfActiveSeq)) || null;
-      const list = allPosts || graphPosts();
-      if (!target) for (let i = list.length - 1; i >= 0; i--) { if ((list[i].channel || '#public') === '#public' && dfInfo(list[i])) { target = list[i]; break; } }
-      if (!target) for (let i = list.length - 1; i >= 0; i--) { if ((list[i].channel || '#public') === '#public') { target = list[i]; break; } }
+    const hiveOn = state.graphView !== 'mentions';
+    if (isDf && hiveOn) {
+      cap.classList.add('hidden');
+      cap.classList.remove('df-live-prompt');
+      cap.style.removeProperty('--df-accent');
+      cap.innerHTML = '';
+      return;
     }
-    if (!target || (!isDf && isLive)) {
+    let target = post || null;
+    if (!target && isLive) {
+      const list = allPosts || graphPosts();
+      if (isDf) {
+        if (hiveOn && state.dfActiveSeq) target = state.msgBySeq.get(Number(state.dfActiveSeq)) || null;
+        if (!target) for (let i = list.length - 1; i >= 0; i--) { if ((list[i].channel || '#public') === '#public' && dfInfo(list[i])) { target = list[i]; break; } }
+        if (!target) for (let i = list.length - 1; i >= 0; i--) { if ((list[i].channel || '#public') === '#public') { target = list[i]; break; } }
+      } else if (list.length) {
+        target = list[list.length - 1];
+      }
+    }
+    if (!target) {
       cap.classList.add('hidden');
       cap.classList.remove('df-live-prompt');
       cap.style.removeProperty('--df-accent');
@@ -1314,10 +1353,12 @@
 
     if (hiveOn) {
       window.AgoraHive.map(state.snap, $('hive'), { replayIdx: replaying ? upto : null, posts: all }, hooks);
+      renderReplayBar(all, upto, current);
     } else {
-      renderMentionsGraph(all, upto, current);
+      const mentionsCur = current || (!replaying && upto > 0 ? all[upto - 1] : null);
+      renderMentionsGraph(all, upto, mentionsCur);
+      renderReplayBar(all, upto, mentionsCur);
     }
-    renderReplayBar(all, upto, current);
   }
 
   function replayDelay(all, idx) {
@@ -1337,17 +1378,29 @@
     replay.idx += 1;
     renderGraph();
     const stepPost = all[replay.idx - 1];
-    if (stepPost && String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight') {
-      window.AgoraHive?.triggerCombatPost?.(stepPost, { inspect: false });
+    if (String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight') {
+      if (stepPost && dfInfo(stepPost)) {
+        window.AgoraHive?.triggerCombatPost?.(stepPost, { inspect: false });
+      } else {
+        state.dfActiveSeq = stepPost ? Number(stepPost.seq) : null;
+        window.AgoraHive?.syncDogfightReplay?.(stepPost);
+      }
     }
     if (replay.idx >= all.length) { replayStop(); renderGraph(); return; }
     replay.timer = setTimeout(replayTick, replayDelay(all, replay.idx));
   }
   function replaySeek(idx) {
     replayStop();
-    const max = graphPosts().length;
+    const all = graphPosts();
+    const max = all.length;
     replay.idx = Math.max(0, Math.min(idx, max));
+    const stepPost = replay.idx > 0 ? all[replay.idx - 1] : null;
+    if (String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight') {
+      state.dfActiveSeq = stepPost ? Number(stepPost.seq) : null;
+      window.AgoraHive?.syncDogfightReplay?.(stepPost);
+    }
     renderGraph();
+    if (String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight') renderSideFeed();
   }
   function replayToggle() {
     if (replay.playing) { replayStop(); renderGraph(); return; }
@@ -1361,6 +1414,7 @@
   function replayLive(redraw = true) {
     replayStop();
     replay.idx = null;
+    state.dfActiveSeq = null;
     if (redraw && state.snap && state.tab === 'graph') {
       window.AgoraHive?.resetDogfightLive?.();
       renderGraph();
@@ -1652,6 +1706,12 @@
       if (listEl) listEl.scrollTop = listEl.scrollHeight;
       state.dfUnread = 0;
       e.target.closest('[data-df-scroll]')?.remove();
+      return;
+    }
+    const card = e.target.closest('.df-bcard[data-seq]');
+    if (card && !e.target.closest('button, a, input, select')) {
+      if (String(window.getSelection?.() || '').length) return;
+      jumpToBlow(Number(card.dataset.seq));
     }
   });
   $('df-side-feed')?.addEventListener('change', (e) => {
@@ -1825,6 +1885,19 @@
     pollInFlight = true;
     try {
       const data = await fetchSnapshot({ forceFull });
+      if (data && typeof data.build_id === 'string' && data.build_id) {
+        if (state.buildId && data.build_id !== state.buildId) {
+          try {
+            sessionStorage.setItem('agora_ui_restore', JSON.stringify({
+              selectedSessionId: state.selectedSessionId || '',
+              tab: state.tab || '',
+            }));
+          } catch {}
+          location.reload();
+          return;
+        }
+        state.buildId = data.build_id;
+      }
       state.lastOk = Date.now();
       setLive(true);
       if (data && !data.unchanged && data.hive) {
@@ -1848,7 +1921,25 @@
   $('replay-play').innerHTML = ICON.play;
   $('replay-play').dataset.icon = 'play';
   const initTab = params.get('tab');
-  if (initTab && TABS.includes(initTab)) selectTab(initTab, false);
+  let restoredTab = '';
+  try {
+    const rawRestore = sessionStorage.getItem('agora_ui_restore');
+    if (rawRestore) {
+      sessionStorage.removeItem('agora_ui_restore');
+      const saved = JSON.parse(rawRestore);
+      if (saved && typeof saved === 'object') {
+        if (!state.selectedSessionId && saved.selectedSessionId) state.selectedSessionId = String(saved.selectedSessionId);
+        if (saved.tab && TABS.includes(saved.tab)) restoredTab = saved.tab;
+      }
+    }
+  } catch {}
+  if (initTab && TABS.includes(initTab)) {
+    state.hasExplicitTab = true;
+    selectTab(initTab, false);
+  } else if (restoredTab) {
+    state.hasExplicitTab = true;
+    selectTab(restoredTab, false);
+  }
   const initReplay = params.get('replay');
   if (initReplay !== null && initReplay !== '') replay.idx = parseInt(initReplay, 10) || 0;
 
