@@ -86,9 +86,40 @@ class TestUiAndSidecar(unittest.TestCase):
         self.assertNotIn("fonts.gstatic.com", html.lower())
         self.assertIn("<style>", html)
         self.assertIn("<script>", html)
-        # Sanity cap: compact zero-dependency Swarm-parity bundle (well under 512 KB).
-        self.assertLess(len(html.encode("utf-8")), 512 * 1024)
-        self.assertGreater(len(html.encode("utf-8")), 10 * 1024)
+        # Sanity cap: compact zero-dependency Swarm-parity bundle (< 512 KB total, <= 403 KB target).
+        html_bytes = len(html.encode("utf-8"))
+        self.assertLess(html_bytes, 512 * 1024)
+        self.assertLessEqual(html_bytes, 403 * 1024, f"APP_HTML_BYTES exceeded target budget: {html_bytes}")
+        self.assertGreater(html_bytes, 10 * 1024)
+
+    def test_agora_open_has_no_duplicate_ui_entrypoints(self):
+        svc = AgoraService(self.tmp.name)
+        tools = {t["name"]: t for t in svc.tool_definitions()}
+        meta = tools["agora_open"].get("_meta") or {}
+        self.assertEqual(meta.get("ui", {}).get("resourceUri"), "ui://agora/app.html")
+        self.assertNotIn("com.google.antigravity/ui", meta, "agora_open must not duplicate sidecar aux_pane/global entrypoints")
+
+    def test_main_mjs_uses_sidecar_sdk_and_app_run(self):
+        main_src = (SIDECAR_DIR / "main.mjs").read_text(encoding="utf-8")
+        self.assertIn("from 'sidecar_sdk'", main_src)
+        self.assertNotIn("@antigravity/sidecar", main_src)
+        self.assertIn("app.run();", main_src)
+        self.assertNotIn("app.start();", main_src)
+
+    def test_dogfight_skill_replaced_nway_and_zero_personal_leaks(self):
+        self.assertTrue((ROOT / "skills" / "agora-dogfight" / "SKILL.md").is_file())
+        self.assertFalse((ROOT / "skills" / "agora-nway").exists())
+        forbidden = ("skywolf46", "miniconda3", "OPENCODEX_ASTRA_", "TWA_")
+        hits = []
+        for sub in ("plugin.json", "mcp_config.json", "hooks.json", "README.md", "rules", "skills", "agents", "hooks", "server", "sidecars"):
+            target = ROOT / sub
+            files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file() and p.suffix.lower() not in (".pyc", ".png")]
+            for fp in files:
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+                for tok in forbidden:
+                    if tok in txt:
+                        hits.append(f"{fp.relative_to(ROOT)}:{tok}")
+        self.assertEqual(hits, [], f"Personal env leaks found: {hits}")
 
     def test_node_check_all_sidecar_js_and_mjs(self):
         js_files = sorted(

@@ -50,6 +50,25 @@ ROLE_OVERLAYS: dict[str, str] = {
     ),
 }
 
+DOGFIGHT_ROLE_OVERLAYS: dict[str, str] = {
+    "vanguard": (
+        "Dogfight Role: Vanguard (Striker). Open the assault early, drag opposing factions into concrete contradictions, "
+        "and pin their weakest premise on #public with combat={action:'attack', target_cluster_id|target_agent_id}."
+    ),
+    "defender": (
+        "Dogfight Role: Defender (Anchor). Shield your faction's core thesis under fire, dismantle incoming attacks "
+        "directly with concrete evidence, and strike back with combat={action:'defense'|'counter', reply_to_seq}."
+    ),
+    "breaker": (
+        "Dogfight Role: Breaker (Flank Hunter). Hunt edge cases, hidden assumptions, and inconsistent trade-offs in "
+        "rival arguments. Rip weak reasoning apart relentlessly — no false politeness or hand-waving."
+    ),
+    "strategist": (
+        "Dogfight Role: Strategist (Closer). Track which arguments still stand across factions, exploit cross-faction "
+        "splits, and put concrete proposals on #public (combat={action:'proposal'}) only when ready to force convergence."
+    ),
+}
+
 
 def compile_agent_prompt(
     conn: sqlite3.Connection,
@@ -86,6 +105,7 @@ def compile_agent_prompt(
     )
 
     # L1: Topology-specific base prompt (explicitly diverges for Solo vs Team vs Cluster)
+    is_dogfight = str(session["preset"] or "").strip().lower() == "dogfight"
     l1_parts: list[str] = []
     topology_kind = "solo"
 
@@ -110,7 +130,20 @@ def compile_agent_prompt(
             )
             vsum = compute_cluster_verification_summary(conn, str(session["session_id"]), str(cluster["cluster_id"]))
             adv_block = ""
-            if int(session["allow_adversarial"]):
+            if is_dogfight:
+                adv_block = (
+                    "\n## [DOGFIGHT L1: Unmediated Brawl Doctrine]\n"
+                    "- Fight to genuine conclusion. There is NO neutral arbiter, NO referee, NO scorecard, and NO Integrity HP.\n"
+                    "- Attack opposing arguments, evidence, and trade-offs directly and bluntly on #public with structured "
+                    "combat metadata: combat={action:'attack'|'defense'|'counter'|'proposal', target_agent_id?, target_cluster_id?, reply_to_seq?}.\n"
+                    "- Zero diplomatic filler, zero fake 'both sides have merits' balance, zero empty politeness padding. "
+                    "Tear apart weak logic aggressively — hit reasoning and evidence, NEVER personal identity.\n"
+                    "- Concede minor sub-points honestly to stay sharp without folding. Call agora_dogfight_concede "
+                    "(server posts '[굴복]') ONLY when your core thesis genuinely collapses.\n"
+                    "- Call agora_dogfight_agree ONLY to explicitly accept a concrete public proposal; unanimous active-fighter "
+                    "agreement ends the brawl in CONVERGENCE. Never request or wait for an arbiter."
+                )
+            elif int(session["allow_adversarial"]):
                 mode = str(session["elimination_mode"])
                 mode_rule = {
                     "manual_approval": "Confirmed critical findings queue the cluster as pending_disposition awaiting explicit user approval.",
@@ -134,9 +167,13 @@ def compile_agent_prompt(
             l1_parts.append(
                 "## [L1: Cluster Base Doctrine]\n"
                 f"Cluster: {cluster['name']} (@cluster:{cluster['cluster_id']}) | Lead: {cluster['lead_agent_id'] or 'unassigned'}\n"
-                f"Posture: {cluster['posture_mode']} | Dispatch: {cluster['dispatch_policy']} | "
-                f"Verification: {vsum['verification_status']} (findings={vsum['open_findings']}, gates={vsum['passed_gates']}/{vsum['total_gates']})\n"
-                f"Workspace: {cluster['workspace_policy']} ({cluster['workspace_path'] or 'shared'})\n"
+                f"Posture: {cluster['posture_mode']} | Dispatch: {cluster['dispatch_policy']}"
+                + (
+                    ""
+                    if is_dogfight
+                    else f" | Verification: {vsum['verification_status']} (findings={vsum['open_findings']}, gates={vsum['passed_gates']}/{vsum['total_gates']})"
+                )
+                + f"\nWorkspace: {cluster['workspace_policy']} ({cluster['workspace_path'] or 'shared'})\n"
                 f"Token Budget: {cluster['tokens_used']}/{cluster['token_budget'] or 'unlimited'}\n"
                 f"Mission: {cluster['mission'] or session['goal']}\n"
                 f"External Relations: {rel_text}\n"
@@ -184,7 +221,14 @@ def compile_agent_prompt(
 
     # L2: Role overlay (contract-based in expert_system preset)
     role = str(agent["role"] or "worker").lower()
-    if str(session["preset"] or "").lower() == "expert_system":
+    if is_dogfight and role != "coordinator":
+        df_body = DOGFIGHT_ROLE_OVERLAYS.get(
+            role,
+            f"Dogfight Role: {agent['role']}. Press opposing weaknesses hard on #public, defend your faction's thesis, "
+            "and use agora_dogfight_concede only when your core position genuinely collapses.",
+        )
+        l2 = f"## [L2: Dogfight Combat Role ({role})]\n{df_body}"
+    elif str(session["preset"] or "").lower() == "expert_system":
         is_pc = False
         try:
             ra = conn.execute(

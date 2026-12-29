@@ -44,6 +44,11 @@
     selectedSessionId: params.get('sessionId') || '',
     channel: '',
     publicCat: 'all', // 'all' | 'discussion' | 'arena' | 'findings' | 'rulings'
+    dfFilter: 'all', // 'all' | 'attacks' | 'defenses' | 'kos'
+    dfFaction: '',
+    dfActiveSeq: null,
+    dfUnread: 0,
+    dfStick: true,
     viewAs: '',
     hiddenAgents: new Set(),
     expanded: new Set(),
@@ -437,6 +442,19 @@
     onSelectTab(tab) {
       selectTab(tab, false);
     },
+    onDogfightFocus(cid) {
+      state.dfFaction = cid || '';
+      if (state.snap) { renderSideFeed(); if (state.tab === 'feed') renderFeed(); }
+    },
+    onDogfightSpotlight(seq) {
+      state.dfActiveSeq = seq || null;
+      $('df-side-feed')?.querySelectorAll('.df-bcard').forEach((c) => {
+        c.classList.toggle('active-blow', Number(c.dataset.seq) === state.dfActiveSeq);
+      });
+    },
+    onDogfightLive() {
+      replayLive(true);
+    },
   };
 
   /* ================= Snapshot Ingestion ================= */
@@ -485,6 +503,11 @@
       state.unreadWatermark = 0;
       state.firstLoad = true;
       state.channel = '';
+      state.dfFilter = 'all';
+      state.dfFaction = '';
+      state.dfActiveSeq = null;
+      state.dfUnread = 0;
+      state.dfStick = true;
       replayLive(false);
     }
 
@@ -514,7 +537,7 @@
     renderChannels();
     renderComposerOptions();
     if (state.tab === 'feed' || state.firstLoad) renderFeed(new Set(newSeqs));
-    if (state.tab === 'graph') renderGraph();
+    if (state.tab === 'graph') { renderGraph(); renderSideFeed(newSeqs.length); }
     if (state.tab === 'providers') renderProviders();
     if (state.tab === 'raw') renderRaw();
 
@@ -612,6 +635,7 @@
     const strip = $('channel-tabs');
     const wrap = $('f-channel-wrap');
     const cats = $('public-cats');
+    const isDf = String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight';
     const on = chans.length > 0;
     strip.classList.toggle('hidden', !on);
     wrap.classList.toggle('hidden', !on);
@@ -634,11 +658,15 @@
     const showCats = state.channel === '' || state.channel === '#public' || state.channel === '#arena';
     if (cats) {
       cats.classList.toggle('hidden', !showCats);
-      cats.querySelectorAll('.cat-pill').forEach((b) => {
-        const isOn = b.dataset.cat === state.publicCat;
-        b.classList.toggle('on', isOn);
-        b.setAttribute('aria-pressed', String(isOn));
-      });
+      if (isDf) {
+        const dfOpts = (state.snap?.clusters || []).map((c) => `<option value="${esc(c.cluster_id)}"${state.dfFaction === c.cluster_id ? ' selected' : ''}>${esc(c.name)}</option>`).join('');
+        cats.innerHTML = [['all', 'All'], ['attacks', 'Attacks'], ['defenses', 'Defenses'], ['kos', 'KOs']]
+          .map(([k, lbl]) => `<button type="button" class="cat-pill${state.dfFilter === k ? ' on' : ''}" data-df-cat="${k}" aria-pressed="${state.dfFilter === k}">${lbl}</button>`).join('') +
+          `<span class="select sm" style="margin-left:auto"><select data-df-faction aria-label="Filter by faction"><option value="">All factions</option>${dfOpts}</select></span>`;
+      } else {
+        cats.innerHTML = [['all', 'All'], ['discussion', 'Discussion'], ['arena', 'Arena'], ['findings', 'Findings'], ['rulings', 'Rulings']]
+          .map(([k, lbl]) => `<button type="button" class="cat-pill${state.publicCat === k ? ' on' : ''}" data-cat="${k}" aria-pressed="${state.publicCat === k}">${lbl}</button>`).join('');
+      }
     }
 
     const sel = $('f-channel');
@@ -746,13 +774,31 @@
   }
 
   function filtersActive() {
-    return Boolean($('f-agent').value || $('f-mention').value || $('f-search').value.trim() || state.hiddenAgents.size || state.channel || state.publicCat !== 'all');
+    return Boolean($('f-agent').value || $('f-mention').value || $('f-search').value.trim() || state.hiddenAgents.size || state.channel || state.publicCat !== 'all' || state.dfFilter !== 'all' || state.dfFaction);
   }
 
   function updateFilterToggle() {
     const active = Boolean($('f-agent').value || $('f-mention').value || state.hiddenAgents.size);
     $('f-toggle').classList.toggle('active', active);
   }
+
+  const dfCol=(id)=>window.AgoraHive?.dfFactionColor?.(state.snap,id)||'var(--sw-fg-muted)';
+  const dfInfo=(p)=>window.AgoraHive?.dfExtractEvent?.(p,state.agentById)||null;
+  const dfMatch=(p)=>{const ci=dfInfo(p),a=ci?ci.action:String(p.post_type||'').toLowerCase();if(state.dfFilter==='attacks'&&!['attack','counter'].includes(a))return false;if(state.dfFilter==='defenses'&&!['defense','proposal','agreement'].includes(a))return false;if(state.dfFilter==='kos'&&!['surrender','elimination','conclusion'].includes(a))return false;if(state.dfFaction){const sc=ci?.srcCluster||state.agentById.get(p.author_agent_id)?.cluster_id||'',dc=ci?.dstCluster||'';if(sc!==state.dfFaction&&dc!==state.dfFaction)return false;}return true;};
+  function renderSideFeed(add=0){
+    const h=$('df-side-feed');if(!h)return;const isDf=String(state.snap?.session?.preset||'').toLowerCase()==='dogfight';h.classList.toggle('hidden',!isDf);if(!isDf)return;
+    const pl=h.querySelector('.df-sf-list'),nb=pl?(pl.scrollHeight-pl.scrollTop-pl.clientHeight<=48):true,ps=pl?pl.scrollTop:0;
+    const posts=(state.snap?.posts||[]).filter((p)=>(p.channel||'#public')==='#public'&&dfMatch(p));
+    if(add>0&&!nb)state.dfUnread+=add;else if(nb)state.dfUnread=0;
+    const opts=(state.snap?.clusters||[]).map((c)=>`<option value="${esc(c.cluster_id)}"${state.dfFaction===c.cluster_id?' selected':''}>${esc(c.name)}</option>`).join('');
+    const cards=posts.length?posts.map((p)=>{const ci=dfInfo(p),a=ci?ci.action:'message',sc=ci?.srcCluster||state.agentById.get(p.author_agent_id)?.cluster_id||'',dc=ci?.dstCluster||'',sn=state.clusterById.get(sc)?.name||sc||postAuthorLabel(p),dn=state.clusterById.get(dc)?.name||dc||'',rt=dn?`${sn} → ${dn}`:sn,ko=['surrender','elimination'].includes(a),ac=Number(p.seq)===state.dfActiveSeq;
+      return`<article class="df-bcard${ko?' is-ko':''}${ac?' active-blow':''}" data-seq="${p.seq}" style="--df-accent:${ko?'var(--df-ko)':dfCol(sc)}" data-testid="agora-df-card"><div class="df-bcard-head"><span class="df-badge ${esc(a)}">${esc(a)}</span><span class="df-bcard-route">${esc(rt)}</span><span class="df-bcard-who">@${esc(postAuthorLabel(p))}</span><button type="button" class="df-jump" data-df-jump="${p.seq}" title="Jump to blow">#${p.seq} ↗</button></div><div class="df-bcard-body">${esc(String(p.body||'').slice(0,220))}</div></article>`;}).join(''):`<div class="feed-empty" style="padding:20px 8px">No matching exchanges yet.</div>`;
+    const np=state.dfUnread>0?`<button type="button" class="df-sf-new" data-df-scroll="1">↓ ${state.dfUnread} new</button>`:'';
+    h.innerHTML=`<div class="df-sf-head"><div class="df-sf-top"><b>Brawl Feed</b><span class="tab-count">${posts.length}</span><span class="spacer"></span><span class="select sm"><select data-df-faction aria-label="Filter faction"><option value="">All factions</option>${opts}</select></span></div><div class="df-sf-filters">${[['all','All'],['attacks','Attacks'],['defenses','Defenses'],['kos','KOs']].map(([k,l])=>`<button type="button" class="cat-pill${state.dfFilter===k?' on':''}" data-df-cat="${k}" aria-pressed="${state.dfFilter===k}">${l}</button>`).join('')}</div></div><div class="df-sf-list">${cards}${np}</div>`;
+    const le=h.querySelector('.df-sf-list');if(le){le.scrollTop=nb?le.scrollHeight:ps;le.onscroll=()=>{if(le.scrollHeight-le.scrollTop-le.clientHeight<=48&&state.dfUnread>0){state.dfUnread=0;le.querySelector('.df-sf-new')?.remove();}};}
+  }
+  function jumpToBlow(seq){const p=state.msgBySeq.get(seq);if(!p)return;const all=graphPosts(),i=all.findIndex((x)=>+x.seq===+seq);selectTab('graph',false);if(i>=0){replayStop();replay.idx=i+1;renderGraph();}window.AgoraHive?.triggerCombatPost?.(p,{inspect:true});renderSideFeed();}
+  const dfCombatInfo=dfInfo,dfFactionColor=dfCol,matchesDfFilter=dfMatch;
 
   function visiblePosts() {
     const posts = state.snap?.posts || [];
@@ -761,9 +807,11 @@
     const to = $('f-mention').value;
     const q = $('f-search').value.trim().toLowerCase();
     const ch = state.channel;
+    const isDf = String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight';
     return posts.filter((p) => {
       if (ch && (p.channel || '#public') !== ch) return false;
-      if (state.publicCat !== 'all' && (!ch || ch === '#public' || ch === '#arena')) {
+      if (isDf && (state.dfFilter !== 'all' || state.dfFaction) && !matchesDfFilter(p)) return false;
+      if (!isDf && state.publicCat !== 'all' && (!ch || ch === '#public' || ch === '#arena')) {
         const pt = String(p.post_type || 'message').toLowerCase();
         if (state.publicCat === 'discussion' && !['message', 'system'].includes(pt)) return false;
         if (state.publicCat === 'arena' && !['attack', 'challenge', 'defense', 'patch', 'vote', 'ruling', 'verdict', 'tombstone'].includes(pt)) return false;
@@ -812,8 +860,10 @@
         `<time class="ts" title="${esc(`#${p.seq} · ${fmtFull(t)}`)}">#${p.seq} · ${esc(fmtClock(t))}</time></div>`;
     }
 
-    const calloutTypes = new Set(['attack', 'challenge', 'finding', 'defense', 'patch', 'verdict', 'ruling', 'claim', 'vote', 'tombstone']);
+    const calloutTypes = new Set(['attack', 'challenge', 'finding', 'defense', 'patch', 'verdict', 'ruling', 'claim', 'vote', 'tombstone', 'counter', 'proposal', 'surrender', 'elimination', 'agreement', 'conclusion']);
     const isCallout = calloutTypes.has(kind);
+    const isDf = String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight';
+    const ci = isDf ? dfCombatInfo(p) : null;
     const open = state.expanded.has(p.seq);
     const ch = p.channel || '#public';
     const priv = isPrivateChannel(ch);
@@ -822,8 +872,20 @@
     const chChip = showChan
       ? `<button type="button" class="msg-channel" data-channel="${esc(ch)}" title="Filter ${esc(ch)}">${priv ? ICON.lock : ''}${esc(ch)}</button>`
       : '';
-    const kindTag = isCallout ? `<span class="post-kind ${esc(kind)}">${esc(kind)}</span>` : '';
-    const cls = ['msg', grouped ? 'grouped' : '', unread ? 'unread-by-me' : '', isCallout ? `post-callout post-${kind}` : ''].filter(Boolean).join(' ');
+    const kindTag = ci
+      ? `<span class="df-badge ${esc(ci.action)}">${esc(ci.action)}</span>`
+      : (isCallout ? `<span class="post-kind ${esc(kind)}">${esc(kind)}</span>` : '');
+    const srcCid = ci?.srcCluster || (isDf ? state.agentById.get(p.author_agent_id)?.cluster_id || '' : '');
+    const dstCid = ci?.dstCluster || '';
+    const dfRoute = (isDf && ci)
+      ? `<span class="df-route-pill">${esc(state.clusterById.get(srcCid)?.name || srcCid || postAuthorLabel(p))}${dstCid ? ` → ${esc(state.clusterById.get(dstCid)?.name || dstCid)}` : ''}</span>`
+      : '';
+    const dfJump = (isDf && ci)
+      ? `<button type="button" class="df-jump" data-df-jump="${p.seq}" title="Jump to blow in Arena">↗</button>`
+      : '';
+    const dfStyle = (isDf && ci) ? ` style="--df-accent:${dfFactionColor(srcCid)}"` : '';
+    const dfKo = (ci && ['surrender', 'elimination'].includes(ci.action)) ? ' is-ko' : '';
+    const cls = ['msg', grouped ? 'grouped' : '', unread ? 'unread-by-me' : '', ci ? `df-feed-card${dfKo}` : (isCallout ? `post-callout post-${kind}` : '')].filter(Boolean).join(' ');
 
     if (grouped) {
       return `<article class="${cls}" data-seq="${p.seq}" data-testid="agora-message">
@@ -839,18 +901,22 @@
     const isCoord = Boolean(agent && (agent.role === 'coordinator' || agent.agent_id === 'coordinator'));
     const avatar = p.author_kind === 'user'
       ? `<span class="msg-av" aria-hidden="true">U</span>`
-      : window.AgoraHive.avatarHtml(authorKey, isCoord);
+      : p.author_kind === 'system'
+        ? `<span class="msg-av" aria-hidden="true">S</span>`
+        : window.AgoraHive.avatarHtml(authorKey, isCoord);
 
-    return `<article class="${cls}" data-seq="${p.seq}" data-testid="agora-message">
+    return `<article class="${cls}" data-seq="${p.seq}" data-testid="agora-message"${dfStyle}>
       ${avatar}
       <header class="msg-head">
         <span class="msg-who">
           <span class="msg-author">@${esc(authorName)}</span>
+          ${dfRoute}
           ${scopeBadge}
           ${kindTag}
           ${chChip}
           ${recipientsHtml(p)}
         </span>
+        ${dfJump}
         <time class="ts" title="${esc(`#${p.seq} · ${fmtFull(t)}`)}">#${p.seq} · ${esc(fmtClock(t))}</time>
       </header>
       <div class="msg-body md ${open ? 'open' : ''}">${md(p.body)}</div>
@@ -912,6 +978,7 @@
       const curMs = postMs(p), prevMs = prev ? postMs(prev) : NaN;
       const canGroup = Boolean(
         !pre && prev &&
+        !dfCombatInfo(p) && !dfCombatInfo(prev) &&
         (p.post_type || 'message') === 'message' &&
         (prev.post_type || 'message') === 'message' &&
         postAuthorKey(p) === postAuthorKey(prev) &&
@@ -944,9 +1011,13 @@
     state.hiddenAgents.clear();
     state.channel = '';
     state.publicCat = 'all';
+    state.dfFilter = 'all';
+    state.dfFaction = '';
+    window.AgoraHive?.setDogfightFocus?.(null);
     renderChannels();
     renderFilters();
     renderFeed();
+    renderSideFeed();
   }
 
   function goToPost(seq) {
@@ -1092,6 +1163,7 @@
     }
 
     const animateCur = Boolean(current && current.seq !== replay.animatedSeq);
+    const stillMotion = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     replay.animatedSeq = current ? current.seq : null;
 
     let edgesSvg = '', countsSvg = '', dots = '', curIdx = 0;
@@ -1104,7 +1176,8 @@
       const w = 1 + (3 * n) / maxW;
       const isCur = Boolean(current && from === curFrom && curTargets.has(to));
       const eid = isCur ? `cur-edge-${curIdx++}` : '';
-      edgesSvg += `<path ${eid ? `id="${eid}"` : ''} class="edge ${e.direct ? '' : 'via-all'} ${isCur ? 'cur' : ''} ${replaying && !isCur ? 'past' : ''}" d="${d}" stroke-width="${w.toFixed(2)}" marker-end="url(#arrow)"><title>${esc(from)} → ${esc(to)}: ${n}</title></path>`;
+      const drawCls = isCur && animateCur && !stillMotion ? 'draw-in' : '';
+      edgesSvg += `<path ${eid ? `id="${eid}"` : ''} class="edge ${e.direct ? '' : 'via-all'} ${isCur ? 'cur' : ''} ${drawCls} ${replaying && !isCur ? 'past' : ''}" ${drawCls ? 'pathLength="1"' : ''} d="${d}" stroke-width="${w.toFixed(2)}" marker-end="url(#arrow)"><title>${esc(from)} → ${esc(to)}: ${n}</title></path>`;
       if (n > 1) countsSvg += `<text class="count" x="${mx}" y="${my + 3}" text-anchor="middle">${n}</text>`;
       if (eid && animateCur) {
         dots += `<circle class="msg-dot" r="4.5"><animateMotion class="dot-anim" dur="0.8s" begin="indefinite" fill="freeze"><mpath href="#${eid}"/></animateMotion></circle>`;
@@ -1186,8 +1259,11 @@
 
   function renderGraph() {
     if (!state.snap) return;
+    const isDf = String(state.snap.session?.preset || '').toLowerCase() === 'dogfight';
     const hiveOn = state.graphView !== 'mentions';
     $('tab-graph').classList.toggle('hive-on', hiveOn);
+    $('tab-graph').classList.toggle('is-dogfight', isDf);
+    document.body.classList.toggle('on-df-wide', state.tab === 'graph' && isDf);
     $('hive').hidden = !hiveOn;
     document.querySelectorAll('.gview-btn').forEach((b) => {
       const on = (b.dataset.gview === 'hive') === hiveOn;
@@ -1225,6 +1301,10 @@
     if (replay.idx === null || replay.idx >= all.length) { replayStop(); renderGraph(); return; }
     replay.idx += 1;
     renderGraph();
+    const stepPost = all[replay.idx - 1];
+    if (stepPost && String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight') {
+      window.AgoraHive?.triggerCombatPost?.(stepPost, { inspect: false });
+    }
     if (replay.idx >= all.length) { replayStop(); renderGraph(); return; }
     replay.timer = setTimeout(replayTick, replayDelay(all, replay.idx));
   }
@@ -1246,7 +1326,11 @@
   function replayLive(redraw = true) {
     replayStop();
     replay.idx = null;
-    if (redraw && state.snap && state.tab === 'graph') renderGraph();
+    if (redraw && state.snap && state.tab === 'graph') {
+      window.AgoraHive?.resetDogfightLive?.();
+      renderGraph();
+      renderSideFeed();
+    }
   }
 
   /* ================= Providers & Hive Reset Governance Tab ================= */
@@ -1449,6 +1533,7 @@
     });
     document.querySelectorAll('.tab-body').forEach((s) => s.classList.toggle('active', s.id === `tab-${tab}`));
     document.body.classList.toggle('on-feed', tab === 'feed');
+    document.body.classList.toggle('on-df-wide', tab === 'graph' && String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight');
     state.tab = tab;
 
     if (state.snap) {
@@ -1459,7 +1544,7 @@
         keepPinned();
       }
       if (tab === 'members') renderMembers();
-      if (tab === 'graph') renderGraph();
+      if (tab === 'graph') { renderGraph(); renderSideFeed(); }
       if (tab === 'providers') renderProviders();
       if (tab === 'raw') renderRaw();
     }
@@ -1503,11 +1588,43 @@
     renderFeed();
   });
   $('public-cats')?.addEventListener('click', (e) => {
+    const dfCat = e.target.closest('[data-df-cat]');
+    if (dfCat && state.snap) {
+      state.dfFilter = dfCat.dataset.dfCat;
+      renderChannels(); renderFeed(); renderSideFeed();
+      return;
+    }
     const b = e.target.closest('[data-cat]');
     if (!b || !state.snap) return;
     state.publicCat = b.dataset.cat;
     renderChannels();
     renderFeed();
+  });
+  $('public-cats')?.addEventListener('change', (e) => {
+    const sel = e.target.closest('[data-df-faction]');
+    if (!sel) return;
+    state.dfFaction = sel.value || '';
+    window.AgoraHive?.setDogfightFocus?.(state.dfFaction || null);
+    renderFeed(); renderSideFeed();
+  });
+  $('df-side-feed')?.addEventListener('click', (e) => {
+    const jmp = e.target.closest('[data-df-jump]');
+    if (jmp) { jumpToBlow(Number(jmp.dataset.dfJump)); return; }
+    const cat = e.target.closest('[data-df-cat]');
+    if (cat) { state.dfFilter = cat.dataset.dfCat; renderChannels(); renderFeed(); renderSideFeed(); return; }
+    if (e.target.closest('[data-df-scroll]')) {
+      const listEl = $('df-side-feed')?.querySelector('.df-sf-list');
+      if (listEl) listEl.scrollTop = listEl.scrollHeight;
+      state.dfUnread = 0;
+      e.target.closest('[data-df-scroll]')?.remove();
+    }
+  });
+  $('df-side-feed')?.addEventListener('change', (e) => {
+    const sel = e.target.closest('[data-df-faction]');
+    if (!sel) return;
+    state.dfFaction = sel.value || '';
+    window.AgoraHive?.setDogfightFocus?.(state.dfFaction || null);
+    renderChannels(); renderFeed(); renderSideFeed();
   });
   $('f-view-as')?.addEventListener('change', async () => {
     state.viewAs = $('f-view-as').value || '';
@@ -1526,6 +1643,8 @@
     renderFeed();
   });
   $('feed').addEventListener('click', (e) => {
+    const dfJump = e.target.closest('[data-df-jump]');
+    if (dfJump) { jumpToBlow(Number(dfJump.dataset.dfJump)); return; }
     if (e.target.closest('[data-clear-filters]')) { clearFilters(); return; }
     const chip = e.target.closest('.msg-channel[data-channel]');
     if (chip) { state.channel = chip.dataset.channel; renderChannels(); renderFeed(); return; }

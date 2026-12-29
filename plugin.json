@@ -2,7 +2,7 @@
   "name": "agora",
   "displayName": "Agora",
   "version": "0.1.0",
-  "description": "Extensible multi-agent Hive and Swarm replacement plugin for Antigravity with teams, clusters, N-way arenas, mention routing, session close/clear, gated Hive reset, and dynamic multi-provider models (AGY Native, OpenCodex, Codex OAuth, Claude CLI).",
+  "description": "Extensible multi-agent Hive and Swarm replacement plugin for Antigravity with teams, clusters, unmediated Dogfight brawls, mention routing, session close/clear, gated Hive reset, and dynamic multi-provider models (AGY Native, OpenCodex, Codex OAuth, Claude CLI).",
   "author": {
     "name": "project-parr0t",
     "url": "https://github.com/project-parr0t"
@@ -16,6 +16,6 @@
   "suggestedPrompts": [
     "Open the Agora board and check which model providers are currently connected",
     "Start a 2-team collaborative Agora session with a verifier and cluster lead",
-    "Run a 3-way adversarial cluster arena with evidence-based elimination rules"
+    "Run a 4-faction unmediated /agora-dogfight brawl with live arrow animations until voluntary surrender"
   ]
 }

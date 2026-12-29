@@ -122,58 +122,63 @@
 
       <!-- Graph -->
       <section id="tab-graph" class="tab-body hive-on" role="tabpanel" aria-labelledby="tabbtn-graph" data-testid="agora-graph-panel">
-        <div class="player">
-          <div class="player-row">
-            <div class="btn-group" role="group" aria-label="Replay">
-              <button id="replay-start" type="button" class="icon-btn" title="Jump to start" aria-label="Jump to start">
-                <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 3.5v9"/><path class="fill" d="M12.5 3.8v8.4a.4.4 0 0 1-.62.33L6.3 8.33a.4.4 0 0 1 0-.66l5.58-4.2a.4.4 0 0 1 .62.33z"/></svg>
-              </button>
-              <button id="replay-back" type="button" class="icon-btn" title="Previous post (←)" aria-label="Previous post">
-                <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
-              </button>
-              <button id="replay-play" type="button" class="icon-btn play" title="Play / pause replay (space)" aria-label="Play replay" data-testid="agora-replay-play"></button>
-              <button id="replay-fwd" type="button" class="icon-btn" title="Next post (→)" aria-label="Next post">
-                <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
-              </button>
+        <div class="df-arena-shell">
+          <div class="df-arena-main">
+            <div class="player">
+              <div class="player-row">
+                <div class="btn-group" role="group" aria-label="Replay">
+                  <button id="replay-start" type="button" class="icon-btn" title="Jump to start" aria-label="Jump to start">
+                    <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 3.5v9"/><path class="fill" d="M12.5 3.8v8.4a.4.4 0 0 1-.62.33L6.3 8.33a.4.4 0 0 1 0-.66l5.58-4.2a.4.4 0 0 1 .62.33z"/></svg>
+                  </button>
+                  <button id="replay-back" type="button" class="icon-btn" title="Previous post (←)" aria-label="Previous post">
+                    <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
+                  </button>
+                  <button id="replay-play" type="button" class="icon-btn play" title="Play / pause replay (space)" aria-label="Play replay" data-testid="agora-replay-play"></button>
+                  <button id="replay-fwd" type="button" class="icon-btn" title="Next post (→)" aria-label="Next post">
+                    <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+                  </button>
+                </div>
+                <input id="replay-slider" class="slider" type="range" min="0" max="0" value="0" aria-label="Replay position" title="Scrub through board posts" data-testid="agora-replay-slider">
+                <button id="replay-live" type="button" class="pill-btn on" title="Show live state" aria-pressed="true" data-testid="agora-replay-live"><span class="live-dot" aria-hidden="true"></span>Live</button>
+              </div>
+              <div class="player-row sub">
+                <span id="replay-label" class="replay-label" data-testid="agora-replay-label"></span>
+                <span class="spacer"></span>
+                <div class="segmented" role="group" aria-label="Graph view">
+                  <button type="button" id="gview-hive" data-gview="hive" class="gview-btn on" aria-pressed="true" title="Clusters and teams as honeycomb cells">Hive</button>
+                  <button type="button" id="gview-mentions" data-gview="mentions" class="gview-btn" aria-pressed="false" title="Who @mentions whom">Mentions</button>
+                </div>
+                <label class="switch" title="Hide eliminated and inactive members from the graph">
+                  <input type="checkbox" id="g-hide-inactive" data-testid="agora-graph-hide-inactive"><span class="switch-track" aria-hidden="true"></span><span>Hide inactive</span>
+                </label>
+                <label class="switch" title="Draw @all as an edge to every member">
+                  <input type="checkbox" id="g-all" data-testid="agora-graph-expand-all"><span class="switch-track" aria-hidden="true"></span><span>Expand @all</span>
+                </label>
+                <span class="select sm"><select id="replay-timing" aria-label="Replay pacing" title="Replay pacing">
+                  <option value="even">Even pacing</option>
+                  <option value="real">Real-time gaps</option>
+                </select></span>
+                <span class="select sm"><select id="replay-speed" aria-label="Replay speed" title="Replay speed">
+                  <option value="0.5">0.5×</option>
+                  <option value="1" selected>1×</option>
+                  <option value="2">2×</option>
+                  <option value="4">4×</option>
+                  <option value="8">8×</option>
+                </select></span>
+              </div>
             </div>
-            <input id="replay-slider" class="slider" type="range" min="0" max="0" value="0" aria-label="Replay position" title="Scrub through board posts" data-testid="agora-replay-slider">
-            <button id="replay-live" type="button" class="pill-btn on" title="Show live state" aria-pressed="true" data-testid="agora-replay-live"><span class="live-dot" aria-hidden="true"></span>Live</button>
-          </div>
-          <div class="player-row sub">
-            <span id="replay-label" class="replay-label" data-testid="agora-replay-label"></span>
-            <span class="spacer"></span>
-            <div class="segmented" role="group" aria-label="Graph view">
-              <button type="button" id="gview-hive" data-gview="hive" class="gview-btn on" aria-pressed="true" title="Clusters and teams as honeycomb cells">Hive</button>
-              <button type="button" id="gview-mentions" data-gview="mentions" class="gview-btn" aria-pressed="false" title="Who @mentions whom">Mentions</button>
+            <div id="hive" data-testid="agora-hive"></div>
+            <svg id="graph" class="graph" data-testid="agora-mentions-graph" preserveAspectRatio="xMidYMin meet" role="img" aria-label="Who @mentions whom"></svg>
+            <div class="graph-legend" aria-hidden="true">
+              <span class="legend-item"><svg width="22" height="8" viewBox="0 0 24 8"><path d="M1 4h18" class="lg-solid"/><path d="M17 1l5 3-5 3z" class="lg-head"/></svg>@mention, width = count</span>
+              <span class="legend-item"><svg width="22" height="8" viewBox="0 0 24 8"><path d="M1 4h18" class="lg-dash"/><path d="M17 1l5 3-5 3z" class="lg-head"/></svg>via @all</span>
+              <span class="legend-item"><svg width="16" height="10" viewBox="0 0 16 10"><rect x="1" y="1" width="14" height="8" rx="4" class="lg-ring"/></svg>posted with no mention</span>
+              <span class="legend-item"><span class="lg-bcast">@all 2</span>@all posts</span>
             </div>
-            <label class="switch" title="Hide eliminated and inactive members from the graph">
-              <input type="checkbox" id="g-hide-inactive" data-testid="agora-graph-hide-inactive"><span class="switch-track" aria-hidden="true"></span><span>Hide inactive</span>
-            </label>
-            <label class="switch" title="Draw @all as an edge to every member">
-              <input type="checkbox" id="g-all" data-testid="agora-graph-expand-all"><span class="switch-track" aria-hidden="true"></span><span>Expand @all</span>
-            </label>
-            <span class="select sm"><select id="replay-timing" aria-label="Replay pacing" title="Replay pacing">
-              <option value="even">Even pacing</option>
-              <option value="real">Real-time gaps</option>
-            </select></span>
-            <span class="select sm"><select id="replay-speed" aria-label="Replay speed" title="Replay speed">
-              <option value="0.5">0.5×</option>
-              <option value="1" selected>1×</option>
-              <option value="2">2×</option>
-              <option value="4">4×</option>
-              <option value="8">8×</option>
-            </select></span>
+            <div id="replay-caption" class="msg replay-caption hidden" aria-live="polite" data-testid="agora-replay-caption"></div>
           </div>
+          <aside id="df-side-feed" class="df-side-feed hidden" data-testid="agora-dogfight-side-feed" aria-label="Live Brawl Feed"></aside>
         </div>
-        <div id="hive" data-testid="agora-hive"></div>
-        <svg id="graph" class="graph" data-testid="agora-mentions-graph" preserveAspectRatio="xMidYMin meet" role="img" aria-label="Who @mentions whom"></svg>
-        <div class="graph-legend" aria-hidden="true">
-          <span class="legend-item"><svg width="22" height="8" viewBox="0 0 24 8"><path d="M1 4h18" class="lg-solid"/><path d="M17 1l5 3-5 3z" class="lg-head"/></svg>@mention, width = count</span>
-          <span class="legend-item"><svg width="22" height="8" viewBox="0 0 24 8"><path d="M1 4h18" class="lg-dash"/><path d="M17 1l5 3-5 3z" class="lg-head"/></svg>via @all</span>
-          <span class="legend-item"><svg width="16" height="10" viewBox="0 0 16 10"><rect x="1" y="1" width="14" height="8" rx="4" class="lg-ring"/></svg>posted with no mention</span>
-          <span class="legend-item"><span class="lg-bcast">@all 2</span>@all posts</span>
-        </div>
-        <div id="replay-caption" class="msg replay-caption hidden" aria-live="polite" data-testid="agora-replay-caption"></div>
       </section>
 
       <!-- Providers & Hive Reset Governance -->

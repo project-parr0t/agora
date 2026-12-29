@@ -6,9 +6,10 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Response, SidecarApp } from '@antigravity/sidecar';
+import { Response, SidecarApp } from 'sidecar_sdk';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BRIDGE_TIMEOUT_MS = 25000;
@@ -52,11 +53,15 @@ function resolvePythonBin() {
 }
 
 function resolveDataDir() {
-  return (
+  const fromEnv =
     (process.env.AGORA_DATA_DIR || '').trim() ||
-    (process.env.PLUGIN_DATA || '').trim() ||
-    ''
-  );
+    (process.env.PLUGIN_DATA || '').trim();
+  if (fromEnv) return fromEnv;
+  const agyRoot = join(homedir(), '.gemini', 'antigravity');
+  if (existsSync(agyRoot)) {
+    return join(agyRoot, 'plugin_data', 'agora');
+  }
+  return '';
 }
 
 class PersistentBridge {
@@ -241,4 +246,4 @@ app.api(
   'POST',
 );
 
-app.start();
+app.run();

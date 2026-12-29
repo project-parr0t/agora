@@ -45,6 +45,7 @@ VALID_ELIMINATION_MODES = (
     "vote_elimination",
     "evidence_disposition",
     "policy_based_archive",
+    "voluntary_surrender",
 )
 VALID_DISPOSITIONS = ("archive", "absorb", "purge_worktree")
 VALID_VERIFICATION_MODES = ("findings_gates", "claims_findings")

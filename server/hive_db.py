@@ -13,7 +13,7 @@ from typing import Any, Iterator
 
 sys.dont_write_bytecode = True
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS hive_meta (
@@ -437,6 +437,45 @@ CREATE TABLE IF NOT EXISTS budget_allocations (
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS dogfight_state (
+    session_id TEXT PRIMARY KEY,
+    roster_sealed INTEGER NOT NULL DEFAULT 0,
+    terminal_status TEXT NOT NULL DEFAULT 'IN_PROGRESS'
+        CHECK (terminal_status IN ('IN_PROGRESS','SURRENDER_VICTORY','CONVERGENCE','STOPPED')),
+    victor_cluster_id TEXT NOT NULL DEFAULT '',
+    proposal_seq INTEGER,
+    conclusion_seq INTEGER,
+    concluded_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS dogfight_fighters (
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    cluster_id TEXT NOT NULL,
+    combat_status TEXT NOT NULL DEFAULT 'active'
+        CHECK (combat_status IN ('active','surrendered')),
+    roster_start_seq INTEGER NOT NULL DEFAULT 0,
+    conceded_seq INTEGER,
+    conceded_reason TEXT NOT NULL DEFAULT '',
+    surrendered_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
+    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS dogfight_agreements (
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    proposal_seq INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
+    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_posts_session_seq ON posts(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_mentions_target_status ON mentions(target_agent_id, status);
 CREATE INDEX IF NOT EXISTS idx_agents_session ON agents(session_id, status);
@@ -449,6 +488,8 @@ CREATE INDEX IF NOT EXISTS idx_task_leases_work_status ON task_leases(work_id, s
 CREATE INDEX IF NOT EXISTS idx_decisions_session_status ON decisions(session_id, status);
 CREATE INDEX IF NOT EXISTS idx_artifacts_session_work ON artifacts(session_id, work_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_session_work ON reviews(session_id, work_id);
+CREATE INDEX IF NOT EXISTS idx_dogfight_fighters_cluster ON dogfight_fighters(session_id, cluster_id, combat_status);
+CREATE INDEX IF NOT EXISTS idx_dogfight_agreements_prop ON dogfight_agreements(session_id, proposal_seq);
 """
 
 DEFAULT_PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
@@ -512,16 +553,62 @@ def json_loads(raw: str | None, default: Any) -> Any:
         return default
 
 
-def get_default_data_dir() -> Path:
-    env_dir = os.environ.get("PLUGIN_DATA", "").strip()
-    if env_dir:
-        base = Path(env_dir)
-    elif os.name == "nt":
+def _os_appdata_data_dir() -> Path:
+    if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "").strip()
-        base = (Path(local_app) if local_app else Path.home() / "AppData" / "Local") / "agora-plugin"
+        return (Path(local_app) if local_app else Path.home() / "AppData" / "Local") / "agora-plugin"
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    return (Path(xdg) if xdg else Path.home() / ".local" / "share") / "agora-plugin"
+
+
+def resolve_default_data_dir_info() -> dict[str, Any]:
+    """Resolve the portable Agora data dir using one shared rule across MCP, sidecar, and hooks.
+
+    Order:
+      1. AGORA_DATA_DIR
+      2. PLUGIN_DATA
+      3. ~/.gemini/antigravity/plugin_data/agora (when ~/.gemini/antigravity exists)
+      4. OS app-data fallback (LOCALAPPDATA/agora-plugin or XDG_DATA_HOME/agora-plugin)
+    """
+    env_agora = os.environ.get("AGORA_DATA_DIR", "").strip()
+    env_plugin = os.environ.get("PLUGIN_DATA", "").strip()
+    agy_root = Path.home() / ".gemini" / "antigravity"
+    legacy_base = _os_appdata_data_dir()
+
+    if env_agora:
+        base = Path(env_agora)
+        source = "env:AGORA_DATA_DIR"
+    elif env_plugin:
+        base = Path(env_plugin)
+        source = "env:PLUGIN_DATA"
+    elif agy_root.is_dir():
+        base = agy_root / "plugin_data" / "agora"
+        source = "agy_plugin_data"
     else:
-        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
-        base = (Path(xdg) if xdg else Path.home() / ".local" / "share") / "agora-plugin"
+        base = legacy_base
+        source = "os_appdata"
+
+    resolved_base = base.resolve()
+    resolved_db = resolved_base / "agora.sqlite3"
+    legacy_db_present = False
+    if source == "agy_plugin_data":
+        try:
+            legacy_db = legacy_base.resolve() / "agora.sqlite3"
+            legacy_db_present = legacy_db != resolved_db and legacy_db.is_file() and legacy_db.stat().st_size > 0
+        except OSError:
+            legacy_db_present = False
+
+    return {
+        "source": source,
+        "data_dir": str(resolved_base),
+        "db_path": str(resolved_db),
+        "legacy_db_present": legacy_db_present,
+    }
+
+
+def get_default_data_dir() -> Path:
+    info = resolve_default_data_dir_info()
+    base = Path(info["data_dir"])
     base.mkdir(parents=True, exist_ok=True)
     return base.resolve()
 

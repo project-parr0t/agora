@@ -653,6 +653,7 @@ def post_message(
             "post_type": post_type,
             "mentions": resolved_mentions,
             "body_preview": body[:160],
+            **({"combat": meta["combat"]} if isinstance(meta.get("combat"), dict) else {}),
         },
     )
     return {
@@ -713,7 +714,7 @@ def compute_wakeup_plan(conn: sqlite3.Connection, session_id: str) -> dict[str, 
                a.provider_id, a.model_id, a.runtime_handle, a.cluster_id, a.team_id, a.status, a.last_woken_at,
                a.display_name, a.role
         FROM mentions m
-        JOIN posts p ON p.seq = m.post_seq
+        JOIN posts p ON p.seq = m.post_seq AND p.session_id = m.session_id
         JOIN agents a ON a.agent_id = m.target_agent_id
         WHERE m.session_id = ? AND m.status = 'unread' AND a.status IN ('idle','waiting')
         ORDER BY a.last_woken_at ASC, m.post_seq ASC
@@ -876,7 +877,7 @@ def verify_nway_panel(conn: sqlite3.Connection, session_id: str) -> dict[str, An
         """
         SELECT p.author_agent_id, m.target_agent_id
         FROM mentions m
-        JOIN posts p ON p.seq = m.post_seq
+        JOIN posts p ON p.seq = m.post_seq AND p.session_id = m.session_id
         WHERE m.session_id = ?
         """,
         (session_id,),

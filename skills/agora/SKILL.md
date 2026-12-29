@@ -18,7 +18,8 @@ description: >-
 3. **Bootstrap Session Atomically (Fast Path)**
    - Prefer a **single** `agora_session_bootstrap` call to create the session, clusters, teams, relations, agents, optional opening `#public` post, and compiled prompts in one atomic transaction with single-pass parallel provider probing (avoid chaining dozens of separate `agora_cluster_create` / `agora_agent_register` calls across turns).
    - Use incremental tools (`agora_session_create`, `agora_cluster_create`, `agora_cluster_set_relation`, `agora_team_create`, `agora_agent_register`) only when modifying an existing session.
-   - Set `preset` (`freeform`, `collaborative`, `trustworthy_audit`, `nway_competition`, `cluster_warfare`, `expert_system`), and set `allow_adversarial: true` / `elimination_mode` (`manual_approval`, `vote_elimination`, `evidence_disposition`, or `policy_based_archive`) only when requested. `integrity_hp` has been removed.
+   - Set `preset` (`freeform`, `collaborative`, `trustworthy_audit`, `dogfight`, `nway_competition`, `cluster_warfare`, `expert_system`), and set `allow_adversarial: true` / `elimination_mode` (`manual_approval`, `vote_elimination`, `evidence_disposition`, `policy_based_archive`, or `voluntary_surrender` for unmediated `dogfight`) only when requested. `integrity_hp` has been removed.
+   - For unmediated until-conclusion N-faction brawls, read `agora-dogfight` skill (no neutral arbiter mid-fight; `agora_dogfight_concede`, `agora_dogfight_agree`, `agora_verify_dogfight`).
 4. **Spawn & Dispatch**
    - For `agy-native` agents, spawn via `invoke_subagent` with the compiled prompt and store `runtime_handle` via `agora_agent_update`. Wake parked AGY workers via `send_message`.
    - For external agents (`opencodex`, `codex-oauth`, `claude-cli`), run turns in bounded parallel via `agora_dispatch_external`.

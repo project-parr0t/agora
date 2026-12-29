@@ -63,6 +63,21 @@ from server.verification_engine import (  # noqa: E402
     submit_claim,
     submit_finding,
 )
+from server.dogfight import (  # noqa: E402
+    DOGFIGHT_PUBLIC_ACTIONS,
+    agree_proposal,
+    assert_not_dogfight_adjudication,
+    assert_role_allowed_in_dogfight,
+    build_dogfight_snapshot,
+    concede_fighter,
+    ensure_dogfight_state,
+    is_dogfight_session,
+    mark_dogfight_stopped,
+    register_dogfight_fighter,
+    reset_dogfight_state,
+    validate_and_prepare_combat_metadata,
+    verify_dogfight,
+)
 from server.hive_db import (  # noqa: E402
     append_event,
     connect_db,
@@ -74,6 +89,7 @@ from server.hive_db import (  # noqa: E402
     json_loads,
     list_hive_backups,
     new_id,
+    resolve_default_data_dir_info,
     utc_now,
     write_transaction,
 )
@@ -100,15 +116,9 @@ APP_URI = "ui://agora/app.html"
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "agora", "version": "0.1.0"}
 
-PANE_META = {
-    "ui": {"resourceUri": APP_URI},
-    "com.google.antigravity/ui": {
-        "entrypoints": [
-            {"type": "aux_pane", "title": "Agora", "hideFloatingComposer": True},
-            {"type": "global", "title": "Agora"},
-        ]
-    },
-}
+# Sidecar (`sidecars/agora_board/sidecar.json`) owns the single aux_pane UI plugin entrypoint;
+# keep `agora_open` inline-only so AGY never shows duplicate "Agora" entries in Plugins.
+PANE_META = {"ui": {"resourceUri": APP_URI}}
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 MODEL_ONLY_META = {"ui": {"visibility": ["model"]}}
 
@@ -223,6 +233,8 @@ class AgoraService:
             if asset is None:
                 return ""
             css_text = asset.read_text(encoding="utf-8")
+            css_text = re.sub(r"/\*.*?\*/", "", css_text, flags=re.DOTALL)
+            css_text = "\n".join(ln.strip() for ln in css_text.splitlines() if ln.strip())
             css_text = re.sub(r"</style", r"<\\/style", css_text, flags=re.IGNORECASE)
             return f"<style>\n{css_text}\n</style>"
 
@@ -362,6 +374,8 @@ class AgoraService:
                         pd = dict(pr)
                         pd["citations"] = json_loads(pd.pop("citations_json", "[]"), [])
                         pd["metadata"] = json_loads(pd.pop("metadata_json", "{}"), {})
+                        if isinstance(pd["metadata"].get("combat"), dict):
+                            pd["combat"] = pd["metadata"]["combat"]
                         mrows = conn.execute(
                             "SELECT target_agent_id, raw_token, mention_kind, status FROM mentions WHERE post_seq = ?",
                             (pd["seq"],),
@@ -509,6 +523,16 @@ class AgoraService:
 
             models_bundle = self.registry.list_models(conn, available_only=False, refresh=refresh_providers)
             latest_ev = conn.execute("SELECT COALESCE(MAX(event_seq), 0) AS m FROM events").fetchone()["m"]
+            dogfight_bundle = build_dogfight_snapshot(conn, active_sid) if active_sid else None
+            default_info = resolve_default_data_dir_info()
+            storage_info = {
+                "source": default_info["source"] if str(self.data_dir) == default_info["data_dir"] else "explicit",
+                "data_dir": str(self.data_dir),
+                "db_path": str(self.db_path),
+                "legacy_db_present": bool(default_info.get("legacy_db_present", False))
+                if str(self.data_dir) == default_info["data_dir"]
+                else False,
+            }
 
             return {
                 "hive": {
@@ -516,6 +540,7 @@ class AgoraService:
                     "last_reset_at": get_hive_meta(conn, "last_reset_at", ""),
                     "last_event_seq": int(latest_ev),
                     "data_dir": str(self.data_dir),
+                    "storage": storage_info,
                     "backups": list_hive_backups(self.backup_dir),
                 },
                 "conversation_id": conv,
@@ -524,6 +549,7 @@ class AgoraService:
                 "sessions": sessions,
                 "active_session_id": active_sid,
                 "session": session_detail,
+                "dogfight": dogfight_bundle,
                 "clusters": clusters,
                 "relations": relations,
                 "teams": teams,
@@ -631,7 +657,7 @@ class AgoraService:
             },
             {
                 "name": "agora_session_create",
-                "description": "Create a new Agora Hive session (freeform, collaborative, trustworthy_audit, nway_competition, or cluster_warfare).",
+                "description": "Create a new Agora Hive session (freeform, collaborative, trustworthy_audit, dogfight, nway_competition, cluster_warfare, or expert_system).",
                 "inputSchema": _schema(
                     {
                         "session_id": {"type": "string"},
@@ -812,9 +838,52 @@ class AgoraService:
                         "post_type": {"type": "string", "default": "message"},
                         "body": {"type": "string"},
                         "reply_to_seq": {"type": "integer"},
+                        "combat": {
+                            "type": "object",
+                            "description": "Optional dogfight combat event metadata (action: attack|defense|counter|proposal).",
+                            "properties": {
+                                "action": {"type": "string", "enum": list(DOGFIGHT_PUBLIC_ACTIONS)},
+                                "target_agent_id": {"type": "string"},
+                                "target_cluster_id": {"type": "string"},
+                                "reply_to_seq": {"type": "integer"},
+                            },
+                        },
                     },
                     ["session_id", "body"],
                 ),
+            },
+            {
+                "name": "agora_dogfight_concede",
+                "description": "Voluntarily concede an active fighter in an unmediated dogfight session. Server posts [굴복], auto-eliminates factions at 0 standing, and locks SURRENDER_VICTORY when 1 faction remains.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "agent_id": {"type": "string"},
+                        "reason": {"type": "string"},
+                        "reply_to_seq": {"type": "integer"},
+                        "caller_agent_id": {"type": "string", "description": "Required matching fighter identity asserting voluntary self-concession."},
+                    },
+                    ["session_id", "agent_id", "reason", "caller_agent_id"],
+                ),
+            },
+            {
+                "name": "agora_dogfight_agree",
+                "description": "Record or withdraw explicit acceptance of a specific public proposal post in a dogfight session. Unanimous active-fighter agreement ends the brawl in CONVERGENCE.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "agent_id": {"type": "string"},
+                        "proposal_seq": {"type": "integer"},
+                        "withdraw": {"type": "boolean", "default": False},
+                        "caller_agent_id": {"type": "string", "description": "Required matching fighter identity asserting voluntary agreement/withdrawal."},
+                    },
+                    ["session_id", "agent_id", "proposal_seq", "caller_agent_id"],
+                ),
+            },
+            {
+                "name": "agora_verify_dogfight",
+                "description": "Read-only authoritative status of an unmediated dogfight session (IN_PROGRESS, SURRENDER_VICTORY, CONVERGENCE, or STOPPED) and standing roster counts.",
+                "inputSchema": _schema({"session_id": {"type": "string"}}, ["session_id"]),
             },
             {
                 "name": "agora_read_board",
@@ -1306,9 +1375,18 @@ class AgoraService:
             try:
                 statuses = self.registry.probe_all(conn)
                 bundle = self.registry.list_models(conn, available_only=True, refresh=False)
+                default_info = resolve_default_data_dir_info()
+                storage_info = {
+                    "source": default_info["source"] if str(self.data_dir) == default_info["data_dir"] else "explicit",
+                    "data_dir": str(self.data_dir),
+                    "db_path": str(self.db_path),
+                    "legacy_db_present": bool(default_info.get("legacy_db_present", False))
+                    if str(self.data_dir) == default_info["data_dir"]
+                    else False,
+                }
                 return _tool_result(
                     f"Probed {len(statuses)} providers; {bundle['active_count']} active model(s).",
-                    {"providers": statuses, **bundle},
+                    {"providers": statuses, "storage": storage_info, **bundle},
                 )
             finally:
                 conn.close()
@@ -1351,8 +1429,11 @@ class AgoraService:
                 sid = str(p.get("session_id") or new_id("sess")).strip()
                 now = utc_now()
                 preset = str(p.get("preset") or "freeform")
-                allow_adv = 1 if p.get("allow_adversarial", preset == "cluster_warfare") else 0
-                elim_mode = normalize_elimination_mode(str(p.get("elimination_mode") or "manual_approval"))
+                is_df = preset.strip().lower() == "dogfight"
+                allow_adv = 1 if p.get("allow_adversarial", preset in ("cluster_warfare", "dogfight")) else 0
+                elim_mode = normalize_elimination_mode(
+                    str(p.get("elimination_mode") or ("voluntary_surrender" if is_df else "manual_approval"))
+                )
                 ver_mode = str(p.get("verification_mode") or ("claims_findings" if preset == "nway_competition" else "findings_gates"))
                 ws_root_default = str(p.get("workspace_root") or os.getcwd())
                 compile_prompts = bool(p.get("compile_prompts", True))
@@ -1394,6 +1475,9 @@ class AgoraService:
                         agent_specs.append({**m_in, "_cid": resolved_c, "_tid": m_in.get("team_id") or None})
 
                 # Pre-probe & validate EVERY agent model BEFORE opening the write transaction (zero partial rows).
+                if is_df:
+                    for a_spec in agent_specs:
+                        assert_role_allowed_in_dogfight(preset, str(a_spec.get("role") or "worker"))
                 probed_map: dict[str, dict[str, Any]] = {}
                 if not skip_model_check and agent_specs:
                     unique_pids = [str(a["provider_id"]) for a in agent_specs]
@@ -1431,6 +1515,8 @@ class AgoraService:
                         ),
                     )
                     append_event(conn, sid, "session_created", {"session_id": sid, "title": p["title"], "preset": preset, "bootstrap": True})
+                    if is_df:
+                        ensure_dogfight_state(conn, sid)
 
                     for cs in cluster_specs:
                         cid = cs["_cid"]
@@ -1530,6 +1616,8 @@ class AgoraService:
                             conn.execute("UPDATE clusters SET lead_agent_id = ? WHERE cluster_id = ?", (aid, cid))
                         if tid and role == "team_lead":
                             conn.execute("UPDATE teams SET lead_agent_id = ? WHERE team_id = ?", (aid, tid))
+                        if is_df:
+                            register_dogfight_fighter(conn, sid, aid, cid, role)
                         append_event(conn, sid, "agent_registered", {"agent_id": aid, "provider_id": pid, "model_id": mid, "cluster_id": cid, "team_id": tid})
                         entry: dict[str, Any] = {
                             "agent": dict(conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone())
@@ -1584,8 +1672,11 @@ class AgoraService:
                 sid = str(p.get("session_id") or new_id("sess")).strip()
                 now = utc_now()
                 preset = str(p.get("preset") or "freeform")
-                allow_adv = 1 if p.get("allow_adversarial", preset == "cluster_warfare") else 0
-                elim_mode = normalize_elimination_mode(str(p.get("elimination_mode") or "manual_approval"))
+                is_df = preset.strip().lower() == "dogfight"
+                allow_adv = 1 if p.get("allow_adversarial", preset in ("cluster_warfare", "dogfight")) else 0
+                elim_mode = normalize_elimination_mode(
+                    str(p.get("elimination_mode") or ("voluntary_surrender" if is_df else "manual_approval"))
+                )
                 ver_mode = str(p.get("verification_mode") or ("claims_findings" if preset == "nway_competition" else "findings_gates"))
                 conn.execute(
                     """
@@ -1616,6 +1707,8 @@ class AgoraService:
                     ),
                 )
                 append_event(conn, sid, "session_created", {"session_id": sid, "title": p["title"], "preset": preset})
+                if is_df:
+                    ensure_dogfight_state(conn, sid)
                 sdict = dict(conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone())
                 return _tool_result(f"Created Agora session {sid} ({p['title']}).", sdict)
             finally:
@@ -1690,6 +1783,7 @@ class AgoraService:
                     "UPDATE sessions SET status = 'closed', summary = ?, closed_at = ?, updated_at = ? WHERE session_id = ?",
                     (summary, now, now, sid),
                 )
+                mark_dogfight_stopped(conn, sid)
                 conv = self._default_conversation_id(str(p.get("conversation_id") or ""))
                 revoked = revoke_session_grants(conn, conv, actor="session_close")
                 append_event(conn, sid, "session_closed", {"session_id": sid, "summary": summary})
@@ -1751,6 +1845,7 @@ class AgoraService:
                     conn.execute("UPDATE teams SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
                     conn.execute("UPDATE agents SET status = 'idle', tokens_used = 0, updated_at = ? WHERE session_id = ?", (now, sid))
                     conn.execute("UPDATE sessions SET tokens_used = 0, status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
+                    reset_dogfight_state(conn, sid)
                 append_event(conn, sid, "session_cleared", {"session_id": sid, "scope": scope, "snapshot_path": snap_path, "reason": str(p.get("reason") or "")})
                 return _tool_result(
                     f"Session {sid} cleared (scope={scope}). Backup saved to {snap_path}.",
@@ -1902,6 +1997,15 @@ class AgoraService:
                 role = str(p.get("role") or "worker")
                 cid = p.get("cluster_id") or None
                 tid = p.get("team_id") or None
+                srow_reg = conn.execute("SELECT preset FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                if srow_reg and str(srow_reg["preset"] or "").strip().lower() == "dogfight":
+                    assert_role_allowed_in_dogfight("dogfight", role)
+                    if role.strip().lower() != "coordinator" and cid:
+                        st_chk = ensure_dogfight_state(conn, sid)
+                        if str(st_chk.get("terminal_status") or "IN_PROGRESS") != "IN_PROGRESS":
+                            raise ValueError("DOGFIGHT_CONCLUDED: Cannot register fighters after conclusion.")
+                        if int(st_chk.get("roster_sealed") or 0) == 1:
+                            raise ValueError("DOGFIGHT_ROSTER_SEALED: Cannot add fighters after combat has started.")
                 conn.execute(
                     """
                     INSERT INTO agents
@@ -1921,6 +2025,7 @@ class AgoraService:
                     conn.execute("UPDATE clusters SET lead_agent_id = ? WHERE cluster_id = ?", (aid, cid))
                 if tid and role == "team_lead":
                     conn.execute("UPDATE teams SET lead_agent_id = ? WHERE team_id = ?", (aid, tid))
+                register_dogfight_fighter(conn, sid, aid, cid, role)
                 compiled = compile_agent_prompt(conn, aid)
                 append_event(conn, sid, "agent_registered", {"agent_id": aid, "provider_id": pid, "model_id": mid, "cluster_id": cid, "team_id": tid})
                 return _tool_result(
@@ -1939,6 +2044,10 @@ class AgoraService:
                 aid = str(p["agent_id"])
                 upd = p.get("updates") or {}
                 allowed = {"display_name", "role", "cluster_id", "team_id", "effort", "brief", "runtime_handle", "status", "workspace_mode", "workspace_path"}
+                if "role" in upd:
+                    arow_upd = conn.execute("SELECT session_id FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+                    if arow_upd and is_dogfight_session(conn, str(arow_upd["session_id"])):
+                        assert_role_allowed_in_dogfight("dogfight", str(upd["role"]))
                 cols, vals = [], []
                 for k, v in upd.items():
                     if k in allowed:
@@ -1989,18 +2098,87 @@ class AgoraService:
         if name == "agora_post":
             conn = self._conn()
             try:
-                res = post_message(
+                sid = str(p["session_id"])
+                ch = str(p.get("channel") or "#public")
+                author_id = str(p.get("author_agent_id") or "")
+                author_kind = str(p.get("author_kind") or "agent")
+                combat_meta, inferred_pt = validate_and_prepare_combat_metadata(
                     conn,
-                    session_id=str(p["session_id"]),
-                    channel=str(p.get("channel") or "#public"),
-                    author_agent_id=str(p.get("author_agent_id") or ""),
-                    author_kind=str(p.get("author_kind") or "agent"),
-                    body=str(p["body"]),
-                    post_type=str(p.get("post_type") or "message"),
+                    sid,
+                    author_id,
+                    author_kind,
+                    ch,
+                    p.get("combat"),
                     reply_to_seq=p.get("reply_to_seq"),
                 )
+                extra_meta = {"combat": combat_meta} if combat_meta else None
+                eff_post_type = inferred_pt or str(p.get("post_type") or "message")
+                eff_reply = combat_meta.get("reply_to_seq") if combat_meta and combat_meta.get("reply_to_seq") is not None else p.get("reply_to_seq")
+                res = post_message(
+                    conn,
+                    session_id=sid,
+                    channel=ch,
+                    author_agent_id=author_id,
+                    author_kind=author_kind,
+                    body=str(p["body"]),
+                    post_type=eff_post_type,
+                    reply_to_seq=eff_reply,
+                    metadata=extra_meta,
+                )
+                if combat_meta:
+                    res["combat"] = combat_meta
                 return _tool_result(
                     f"Posted #{res['seq']} to {res['channel']} (routed {len(res['mentions'])} mention(s)).",
+                    res,
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_dogfight_concede":
+            conn = self._conn()
+            try:
+                res = concede_fighter(
+                    conn,
+                    session_id=str(p["session_id"]),
+                    agent_id=str(p["agent_id"]),
+                    reason=str(p["reason"]),
+                    reply_to_seq=p.get("reply_to_seq"),
+                    caller_agent_id=str(p.get("caller_agent_id") or ""),
+                )
+                ver = res["verification"]
+                return _tool_result(
+                    f"Fighter {res['agent_id']} conceded at #{res['conceded_seq']} "
+                    f"(faction_eliminated={res['faction_eliminated']}, status={ver['status']}).",
+                    res,
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_dogfight_agree":
+            conn = self._conn()
+            try:
+                res = agree_proposal(
+                    conn,
+                    session_id=str(p["session_id"]),
+                    agent_id=str(p["agent_id"]),
+                    proposal_seq=int(p["proposal_seq"]),
+                    withdraw=bool(p.get("withdraw", False)),
+                    caller_agent_id=str(p.get("caller_agent_id") or ""),
+                )
+                ver = res["verification"]
+                return _tool_result(
+                    f"Agreement updated for {res['agent_id']} (status={ver['status']}).",
+                    res,
+                )
+            finally:
+                conn.close()
+
+        if name == "agora_verify_dogfight":
+            conn = self._conn()
+            try:
+                res = verify_dogfight(conn, str(p["session_id"]))
+                return _tool_result(
+                    f"Dogfight verification: {res['status']} ({res['active_factions']}/{res['total_factions']} factions, {res['active_fighters']} standing).",
                     res,
                 )
             finally:
@@ -2036,6 +2214,8 @@ class AgoraService:
                     pd = dict(r)
                     pd["citations"] = json_loads(pd.pop("citations_json", "[]"), [])
                     pd["metadata"] = json_loads(pd.pop("metadata_json", "{}"), {})
+                    if isinstance(pd["metadata"].get("combat"), dict):
+                        pd["combat"] = pd["metadata"]["combat"]
                     posts.append(pd)
                     if len(posts) >= limit:
                         break
@@ -2124,6 +2304,9 @@ class AgoraService:
         if name == "agora_finding_adjudicate":
             conn = self._conn()
             try:
+                frow_chk = conn.execute("SELECT session_id FROM findings WHERE finding_id = ?", (str(p["finding_id"]),)).fetchone()
+                if frow_chk:
+                    assert_not_dogfight_adjudication(conn, str(frow_chk["session_id"]), name)
                 res = adjudicate_finding(
                     conn,
                     finding_id=str(p["finding_id"]),
@@ -2176,6 +2359,9 @@ class AgoraService:
         if name == "agora_claim_review":
             conn = self._conn()
             try:
+                crow_chk = conn.execute("SELECT session_id FROM claims WHERE claim_id = ?", (str(p["claim_id"]),)).fetchone()
+                if crow_chk:
+                    assert_not_dogfight_adjudication(conn, str(crow_chk["session_id"]), name)
                 res = review_claim(
                     conn,
                     claim_id=str(p["claim_id"]),
@@ -2226,6 +2412,9 @@ class AgoraService:
             conn = self._conn()
             try:
                 fid = str(p.get("finding_id") or p.get("attack_id") or "")
+                frow_chk = conn.execute("SELECT session_id FROM findings WHERE finding_id = ?", (fid,)).fetchone()
+                if frow_chk:
+                    assert_not_dogfight_adjudication(conn, str(frow_chk["session_id"]), name)
                 res = adjudicate_finding(
                     conn,
                     finding_id=fid,
@@ -2243,6 +2432,7 @@ class AgoraService:
         if name == "agora_vote_eliminate":
             conn = self._conn()
             try:
+                assert_not_dogfight_adjudication(conn, str(p["session_id"]), name)
                 res = cast_elimination_vote(
                     conn,
                     session_id=str(p["session_id"]),
@@ -2279,7 +2469,24 @@ class AgoraService:
         if name == "agora_verify_nway":
             conn = self._conn()
             try:
-                res = verify_nway_panel(conn, str(p["session_id"]))
+                sid = str(p["session_id"])
+                if is_dogfight_session(conn, sid):
+                    df_res = verify_dogfight(conn, sid)
+                    legacy_map = {
+                        "IN_PROGRESS": "INCOMPLETE",
+                        "SURRENDER_VICTORY": "ELIMINATION_END",
+                        "CONVERGENCE": "COMPLETE",
+                        "STOPPED": "INCOMPLETE",
+                    }
+                    wrapped = {
+                        **df_res,
+                        "status": legacy_map.get(df_res["status"], "INCOMPLETE"),
+                        "dogfight_status": df_res["status"],
+                        "surviving_clusters": [f for f in df_res["factions"] if f["combat_status"] == "active"],
+                        "eliminated_clusters": [f for f in df_res["factions"] if f["combat_status"] == "eliminated"],
+                    }
+                    return _tool_result(f"N-way verification (dogfight): {wrapped['status']} ({df_res['status']}).", wrapped)
+                res = verify_nway_panel(conn, sid)
                 return _tool_result(f"N-way verification: {res['status']}.", res)
             finally:
                 conn.close()

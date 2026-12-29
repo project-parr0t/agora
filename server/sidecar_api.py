@@ -32,11 +32,7 @@ from server.mcp_server import AgoraService  # noqa: E402
 
 
 def resolve_data_dir(explicit: str = "") -> Path:
-    raw = (
-        (explicit or "").strip()
-        or os.environ.get("AGORA_DATA_DIR", "").strip()
-        or os.environ.get("PLUGIN_DATA", "").strip()
-    )
+    raw = (explicit or "").strip()
     if raw:
         p = Path(raw).resolve()
         p.mkdir(parents=True, exist_ok=True)
@@ -103,6 +99,9 @@ def _compute_db_fingerprint(
         ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM provider_configs", ()),
         ("SELECT COUNT(*), COALESCE(MAX(resolved_at), ''), COALESCE(MAX(created_at), '') FROM hive_reset_requests", ()),
         ("SELECT COUNT(*), COALESCE(MAX(revoked_at), ''), COALESCE(MAX(consumed_at), ''), COALESCE(MAX(granted_at), '') FROM hive_reset_grants", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(GROUP_CONCAT(session_id || ':' || terminal_status || ':' || roster_sealed || ':' || COALESCE(conclusion_seq, 0), '|'), '') FROM (SELECT session_id, terminal_status, roster_sealed, conclusion_seq, updated_at FROM dogfight_state ORDER BY session_id)", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(CASE WHEN combat_status='active' THEN 1 ELSE 0 END), 0) FROM dogfight_fighters", ()),
+        ("SELECT COUNT(*), COALESCE(MAX(created_at), ''), COALESCE(MAX(proposal_seq), 0) FROM dogfight_agreements", ()),
     )
     dv = conn.execute("PRAGMA data_version").fetchone()
     if dv:
