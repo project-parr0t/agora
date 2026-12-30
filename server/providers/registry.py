@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from ..expert_system import AUDIT_AUTHORITY_ROLES
 from ..hive_db import append_event, connect_db, json_dumps, json_loads, new_id, utc_now, write_transaction
 from ..permissions import resolve_effective_permissions
 from ..prompt_compiler import compile_agent_prompt
@@ -228,8 +229,8 @@ def _is_tool_artifact_text(raw_text: str) -> bool:
     return False
 
 
-EXPERT_REVIEWER_ROLES = frozenset(
-    {"reviewer", "verifier", "arbiter", "team_lead", "cluster_lead", "coordinator"}
+EXPERT_REVIEWER_ROLES = AUDIT_AUTHORITY_ROLES | frozenset(
+    {"team_lead", "cluster_lead", "coordinator"}
 )
 
 
@@ -416,9 +417,44 @@ def _build_agora_board_tools(
                 },
             ]
         )
+        if norm_role not in AUDIT_AUTHORITY_ROLES:
+            tools.append(
+                {
+                    "type": "function",
+                    "name": "agora_expert_plan_submit",
+                    "description": "Submit a Management plan artifact (work_kind='plan') for independent Audit approval. Pass supersede=true to revise an approved plan and re-gate downstream execution.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "work_id": {"type": "string"},
+                            "title": {"type": "string"},
+                            "summary": {"type": "string"},
+                            "ref_path": {"type": "string"},
+                            "revision": {"type": "string"},
+                            "supersede": {"type": "boolean"},
+                        },
+                        "required": ["work_id", "title", "summary"],
+                    },
+                }
+            )
         if can_review_expert:
             tools.extend(
                 [
+                    {
+                        "type": "function",
+                        "name": "agora_expert_plan_review",
+                        "description": "Submit an independent Audit review on a plan/audit item with an explicit artifact_id.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "work_id": {"type": "string"},
+                                "artifact_id": {"type": "string"},
+                                "verdict": {"type": "string", "enum": ["approved", "changes_requested", "rejected"]},
+                                "notes": {"type": "string"},
+                            },
+                            "required": ["work_id", "artifact_id", "verdict", "notes"],
+                        },
+                    },
                     {
                         "type": "function",
                         "name": "agora_expert_review_submit",
@@ -446,6 +482,7 @@ def _build_agora_board_tools(
                                 "status": {"type": "string", "enum": ["pending", "running", "passed", "failed"]},
                                 "notes": {"type": "string"},
                                 "producer_agent_id": {"type": "string"},
+                                "evidence_ref": {"type": "string"},
                             },
                             "required": ["cluster_id", "gate_name", "status"],
                         },
@@ -686,6 +723,8 @@ def _build_agora_board_tools(
                 "agora_expert_dispatch_plan",
                 "agora_expert_work_lease",
                 "agora_expert_artifact_submit",
+                "agora_expert_plan_submit",
+                "agora_expert_plan_review",
                 "agora_expert_review_submit",
                 "agora_quality_gate_set",
             ):
@@ -693,7 +732,9 @@ def _build_agora_board_tools(
                     claim_work_lease,
                     compute_expert_dispatch_plan,
                     release_work_lease,
+                    review_plan,
                     submit_artifact,
+                    submit_plan,
                     submit_review,
                 )
                 from ..verification_engine import set_quality_gate
@@ -748,6 +789,50 @@ def _build_agora_board_tools(
                         )
                         recorded_actions.append({"tool": fname, "work_id": wid, "artifact_id": out.get("artifact_id")})
                         return json.dumps({"ok": True, "artifact": out}, ensure_ascii=False)
+                    if fname == "agora_expert_plan_submit":
+                        if norm_role in AUDIT_AUTHORITY_ROLES:
+                            return f"ERROR: PERMISSION_DENIED: audit role '{norm_role}' cannot submit plans."
+                        wid = str(fargs.get("work_id") or "").strip()
+                        title = str(fargs.get("title") or "").strip()
+                        summary = str(fargs.get("summary") or "").strip()
+                        ref_path = str(fargs.get("ref_path") or "#public").strip()
+                        rev = str(fargs.get("revision") or "r1").strip()
+                        supersede = bool(fargs.get("supersede", False))
+                        if not wid or not title:
+                            return "ERROR: INVALID_TOOL_ARGUMENTS: 'work_id' and 'title' are required."
+                        out = submit_plan(
+                            conn,
+                            session_id,
+                            wid,
+                            title,
+                            author_agent_id=agent_id,
+                            revision=rev,
+                            ref_path=ref_path,
+                            summary=summary,
+                            supersede=supersede,
+                        )
+                        recorded_actions.append({"tool": fname, "work_id": wid, "artifact_id": out.get("artifact_id")})
+                        return json.dumps({"ok": True, "artifact": out}, ensure_ascii=False)
+                    if fname == "agora_expert_plan_review":
+                        if not can_review_expert:
+                            return f"ERROR: PERMISSION_DENIED: role '{norm_role}' cannot review plans."
+                        wid = str(fargs.get("work_id") or "").strip()
+                        aid_opt = str(fargs.get("artifact_id") or "").strip()
+                        verdict = str(fargs.get("verdict") or "").strip().lower()
+                        notes = str(fargs.get("notes") or "").strip()
+                        if not wid or not aid_opt or not verdict:
+                            return "ERROR: INVALID_TOOL_ARGUMENTS: 'work_id', 'artifact_id', and 'verdict' are required."
+                        out = review_plan(
+                            conn,
+                            session_id,
+                            wid,
+                            agent_id,
+                            verdict,
+                            artifact_id=aid_opt,
+                            notes=notes,
+                        )
+                        recorded_actions.append({"tool": fname, "work_id": wid, "verdict": verdict})
+                        return json.dumps({"ok": True, "review": out}, ensure_ascii=False)
                     if fname == "agora_expert_review_submit":
                         if not can_review_expert:
                             return f"ERROR: PERMISSION_DENIED: role '{norm_role}' cannot submit reviews."
@@ -778,6 +863,7 @@ def _build_agora_board_tools(
                             return "ERROR: INVALID_TOOL_ARGUMENTS: gate status must be pending|running|passed|failed."
                         notes = str(fargs.get("notes") or "").strip()
                         prod = str(fargs.get("producer_agent_id") or "").strip()
+                        evidence_ref = str(fargs.get("evidence_ref") or "").strip()
                         out = set_quality_gate(
                             conn,
                             session_id,
@@ -785,6 +871,7 @@ def _build_agora_board_tools(
                             gname,
                             gstatus,
                             required=True,
+                            evidence_ref=evidence_ref,
                             producer_agent_id=prod,
                             verifier_agent_id=agent_id,
                             notes=notes,
@@ -1309,13 +1396,18 @@ class ProviderRegistry:
                             "Plain assistant text is NOT auto-posted; always invoke agora_post explicitly with channel."
                         )
                     elif is_expert:
+                        plan_tool_hint = (
+                            ", agora_expert_plan_submit"
+                            if agent_role not in AUDIT_AUTHORITY_ROLES
+                            else ""
+                        )
                         rev_tool_hint = (
-                            ", agora_expert_review_submit, agora_quality_gate_set"
+                            ", agora_expert_plan_review, agora_expert_review_submit, agora_quality_gate_set"
                             if agent_role in EXPERT_REVIEWER_ROLES
                             else ""
                         )
                         rev_guidance = (
-                            "If an 'in_review' work item awaits independent review (and you are NOT its owner/author), review its latest artifact via agora_expert_review_submit (approved or changes_requested), update applicable quality gates if verified, and @agent:<next_owner> on #public. "
+                            "If an 'in_review' work item awaits independent review (and you are NOT its owner/author), review its latest explicit artifact_id via agora_expert_plan_review (for work_kind='plan') or agora_expert_review_submit (approved or changes_requested), update applicable quality gates if verified, and @agent:<next_owner> on #public. "
                             if agent_role in EXPERT_REVIEWER_ROLES
                             else ""
                         )
@@ -1323,7 +1415,7 @@ class ProviderRegistry:
                             "\n\n## [Native Agora Autonomous Expert Tools]\n"
                             f"You have direct tool access to: agora_read_board, agora_post(channel='#public'{priv_note}), "
                             "agora_expert_dispatch_plan, agora_expert_work_lease, agora_expert_artifact_submit"
-                            f"{rev_tool_hint}. "
+                            f"{plan_tool_hint}{rev_tool_hint}. "
                             "Act autonomously based on the live Work DAG below — DO NOT wait for coordinator dispatch. "
                             "If a work item assigned to you is 'ready', claim its lease, do your work, submit artifact, and @agent:<reviewer> on #public. "
                             f"{rev_guidance}"

@@ -106,6 +106,48 @@ class TestPromptCompiler(unittest.TestCase):
             self.assertIn("agora_expert_plan_submit", p_pm["layers"]["L2"])
             self.assertIn("explicit artifact_id", p_aud["layers"]["L2"])
             self.assertIn("Pure-Orchestration Governance", p_aud["layers"]["L2"])
+
+            # Provider capabilities must be clamped to effective permissions for non-coding roles.
+            raw_caps = {
+                "can_read_workspace": True,
+                "can_edit_workspace": True,
+                "can_run_shell": True,
+                "supports_vision": True,
+            }
+            p_pm_clamped = compile_agent_prompt(conn, pm, provider_capabilities=raw_caps)
+            p_aud_clamped = compile_agent_prompt(conn, aud, provider_capabilities=raw_caps)
+            self.assertIn("can_edit_workspace=False", p_pm_clamped["layers"]["L3"])
+            self.assertIn("can_run_shell=False", p_pm_clamped["layers"]["L3"])
+            self.assertIn("can_edit_workspace=False", p_aud_clamped["layers"]["L3"])
+            self.assertIn("can_run_shell=False", p_aud_clamped["layers"]["L3"])
+
+            # Read-only session lock clamps edit/shell even for a coding role.
+            ro_sid = self.svc.call_tool(
+                "agora_session_create",
+                {"title": "RO", "preset": "expert_system", "read_only": True, "goal": "Audit"},
+            )["structuredContent"]["session_id"]
+            c_eng = self.svc.call_tool("agora_cluster_create", {"session_id": ro_sid, "name": "Eng"})["structuredContent"]["cluster_id"]
+            dev = self.svc.call_tool(
+                "agora_agent_register",
+                {"session_id": ro_sid, "cluster_id": c_eng, "display_name": "Dev", "role": "worker", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+            )["structuredContent"]["agent"]["agent_id"]
+            p_ro = compile_agent_prompt(conn, dev, provider_capabilities=raw_caps)
+            self.assertIn("Read-only session lock active", p_ro["layers"]["L2"])
+            self.assertIn("can_edit_workspace=False", p_ro["layers"]["L3"])
+            self.assertIn("can_run_shell=False", p_ro["layers"]["L3"])
+
+            # audit_lead / audit_reviewer / manager receive dedicated role overlays.
+            for role, marker in (
+                ("manager", "agora_expert_plan_submit"),
+                ("audit_lead", "explicit artifact_id"),
+                ("audit_reviewer", "explicit artifact_id"),
+            ):
+                aid_r = self.svc.call_tool(
+                    "agora_agent_register",
+                    {"session_id": sid, "cluster_id": c_audit, "display_name": role, "role": role, "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+                )["structuredContent"]["agent"]["agent_id"]
+                pr = compile_agent_prompt(conn, aid_r)
+                self.assertIn(marker, pr["layers"]["L2"])
         finally:
             conn.close()
 

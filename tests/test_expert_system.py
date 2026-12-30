@@ -1659,6 +1659,88 @@ console.log('MULTI_HIVE_VM_OK');
         finally:
             conn.close()
 
+    def test_external_board_tools_expose_plan_and_audit_roles(self):
+        import json as _json
+        from server.providers.registry import EXPERT_REVIEWER_ROLES, _build_agora_board_tools
+
+        for role in ("auditor", "audit_lead", "audit_reviewer"):
+            self.assertIn(role, EXPERT_REVIEWER_ROLES)
+
+        sid = self.svc.call_tool(
+            "agora_session_create",
+            {"title": "ExtAuditTools", "preset": "expert_system", "goal": "Plan->Audit->Gate"},
+        )["structuredContent"]["session_id"]
+        c_mgmt = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Management"})["structuredContent"]["cluster_id"]
+        c_audit = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Audit"})["structuredContent"]["cluster_id"]
+        pm = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_mgmt, "display_name": "PM", "role": "pm", "provider_id": "opencodex", "model_id": "gpt-6.3-astra"},
+        )["structuredContent"]["agent"]["agent_id"]
+        aud = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_audit, "display_name": "Auditor", "role": "auditor", "provider_id": "opencodex", "model_id": "gpt-6.3-astra"},
+        )["structuredContent"]["agent"]["agent_id"]
+
+        conn = connect_db(self.svc.db_path)
+        try:
+            wp = create_work_item(conn, sid, "Master Plan", cluster_id=c_mgmt, owner_agent_id=pm, work_kind="plan", work_id="ext_plan")
+            claim_work_lease(conn, sid, wp["work_id"], pm)
+        finally:
+            conn.close()
+
+        pm_tools, pm_exec, _ = _build_agora_board_tools(
+            self.svc.db_path, sid, pm, c_mgmt, False, is_expert=True, agent_role="pm"
+        )
+        pm_names = {t["name"] for t in pm_tools}
+        self.assertIn("agora_expert_plan_submit", pm_names)
+        self.assertNotIn("agora_expert_plan_review", pm_names)
+        self.assertNotIn("agora_expert_review_submit", pm_names)
+
+        for audit_role in ("auditor", "audit_lead", "audit_reviewer"):
+            aud_tools, _, _ = _build_agora_board_tools(
+                self.svc.db_path, sid, aud, c_audit, False, is_expert=True, agent_role=audit_role
+            )
+            aud_names = {t["name"] for t in aud_tools}
+            self.assertNotIn("agora_expert_plan_submit", aud_names)
+            self.assertIn("agora_expert_plan_review", aud_names)
+            self.assertIn("agora_expert_review_submit", aud_names)
+            self.assertIn("agora_quality_gate_set", aud_names)
+            gate_tool = next(t for t in aud_tools if t["name"] == "agora_quality_gate_set")
+            self.assertIn("evidence_ref", gate_tool["parameters"]["properties"])
+
+        # Execute end-to-end plan submit (PM) -> plan review (Auditor) -> quality gate (Auditor).
+        aud_tools, aud_exec, _ = _build_agora_board_tools(
+            self.svc.db_path, sid, aud, c_audit, False, is_expert=True, agent_role="auditor"
+        )
+        sub_res = _json.loads(
+            pm_exec("agora_expert_plan_submit", {"work_id": wp["work_id"], "title": "Plan r1", "summary": "Scope OK", "revision": "r1"})
+        )
+        self.assertTrue(sub_res["ok"])
+        art_id = sub_res["artifact"]["artifact_id"]
+
+        rev_res = _json.loads(
+            aud_exec("agora_expert_plan_review", {"work_id": wp["work_id"], "artifact_id": art_id, "verdict": "approved", "notes": "Verified"})
+        )
+        self.assertTrue(rev_res["ok"])
+        self.assertEqual(rev_res["review"]["verdict"], "approved")
+        self.assertEqual(rev_res["review"]["plan_revision"], "r1")
+        conn = connect_db(self.svc.db_path)
+        try:
+            st = conn.execute("SELECT status FROM work_items WHERE work_id = ?", (wp["work_id"],)).fetchone()["status"]
+            self.assertEqual(st, "done")
+        finally:
+            conn.close()
+
+        gate_res = _json.loads(
+            aud_exec(
+                "agora_quality_gate_set",
+                {"cluster_id": c_mgmt, "gate_name": "plan_approved", "status": "passed", "producer_agent_id": pm, "evidence_ref": art_id},
+            )
+        )
+        self.assertTrue(gate_res["ok"])
+        self.assertEqual(gate_res["gate"]["status"], "passed")
+        self.assertEqual(gate_res["gate"]["evidence_ref"], art_id)
+
 
 if __name__ == "__main__":
     unittest.main()

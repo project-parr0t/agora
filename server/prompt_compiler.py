@@ -29,12 +29,27 @@ ROLE_OVERLAYS: dict[str, str] = {
         "acceptance criteria, and explicit revision IDs via agora_expert_plan_submit. "
         "Never self-approve plans or bypass independent Audit approval before execution unlocks."
     ),
+    "manager": (
+        "Role: Management Planner. Author and revise Master/DAG Plans (work_kind='plan') with disjoint write ownership, "
+        "acceptance criteria, and explicit revision IDs via agora_expert_plan_submit. "
+        "Never self-approve plans or bypass independent Audit approval before execution unlocks."
+    ),
     "reviewer": (
         "Role: Independent Reviewer / Auditor. Inspect explicit artifact revisions against acceptance criteria, "
         "verify independence and safety locks, and record decisions via agora_expert_plan_review / agora_expert_review_submit "
         "with explicit artifact_id. Never author plans you audit or rubber-stamp missing evidence."
     ),
     "auditor": (
+        "Role: Audit Department Reviewer. Independently audit plans (work_kind='plan') and deliverables against safety, "
+        "isolation, and acceptance criteria. Require explicit artifact_id; reject stale or incomplete revisions cleanly. "
+        "Never author execution code or plans you audit."
+    ),
+    "audit_lead": (
+        "Role: Audit Department Lead. Independently audit plans (work_kind='plan') and deliverables against safety, "
+        "isolation, and acceptance criteria. Require explicit artifact_id; reject stale or incomplete revisions cleanly. "
+        "Never author execution code or plans you audit."
+    ),
+    "audit_reviewer": (
         "Role: Audit Department Reviewer. Independently audit plans (work_kind='plan') and deliverables against safety, "
         "isolation, and acceptance criteria. Require explicit artifact_id; reject stale or incomplete revisions cleanly. "
         "Never author execution code or plans you audit."
@@ -271,7 +286,12 @@ def compile_agent_prompt(
         except sqlite3.OperationalError as exc:
             if "no such table" not in str(exc).lower():
                 raise
-        write_rule = "Authorized to edit assigned code/files." if eff["workspace_write"] else "Read-only by default; delegate edits to coding specialists."
+        if int(session["read_only"]):
+            write_rule = "Read-only session lock active; zero workspace edits or mutating shell commands allowed."
+        elif eff["workspace_write"]:
+            write_rule = "Authorized to edit assigned code/files."
+        else:
+            write_rule = "Read-only by default; delegate edits to coding specialists."
         pc_note = " (Player-Coach coding exception enabled)" if is_pc else ""
         l2 = (
             f"## [L2: Role Contract — Expert System ({role}{pc_note})]\n"
@@ -287,13 +307,20 @@ def compile_agent_prompt(
         l2_body = ROLE_OVERLAYS.get(role, f"Role: {agent['role']}. Follow your brief and effective permissions.")
         l2 = f"## [L2: Role Overlay]\n{l2_body}"
 
-    # L3: Assignment & Provider Capability Profile
-    caps = provider_capabilities or {
+    # L3: Assignment & Provider Capability Profile (clamped to effective permissions)
+    raw_caps = dict(provider_capabilities) if provider_capabilities else {
         "can_read_workspace": eff["workspace_read"],
         "can_edit_workspace": eff["workspace_write"],
         "can_run_shell": eff["shell_exec"],
         "supports_vision": agent["provider_id"] in ("agy-native", "opencodex"),
     }
+    caps = dict(raw_caps)
+    caps["can_read_workspace"] = bool(raw_caps.get("can_read_workspace", eff["workspace_read"])) and bool(eff["workspace_read"])
+    caps["can_edit_workspace"] = bool(raw_caps.get("can_edit_workspace", eff["workspace_write"])) and bool(eff["workspace_write"])
+    caps["can_run_shell"] = bool(raw_caps.get("can_run_shell", eff["shell_exec"])) and bool(eff["shell_exec"])
+    if int(session["read_only"]):
+        caps["can_edit_workspace"] = False
+        caps["can_run_shell"] = False
     cap_line = ", ".join(f"{k}={v}" for k, v in sorted(caps.items()))
     work_summary = ""
     if str(session["preset"] or "").lower() == "expert_system":

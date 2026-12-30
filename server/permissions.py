@@ -13,6 +13,7 @@ import sqlite3
 import sys
 from typing import Any
 
+from .expert_system import NON_CODING_ROLES
 from .hive_db import append_event, json_dumps, json_loads, utc_now
 
 sys.dont_write_bytecode = True
@@ -34,18 +35,7 @@ DEFAULT_PERMISSIONS: dict[str, Any] = {
 
 BUILTIN_PERMISSION_KEYS = frozenset(k for k in DEFAULT_PERMISSIONS if k != "custom")
 
-EXPERT_NON_CODING_ROLES = frozenset(
-    {
-        "reviewer",
-        "verifier",
-        "arbiter",
-        "researcher",
-        "monitor",
-        "coordinator",
-        "cluster_lead",
-        "team_lead",
-    }
-)
+EXPERT_NON_CODING_ROLES = NON_CODING_ROLES
 
 IMMUTABLE_DENIED_TARGETS: tuple[str, ...] = (
     "agora.sqlite3",

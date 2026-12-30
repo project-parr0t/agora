@@ -10,7 +10,8 @@ if str(ROOT) not in sys.path:
 
 from server.hive_db import connect_db
 from server.mcp_server import AgoraService
-from server.permissions import PermissionErrorAgora, manage_permissions, resolve_effective_permissions
+from server.expert_system import NON_CODING_ROLES
+from server.permissions import EXPERT_NON_CODING_ROLES, PermissionErrorAgora, manage_permissions, resolve_effective_permissions
 
 
 class TestPermissions(unittest.TestCase):
@@ -108,6 +109,57 @@ class TestPermissions(unittest.TestCase):
                 manage_permissions(conn, self.sid, "agent", self.aid, "revoke", {"override_hive_reset": True})
             with self.assertRaises(PermissionErrorAgora):
                 manage_permissions(conn, self.sid, "agent", self.aid, "delete_custom", {"   ": True})
+        finally:
+            conn.close()
+
+    def test_expert_non_coding_roles_ssot_and_defaults(self):
+        self.assertEqual(EXPERT_NON_CODING_ROLES, NON_CODING_ROLES)
+        sid = self.svc.call_tool(
+            "agora_session_create",
+            {"title": "ExpertPermSSOT", "preset": "expert_system", "goal": "Verify non-coding defaults"},
+        )["structuredContent"]["session_id"]
+        c_mgmt = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Mgmt"})["structuredContent"]["cluster_id"]
+        c_audit = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Audit"})["structuredContent"]["cluster_id"]
+        conn = connect_db(self.svc.db_path)
+        try:
+            for role, cid in (
+                ("pm", c_mgmt),
+                ("manager", c_mgmt),
+                ("auditor", c_audit),
+                ("audit_lead", c_audit),
+                ("audit_reviewer", c_audit),
+            ):
+                aid = self.svc.call_tool(
+                    "agora_agent_register",
+                    {
+                        "session_id": sid,
+                        "cluster_id": cid,
+                        "display_name": role,
+                        "role": role,
+                        "provider_id": "agy-native",
+                        "model_id": "gemini-helium-high",
+                    },
+                )["structuredContent"]["agent"]["agent_id"]
+                res = resolve_effective_permissions(conn, aid, session_id=sid)
+                self.assertFalse(res["effective"]["workspace_write"], msg=f"{role} must default to read-only")
+                self.assertEqual(res["sources"]["workspace_write"], f"expert_role_default:{role}")
+
+            # Coding worker remains writable by default, and player-coach overrides non-coding default.
+            dev_id = self.svc.call_tool(
+                "agora_agent_register",
+                {"session_id": sid, "cluster_id": c_mgmt, "display_name": "Dev", "role": "worker", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+            )["structuredContent"]["agent"]["agent_id"]
+            self.assertTrue(resolve_effective_permissions(conn, dev_id, session_id=sid)["effective"]["workspace_write"])
+
+            pc_id = self.svc.call_tool(
+                "agora_agent_register",
+                {"session_id": sid, "cluster_id": c_mgmt, "display_name": "PM-PC", "role": "pm", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+            )["structuredContent"]["agent"]["agent_id"]
+            self.svc.call_tool(
+                "agora_expert_assign_role",
+                {"session_id": sid, "agent_id": pc_id, "role": "pm", "department_cluster_id": c_mgmt, "is_player_coach": True},
+            )
+            self.assertTrue(resolve_effective_permissions(conn, pc_id, session_id=sid)["effective"]["workspace_write"])
         finally:
             conn.close()
 
