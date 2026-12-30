@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -211,14 +212,14 @@ class TestMcpApprovalGateAndOpenCodexSse(unittest.TestCase):
         for t in ("agora_open", "agora_list_models", "agora_probe_providers", "agora_reset_status"):
             self.assertEqual(self.gate.evaluate(self._lazy(t, {}))["decision"], "auto_approve", t)
             self.assertEqual(self.gate.evaluate(self._eager(t, {}))["decision"], "auto_approve", t)
+        for t in ("agora_session_close", "agora_session_clear", "agora_hive_reset"):
+            self.assertEqual(self.gate.evaluate(self._lazy(t, {}))["decision"], "ask", t)
+            self.assertEqual(self.gate.evaluate(self._eager(t, {}))["decision"], "ask", t)
         for t in (
             "agora_session_bootstrap",
             "agora_session_create",
-            "agora_session_close",
-            "agora_session_clear",
             "agora_annihilate_cluster",
             "agora_vote_eliminate",
-            "agora_hive_reset",
             "agora_expert_decision_resolve",
             "agora_configure_provider",
             "agora_manage_permissions",
@@ -237,6 +238,167 @@ class TestMcpApprovalGateAndOpenCodexSse(unittest.TestCase):
         self.assertEqual(res_eager["overwrite"]["conversation_id"], "root-X")
         spoof = self.gate.evaluate(self._lazy("agora_session_bootstrap", {"conversation_id": "root-EVIL"}, root="root-X"))
         self.assertEqual(spoof["decision"], "deny")
+
+    def test_start_skill_and_conversation_injection(self):
+        args = {"preset": "expert_system", "agents": [{"role": "coordinator"}]}
+        for command in ("", "/agora", "/agora-dogfight", "/agora-expert", "/agora-cluster", "/agora-providers", "/AGORA"):
+            expected = "auto_approve" if command else "force_ask"
+            lazy = self._lazy("agora_session_bootstrap", args)
+            eager = self._eager("agora_session_create", {})
+            for payload, overwrite in (
+                (lazy, {"Arguments": {**args, "conversation_id": "root-A"}}),
+                (eager, {"conversation_id": "root-A"}),
+            ):
+                with self.subTest(command=command, overwrite=overwrite):
+                    result = self.gate.evaluate({**payload, "lastUserInput": command})
+                    self.assertEqual(result["decision"], expected)
+                    self.assertEqual(result["overwrite"], overwrite)
+        spoof = self._lazy("agora_session_bootstrap", {"conversation_id": "other"})
+        spoof["lastUserInput"] = "/agora"
+        self.assertEqual(self.gate.evaluate(spoof)["decision"], "deny")
+
+    def test_start_rejects_mentions_and_negations(self):
+        payload = self._lazy("agora_session_bootstrap", {})
+        for text in (
+            '"/agora-dogfight"', "'/agora'", "`/agora`", "“/agora”", "‘/agora’", "```text\n/agora\n```",
+            "don't use /agora", "do not run /agora", "/agora-dogfight 쓰지 마", "/agora 제외하고",
+            "https://host/agora", "./agora", "/agora-other", "/agora/path",
+        ):
+            payload["lastUserInput"] = text
+            self.assertEqual(self.gate.evaluate(payload)["decision"], "force_ask", text)
+
+    def test_start_requires_invocation_intent(self):
+        payload = self._lazy("agora_session_bootstrap", {})
+        for text in (
+            "What does /agora-dogfight do?", "/agora 설명해줘?", "/agora가 뭔가요?",
+            "/agora는 어떻게 쓰나요?", "We discussed /agora yesterday",
+            "don't use /agora-dogfight for this debate — it's too noisy",
+            "'/agora' is a command and I'll skip it", "'it's /agora'",
+            "/agora-dogfight for this very long debate, please don't run it",
+            "/help /agora", "/run /agora", "/agora how do I use this?",
+            "/agora how to start", "/agora usage", "/agora 사용법", "/agora 어떻게 사용해?",
+        ):
+            result = self.gate.evaluate({**payload, "lastUserInput": text})
+            self.assertEqual(result["decision"], "force_ask", text)
+        for text in (
+            "/agora-dogfight A vs B", "/agora-dogfight 1+1=2 vs 1+1≠2",
+            "/agora-expert 웹사이트 만들어줘", "/agora 시작해", "  /agora-cluster ...",
+            "Hello!\n/agora", "/agora-dogfight Is P=NP?", "/agora A vs B -- avoid spoilers",
+        ):
+            result = self.gate.evaluate({**payload, "lastUserInput": text})
+            self.assertEqual(result["decision"], "auto_approve", text)
+
+    def test_start_latest_user_intent_wins(self):
+        path = Path(self.tmp.name) / "turns.jsonl"
+        payload = self._lazy("agora_session_bootstrap", {})
+        payload["transcriptPath"] = str(path)
+        invoke = json.dumps({"type": "USER_INPUT", "content": "/agora-expert"}) + "\n"
+        cancel = json.dumps({"type": "USER_INPUT", "content": "cancel"}) + "\n"
+        path.write_text(invoke, encoding="utf-8")
+        for text in (
+            "취소해, /agora 쓰지 마", "cancel", "시작하지 마", "abort", "stop starting",
+            "don't start", "중단", "실행하지 마", "avoid /agora", "/agora 제외",
+            "don't use /agora-dogfight for this debate — it's too noisy",
+            "don't use any of these tools for this debate, including /agora",
+        ):
+            result = self.gate.evaluate({**payload, "lastUserInput": text})
+            self.assertEqual(result["decision"], "force_ask", text)
+        payload["lastUserInput"] = "hello"
+        for text in ("/agora-expert\ncancel", "/agora. Cancel."):
+            path.write_text(invoke, encoding="utf-8")
+            result = self.gate.evaluate({**payload, "lastUserInput": text})
+            self.assertEqual(result["decision"], "force_ask", text)
+            turn = json.dumps({"type": "USER_INPUT", "content": text})
+            path.write_text(invoke + turn, encoding="utf-8")
+            self.assertEqual(self.gate.evaluate(payload)["decision"], "force_ask", text)
+        path.write_text(invoke + cancel, encoding="utf-8")
+        self.assertEqual(self.gate.evaluate(payload)["decision"], "force_ask")
+        path.write_text(invoke + cancel + invoke, encoding="utf-8")
+        self.assertEqual(self.gate.evaluate(payload)["decision"], "auto_approve")
+
+    def test_start_requires_trusted_transcript_source(self):
+        path = Path(self.tmp.name) / "turns.jsonl"
+        payload = self._eager("agora_session_create", {})
+        payload["transcriptPath"] = str(path)
+        for source in (False, 0, [], None, "", "  ", " user "):
+            record = {"type": "USER_INPUT", "source": source, "content": "/agora"}
+            path.write_text(json.dumps(record), encoding="utf-8")
+            expected = "auto_approve" if source == " user " else "force_ask"
+            self.assertEqual(self.gate.evaluate(payload)["decision"], expected, repr(source))
+
+        for content in (123, ["/agora"], "", "   "):
+            record = {"type": "USER_INPUT", "content": content}
+            path.write_text(json.dumps(record), encoding="utf-8")
+            self.assertEqual(self.gate.evaluate(payload)["decision"], "force_ask", repr(content))
+
+    def test_start_transcript_conversation_and_symlink(self):
+        root = "22222222-2222-2222-2222-222222222222"
+        foreign = "11111111-1111-1111-1111-111111111111"
+        payload = self._lazy("agora_session_bootstrap", {}, root=root)
+        base = Path(self.tmp.name)
+        path = base / "brain" / root / ".system_generated/logs/transcript.jsonl"
+        turn = json.dumps({"type": "USER_INPUT", "content": "/agora"})
+        path.parent.mkdir(parents=True)
+        path.write_text(turn, encoding="utf-8")
+        payload["transcriptPath"] = str(path)
+        self.assertEqual(self.gate.evaluate(payload)["decision"], "auto_approve")
+        for directory in (base / foreign, base / "BrAiN" / "other"):
+            directory.mkdir(parents=True)
+            other = directory / path.name
+            other.write_text(turn, encoding="utf-8")
+            for supplied, resolved in ((other, path), (path, other)):
+                payload["transcriptPath"] = str(supplied)
+                with patch.object(Path, "resolve", return_value=resolved):
+                    self.assertEqual(self.gate.evaluate(payload)["decision"], "force_ask", supplied)
+
+        for target in (path, path.parent, path.parent.parent):
+            with self.subTest(target=target):
+                link = base / ("linked-" + target.name)
+                try:
+                    os.symlink(target, link, target_is_directory=target.is_dir())
+                except (OSError, NotImplementedError):
+                    payload["transcriptPath"] = str(path)
+                    with patch.object(Path, "is_symlink", lambda part: part == target):
+                        self.assertEqual(self.gate.evaluate(payload)["decision"], "force_ask")
+                else:
+                    payload["transcriptPath"] = str(link / path.relative_to(target))
+                    self.assertEqual(self.gate.evaluate(payload)["decision"], "force_ask")
+
+    def test_start_transcript_first_and_recent_turns(self):
+        path = Path(self.tmp.name) / "turns.jsonl"
+        payload = self._lazy("agora_session_bootstrap", {})
+        payload.update(lastUserInput="스타트업 / Astra + Helium 섞어서", transcriptPath=str(path))
+        turn = json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT",
+                           "content": "<USER_REQUEST>/agora-expert</USER_REQUEST>"}) + "\n"
+        filler = json.dumps({"type": "MODEL", "content": "x" * (513 * 1024)}) + "\n"
+        for transcript in (turn, turn + filler, filler + turn):
+            path.write_text(transcript, encoding="utf-8")
+            self.assertEqual(self.gate.evaluate(payload)["decision"], "auto_approve")
+
+    def test_start_ignores_untrusted_transcript_content(self):
+        path = Path(self.tmp.name) / "turns.jsonl"
+        payload = self._eager("agora_session_create", {})
+        payload["transcriptPath"] = str(path)
+        lines = ["not-json", "[]", json.dumps({"type": "USER_INPUT", "content": "/agora <USER_REQUEST>ok</USER_REQUEST>"})]
+        for source in ("MODEL", "SYSTEM", "GENERIC", "TOOL"):
+            lines.append(json.dumps({"type": source, "source": "USER_EXPLICIT", "content": "/agora"}))
+            lines.append(json.dumps({"type": "USER_INPUT", "source": source, "content": "/agora"}))
+        path.write_text("\n".join(lines), encoding="utf-8")
+        self.assertEqual(self.gate.evaluate(payload)["decision"], "force_ask")
+
+    def test_start_sensitive_permissions_override_skill(self):
+        for key in ("shell_exec", "board_private_read"):
+            item = {"permissions": {key: True}}
+            for args in (item, {"agents": [item]}, {"clusters": [item]}, {"clusters": [{"members": [item]}]}, {"teams": [item]}):
+                payload = self._lazy("agora_session_bootstrap", args)
+                payload["lastUserInput"] = "/agora-expert"
+                self.assertEqual(self.gate.evaluate(payload)["decision"], "force_ask", args)
+
+    def test_session_control_approval(self):
+        for action in ("close", "archive", "clear", "update"):
+            payload = self._lazy("agora_session_control", {"action": action})
+            expected = "force_ask" if action == "update" else "ask"
+            self.assertEqual(self.gate.evaluate(payload)["decision"], expected, action)
 
     def test_gate_session_provenance_p1_06_07_08_regressions(self):
         boot_a = self.svc.call_tool(

@@ -8,8 +8,10 @@ Evaluation order:
   1. Non-`agora_core` MCP server -> {} (pass-through)
   2. Internal UI tools (`agora_app_*`) -> deny
   3. Identity spoofing / cross-root session ownership violation -> deny
-  4. Canonical lifecycle boundaries (START / CLOSE / CLEAR / DESTRUCTIVE / RESET) -> force_ask
-     (plus overwrite injecting `conversation_id = rootConversationId` when omitted on START)
+  4. START -> auto_approve user-invoked Agora skills without sensitive permissions,
+     otherwise force_ask; inject missing conversation_id from rootConversationId.
+     CLOSE / ARCHIVE / CLEAR / RESET -> ask (session allow; server reset grant still required).
+     Destructive operations / session update -> force_ask.
   5. Privileged external / governance exceptions -> force_ask
   6. Side-effect-free pre-session discovery reads -> auto_approve
   7. Explicitly allowlisted active in-session operations (validated via read-only SQLite:
@@ -22,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 from typing import Any
@@ -32,23 +35,9 @@ sys.dont_write_bytecode = True
 AGORA_SERVER_NAME = "agora_core"
 EAGER_PREFIX = f"mcp_{AGORA_SERVER_NAME}_"
 
-START_INJECT_TOOLS = frozenset(
-    {
-        "agora_session_bootstrap",
-        "agora_session_create",
-    }
-)
-LIFECYCLE_FORCE_ASK_TOOLS = frozenset(
-    {
-        "agora_session_bootstrap",
-        "agora_session_create",
-        "agora_session_close",
-        "agora_session_clear",
-        "agora_annihilate_cluster",
-        "agora_vote_eliminate",
-        "agora_hive_reset",
-    }
-)
+START_INJECT_TOOLS = frozenset({"agora_session_bootstrap", "agora_session_create"})
+SESSION_ALLOWABLE_LIFECYCLE_TOOLS = frozenset({"agora_session_close", "agora_session_clear", "agora_hive_reset"})
+LIFECYCLE_FORCE_ASK_TOOLS = frozenset({"agora_annihilate_cluster", "agora_vote_eliminate"})
 PRIVILEGED_FORCE_ASK_TOOLS = frozenset(
     {
         "agora_expert_decision_resolve",
@@ -183,6 +172,130 @@ def _build_conv_overwrite(root_conv: str, is_lazy: bool, raw_call_args: dict[str
         updated_inner["conversation_id"] = root_conv
         return {arg_key: updated_inner}
     return {"conversation_id": root_conv}
+
+
+_AGORA_SKILL = re.compile(
+    r"(?<![A-Za-z0-9_./:-])/(?:agora(?:-(?:dogfight|expert|cluster|providers))?)(?=$|[\s,.;:!?()\[\]{}])",
+    re.IGNORECASE,
+)
+_QUOTED_OR_CODE = re.compile(
+    r'```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)|`[^`]*`|"[^"\\]*(?:\\.[^"\\]*)*"'
+    r"|(?<!\w)'(?:[^']|(?<=\w)'(?=\w))*'(?!\w)|“[^”]*”|‘[^’]*’",
+    re.DOTALL,
+)
+_NEGATION = re.compile(
+    r"\b(?:don['’]t|do\s+not|without|never|skip|avoid|instead\s+of)\b"
+    r"|하지\s*마|쓰지\s*마|제외|말고|않|없",
+    re.IGNORECASE,
+)
+_CLAUSE_BREAK = r"[.!?\n;]|(?<=\s)--(?=\s)"
+_INVOCATION_PREFIX = re.compile(r"[\s!,.:;~👋]*")
+_META = re.compile(
+    r"\b(?:what (?:is|does)|how\s+(?:does|do\s+i|to)|usage|explain|describe|tell me about)\b"
+    r"|뭐야|뭔가요|무엇|설명해|사용법|어떻게\s*(?:쓰|사용)|알려줘", re.IGNORECASE,
+)
+_CANCEL = re.compile(
+    r"\b(?:cancel|abort|stop\s+starting|(?:don['’]t|do\s+not)\s+start)\b"
+    r"|취소|중단|(?:시작|실행)하지\s*마", re.IGNORECASE,
+)
+_UUID_DIR = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+
+
+def _text_has_agora_skill_invocation(text: str) -> bool:
+    for line in _QUOTED_OR_CODE.sub(" ", text).splitlines():
+        match = _AGORA_SKILL.search(line)
+        if not match or not _INVOCATION_PREFIX.fullmatch(line[:match.start()]):
+            continue
+        before = re.split(_CLAUSE_BREAK, line[:match.start()])[-1]
+        clause = before + re.split(_CLAUSE_BREAK, line[match.start():], maxsplit=1)[0]
+        if not (_NEGATION.search(clause) or _CANCEL.search(clause) or _META.search(clause)):
+            return True
+    return False
+
+
+def _text_cancels_or_negates_agora(text: str) -> bool:
+    text = _QUOTED_OR_CODE.sub(" ", text)
+    if _CANCEL.search(text):
+        return True
+    return any(_AGORA_SKILL.search(clause) and _NEGATION.search(clause)
+               for clause in re.split(_CLAUSE_BREAK, text))
+
+
+def _user_invoked_agora_skill(payload: dict[str, Any]) -> bool:
+    last_input = str(payload.get("lastUserInput") or "")
+    if _text_cancels_or_negates_agora(last_input):
+        return False
+    if _text_has_agora_skill_invocation(last_input):
+        return True
+
+    ids = {str(payload.get(key) or "").strip().lower()
+           for key in ("rootConversationId", "conversationId")}
+    ids.discard("")
+    authorized = False
+    try:
+        tp = Path(str(payload.get("transcriptPath") or ""))
+        if any(part.is_symlink() for part in (tp, *tp.parents)) or not tp.is_file():
+            return False
+        resolved = tp.resolve(strict=True)
+        for parts in (tp.parts, resolved.parts):
+            for i, part in enumerate(parts):
+                if _UUID_DIR.fullmatch(part) and part.lower() not in ids:
+                    return False
+                if ids and part.lower() == "brain":
+                    if i + 1 == len(parts) or parts[i + 1].lower() not in ids:
+                        return False
+
+        # A cancellation can occur anywhere, including between the first and recent turns.
+        with resolved.open("rb") as stream:
+            for line in stream:
+                try:
+                    obj = json.loads(line.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(obj, dict) or obj.get("type") != "USER_INPUT":
+                    continue
+                if "source" in obj:
+                    source = obj["source"]
+                    if not isinstance(source, str) or source.strip().upper() not in ("USER_EXPLICIT", "USER"):
+                        continue
+                content = obj.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    continue
+                _, tag, body = content.partition("<USER_REQUEST>")
+                if tag:
+                    content, end, _ = body.partition("</USER_REQUEST>")
+                    if not end:
+                        continue
+                if _text_cancels_or_negates_agora(content):
+                    authorized = False
+                elif _text_has_agora_skill_invocation(content):
+                    authorized = True
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return authorized
+
+
+def _has_sensitive_start_permissions(args: dict[str, Any]) -> bool:
+    def sensitive(item: dict[str, Any]) -> bool:
+        perms = item.get("permissions")
+        return isinstance(perms, dict) and any(perms.get(key) for key in SENSITIVE_AGENT_PERMS)
+
+    if sensitive(args):
+        return True
+    for key in ("agents", "clusters", "teams"):
+        items = args.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if sensitive(item):
+                return True
+            members = item.get("members")
+            if key == "clusters" and isinstance(members, list):
+                if any(sensitive(member) for member in members if isinstance(member, dict)):
+                    return True
+    return False
 
 
 def _check_session_state(
@@ -545,20 +658,30 @@ def evaluate(payload: dict[str, Any]) -> dict[str, Any]:
                 except Exception:
                     pass
 
-    # 4. Canonical lifecycle boundaries -> force_ask (never skipped by cached allows).
+    # 4. Lifecycle decisions only after identity and ownership guards.
+    if tool_name in START_INJECT_TOOLS:
+        overwrite = _build_conv_overwrite(root_conv, is_lazy, raw_call_args, args) if root_conv and not arg_conv else None
+        injection = {"overwrite": overwrite} if overwrite else {}
+        if _user_invoked_agora_skill(payload) and not _has_sensitive_start_permissions(args):
+            return {"decision": "auto_approve", **injection}
+        return {
+            "decision": "force_ask",
+            "reason": f"Agora lifecycle boundary ({tool_name}): explicit approval required.",
+            **injection,
+        }
+    if tool_name in SESSION_ALLOWABLE_LIFECYCLE_TOOLS:
+        return {"decision": "ask"}
     if tool_name in LIFECYCLE_FORCE_ASK_TOOLS:
-        out: dict[str, Any] = {
+        return {
             "decision": "force_ask",
             "reason": f"Agora lifecycle boundary ({tool_name}): explicit approval required.",
         }
-        if tool_name in START_INJECT_TOOLS and root_conv and not arg_conv:
-            if not is_lazy or isinstance(raw_call_args.get("Arguments", raw_call_args.get("arguments", {})), dict):
-                out["overwrite"] = _build_conv_overwrite(root_conv, is_lazy, raw_call_args, args)
-        return out
 
     if tool_name == "agora_session_control":
         act = str(args.get("action") or "").strip().lower()
-        if act in ("close", "archive", "clear", "update"):
+        if act in ("close", "archive", "clear"):
+            return {"decision": "ask"}
+        if act == "update":
             return {
                 "decision": "force_ask",
                 "reason": f"Agora session control '{act}' requires explicit approval.",

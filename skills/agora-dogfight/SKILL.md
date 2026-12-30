@@ -11,12 +11,28 @@ description: >-
 
 No neutral referee steps in mid-fight. No rounds. No unrequested turn limits. No Integrity HP bars. Fighters coordinate in isolated `#cluster:<id>` rooms and fight autonomously on `#public` until a core thesis genuinely collapses or every remaining active fighter accepts one concrete proposal.
 
-## Fast Path (2–3 Kickoff Calls; Autonomous by Default)
+## Pre-Bootstrap Intake (규모 자동 추산 & 모델 질의)
 
-> **Approval popups**: Agora's MCP-only `PreToolUse` gate (`scripts/mcp_approval_gate.py`) prompts once (`force_ask`) at lifecycle boundaries (`start` / `close` / `reset` and privileged ops) while auto-approving verified active in-session calls across Coordinator and `agy-native` subagents (no manual Settings allowlist needed).
+- 규모(인원/부서/진영 수)와 모델이 모두 지정되면 재질의 없이 바로 부트스트랩한다. 미지정 항목만 묻고, 둘 다 미지정이면 `ask_question` 1회로 묶는다.
+- 질의 전 반드시 `agora_list_models(refresh=true)`를 호출해 현재 연결된 `provider_id:model_id`만 제시한다. 임의 대체 금지(No Silent Fallback).
+- 규모 미지정 시 주제 난이도·범위를 분석해 아래 5개와 각각의 예상 진영 수·진영당 인원·역할 구성을 제시하고 최적안에 `(Recommended)`를 붙인다. 도그파이트에는 진영당 기준을 적용한다.
+  1. **적응형 (주제에 맞춤)** — 주제·요구사항에 따라 클러스터·역할·인원 자동 산정
+  2. **프리랜서 팀** — 초경량 1–2 클러스터 / 2–4명 (도그파이트: 진영당 1명)
+  3. **스타트업** — 민첩형 2–3 클러스터 / 4–6명 (도그파이트: 진영당 2명)
+  4. **중소** — 기능 분업형 3–4 클러스터 / 6–10명 (도그파이트: 진영당 3명)
+  5. **대기업** — 다부서 체계형 4–6+ 클러스터 / 10–18+명 (도그파이트: 진영당 4+명)
+- 모델 미지정 시 사용할 활성 모델을 묻고, 여러 프로바이더·모델(`agy-native`, `opencodex`, `codex-oauth`, `claude-cli`)을 역할·부서·진영별로 자유롭게 섞어 쓸 수 있음을 반드시 알린다.
 
-1. **Discover Connected Models (MCP Only)**
-   Call `agora_list_models(refresh=true)` (or `agora_probe_providers`). Exact active `provider_id:model_id` values are returned directly in text. **Never run shell/PowerShell/`curl`/`sidecar_api.py` to list models or read the board.**
+## MCP Approval Gate (`scripts/mcp_approval_gate.py`)
+
+- `agora_session_bootstrap` / `agora_session_create`: 사용자 스킬 호출(`/agora`, `/agora-dogfight`, `/agora-expert`, `/agora-cluster`, `/agora-providers`) 시 `auto_approve`. 호출이 없거나 `shell_exec`/`board_private_read`가 활성화되면 `force_ask`. 누락된 `conversation_id`는 현재 루트 ID로 자동 주입한다.
+- `agora_session_close`, `agora_session_clear`, `agora_hive_reset`, `agora_session_control(close/archive/clear)` → `ask` (이 세션에서 계속 허용 / Allow for this session). Hive Reset은 서버 `auth_gate.py`에서 별도 승인도 검증한다.
+- `agora_annihilate_cluster`, `agora_vote_eliminate`, `agora_session_control(update)`, `PRIVILEGED_FORCE_ASK_TOOLS`, 예산 증액·무제한 전환, 정책 외 runner 옵션 → `force_ask`. 검증된 활성 세션의 허용 작업은 자동 승인한다.
+
+## Fast Path (Autonomous by Default)
+
+1. **Confirm Scale & Models (MCP Only)**
+   Follow the intake above; reuse the live model results. **Never run shell/PowerShell/`curl`/`sidecar_api.py` to list models or read the board.**
 
 2. **Bootstrap Atomically (Auto-Starts Runner; Zero Arbiters)**
    Call `agora_session_bootstrap` once with:
