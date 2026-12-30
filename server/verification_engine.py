@@ -303,7 +303,7 @@ def submit_finding(
                     (reporter_agent_id, session_id),
                 ).fetchone()
             if agent_row is not None:
-                eff_perms = resolve_effective_permissions(conn, reporter_agent_id)["effective"]
+                eff_perms = resolve_effective_permissions(conn, reporter_agent_id, session_id=session_id)["effective"]
                 if not eff_perms.get("cluster_attack", False):
                     raise PermissionError(
                         f"PERMISSION_DENIED: cluster_attack revoked for agent {reporter_agent_id}"
@@ -952,8 +952,8 @@ def annihilate_cluster(
         external_cancelled = [str(r["agent_id"]) for r in agent_rows if r["provider_id"] != "agy-native"]
 
         conn.execute(
-            "UPDATE clusters SET status = 'annihilated', updated_at = ? WHERE cluster_id = ?",
-            (now, cluster_id),
+            "UPDATE clusters SET status = 'annihilated', updated_at = ? WHERE cluster_id = ? AND session_id = ?",
+            (now, cluster_id, session_id),
         )
         conn.execute(
             "UPDATE teams SET status = 'dissolved', updated_at = ? WHERE cluster_id = ? AND session_id = ?",
@@ -986,8 +986,8 @@ def annihilate_cluster(
                     }
                 )
                 conn.execute(
-                    "UPDATE clusters SET artifacts_json = ?, updated_at = ? WHERE cluster_id = ?",
-                    (json_dumps(absorbed), now, victor_cluster_id),
+                    "UPDATE clusters SET artifacts_json = ?, updated_at = ? WHERE cluster_id = ? AND session_id = ?",
+                    (json_dumps(absorbed), now, victor_cluster_id, session_id),
                 )
                 disposition_detail = f"absorbed_into:{victor_cluster_id}"
         elif disposition == "purge_worktree":

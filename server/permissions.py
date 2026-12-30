@@ -122,8 +122,14 @@ def _merge_layer(
                 )
 
 
-def resolve_effective_permissions(conn: sqlite3.Connection, agent_id: str) -> dict[str, Any]:
-    row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+def resolve_effective_permissions(
+    conn: sqlite3.Connection, agent_id: str, session_id: str | None = None,
+) -> dict[str, Any]:
+    if session_id is None:
+        session_id = unique_target_session(conn, "agent", agent_id)
+    row = conn.execute(
+        "SELECT * FROM agents WHERE session_id = ? AND agent_id = ?", (session_id, agent_id)
+    ).fetchone()
     if not row:
         raise PermissionErrorAgora(f"Agent not found: {agent_id}")
 
@@ -173,8 +179,8 @@ def resolve_effective_permissions(conn: sqlite3.Connection, agent_id: str) -> di
     crow = None
     if cluster_id:
         crow = conn.execute(
-            "SELECT posture_mode, permissions_json FROM clusters WHERE cluster_id = ?",
-            (cluster_id,),
+            "SELECT posture_mode, permissions_json FROM clusters WHERE session_id = ? AND cluster_id = ?",
+            (row["session_id"], cluster_id),
         ).fetchone()
 
     # Adversarial clusters in adversarial sessions allow cluster_attack by default,
@@ -189,8 +195,8 @@ def resolve_effective_permissions(conn: sqlite3.Connection, agent_id: str) -> di
     team_id = row["team_id"]
     if team_id:
         trow = conn.execute(
-            "SELECT permissions_json FROM teams WHERE team_id = ?",
-            (team_id,),
+            "SELECT permissions_json FROM teams WHERE session_id = ? AND team_id = ?",
+            (row["session_id"], team_id),
         ).fetchone()
         if trow:
             _merge_layer(effective, sources, json_loads(trow["permissions_json"], {}), f"team:{team_id}")
@@ -216,11 +222,28 @@ def resolve_effective_permissions(conn: sqlite3.Connection, agent_id: str) -> di
     }
 
 
-def _load_target(conn: sqlite3.Connection, target_kind: str, target_id: str) -> tuple[str, str, dict[str, Any], str]:
+def unique_target_session(conn: sqlite3.Connection, target_kind: str, target_id: str) -> str:
+    """Support legacy calls without a session only when the ID is unambiguous."""
+    table, pk = TARGET_TABLE_MAP[target_kind]
+    rows = conn.execute(f"SELECT session_id FROM {table} WHERE {pk} = ? LIMIT 2", (target_id,)).fetchall()
+    if not rows:
+        raise PermissionErrorAgora(f"{target_kind.capitalize()} not found: {target_id}")
+    if len(rows) > 1:
+        raise PermissionErrorAgora(f"Ambiguous {target_kind} {target_id!r}; provide session_id.")
+    return str(rows[0][0])
+
+
+def _load_target(
+    conn: sqlite3.Connection, target_kind: str, target_id: str, session_id: str,
+) -> tuple[str, str, dict[str, Any], str]:
     if target_kind not in TARGET_TABLE_MAP:
         raise PermissionErrorAgora(f"target_kind must be one of {sorted(TARGET_TABLE_MAP)}")
     table, pk = TARGET_TABLE_MAP[target_kind]
-    row = conn.execute(f"SELECT session_id, permissions_json FROM {table} WHERE {pk} = ?", (target_id,)).fetchone()
+    session_id = session_id or unique_target_session(conn, target_kind, target_id)
+    row = conn.execute(
+        f"SELECT session_id, permissions_json FROM {table} WHERE session_id = ? AND {pk} = ?",
+        (session_id, target_id),
+    ).fetchone()
     if not row:
         raise PermissionErrorAgora(f"{target_kind} not found: {target_id}")
     return table, pk, json_loads(row["permissions_json"], {}), str(row["session_id"])
@@ -241,10 +264,7 @@ def manage_permissions(
     if act not in ("grant", "revoke", "set", "create_custom", "delete_custom", "inspect"):
         raise PermissionErrorAgora(f"Unsupported permission action: {action!r}")
 
-    table, pk, current, owner_session_id = _load_target(conn, target_kind, target_id)
-    eff_session_id = session_id or owner_session_id
-    if owner_session_id != eff_session_id:
-        raise PermissionErrorAgora(f"{target_kind} {target_id!r} does not belong to session {eff_session_id!r}")
+    table, pk, current, session_id = _load_target(conn, target_kind, target_id, session_id)
 
     if act == "inspect":
         if target_kind == "agent":
@@ -252,7 +272,7 @@ def manage_permissions(
                 "target_kind": target_kind,
                 "target_id": target_id,
                 "overrides": current,
-                "resolved": resolve_effective_permissions(conn, target_id),
+                "resolved": resolve_effective_permissions(conn, target_id, session_id=session_id),
             }
         return {
             "target_kind": target_kind,
@@ -324,8 +344,8 @@ def manage_permissions(
 
     now = utc_now()
     conn.execute(
-        f"UPDATE {table} SET permissions_json = ?, updated_at = ? WHERE {pk} = ?",
-        (json_dumps(updated), now, target_id),
+        f"UPDATE {table} SET permissions_json = ?, updated_at = ? WHERE session_id = ? AND {pk} = ?",
+        (json_dumps(updated), now, session_id, target_id),
     )
     conn.execute(
         """
@@ -333,11 +353,11 @@ def manage_permissions(
             (session_id, target_kind, target_id, action, permissions_json, actor, reason, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (eff_session_id, target_kind, target_id, act, json_dumps(perms), actor, reason, now),
+        (session_id, target_kind, target_id, act, json_dumps(perms), actor, reason, now),
     )
     append_event(
         conn,
-        eff_session_id,
+        session_id,
         "permissions_updated",
         {
             "target_kind": target_kind,
@@ -357,5 +377,5 @@ def manage_permissions(
         "immutable_denied_targets": list(IMMUTABLE_DENIED_TARGETS),
     }
     if target_kind == "agent":
-        result["resolved"] = resolve_effective_permissions(conn, target_id)
+        result["resolved"] = resolve_effective_permissions(conn, target_id, session_id=session_id)
     return result

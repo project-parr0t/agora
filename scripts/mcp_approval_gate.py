@@ -278,15 +278,22 @@ def _resolve_authoritative_sessions(
     missing = False
     own_pk = _CREATE_OWN_PK_KEYS.get(tool_name, "")
 
+    def record_reference(table: str, pk_col: str, value: str, *, required: bool = True) -> None:
+        nonlocal missing
+        if explicit_sid and conn.execute(
+            f"SELECT 1 FROM {table} WHERE session_id = ? AND {pk_col} = ?", (explicit_sid, value)
+        ).fetchone():
+            return  # The requested session is already in sids; other owners are irrelevant.
+        owners = conn.execute(f"SELECT session_id FROM {table} WHERE {pk_col} = ?", (value,)).fetchall()
+        if not owners and required:
+            missing = True
+        sids.update(str(row["session_id"]) for row in owners)
+
     for arg_key, table, pk_col in _ENTITY_LOOKUPS:
         val = str(args.get(arg_key) or "").strip()
         if not val:
             continue
-        r = conn.execute(f"SELECT session_id FROM {table} WHERE {pk_col} = ? LIMIT 1", (val,)).fetchone()
-        if r:
-            sids.add(str(r["session_id"]))
-        elif arg_key != own_pk:
-            missing = True
+        record_reference(table, pk_col, val, required=arg_key != own_pk)
 
     if tool_name == "agora_agent_update":
         batch = args.get("batch")
@@ -299,11 +306,7 @@ def _resolve_authoritative_sessions(
                 if not baid:
                     missing = True
                     continue
-                r = conn.execute("SELECT session_id FROM agents WHERE agent_id = ? LIMIT 1", (baid,)).fetchone()
-                if r:
-                    sids.add(str(r["session_id"]))
-                else:
-                    missing = True
+                record_reference("agents", "agent_id", baid)
 
     if tool_name == "agora_dispatch_external" and "agent_ids" in args:
         agent_ids = args.get("agent_ids")
@@ -315,11 +318,7 @@ def _resolve_authoritative_sessions(
                     missing = True
                     continue
                 daid = raw_aid.strip()
-                r = conn.execute("SELECT session_id FROM agents WHERE agent_id = ? LIMIT 1", (daid,)).fetchone()
-                if r:
-                    sids.add(str(r["session_id"]))
-                else:
-                    missing = True
+                record_reference("agents", "agent_id", daid)
 
     if tool_name == "agora_expert_work_create" and "depends_on" in args and args.get("depends_on") is not None:
         deps = args.get("depends_on")
@@ -344,17 +343,9 @@ def _resolve_authoritative_sessions(
             if scope_kind == "session":
                 sids.add(scope_id)
             elif scope_kind == "cluster":
-                r = conn.execute("SELECT session_id FROM clusters WHERE cluster_id = ? LIMIT 1", (scope_id,)).fetchone()
-                if r:
-                    sids.add(str(r["session_id"]))
-                else:
-                    missing = True
+                record_reference("clusters", "cluster_id", scope_id)
             elif scope_kind == "team":
-                r = conn.execute("SELECT session_id FROM teams WHERE team_id = ? LIMIT 1", (scope_id,)).fetchone()
-                if r:
-                    sids.add(str(r["session_id"]))
-                else:
-                    missing = True
+                record_reference("teams", "team_id", scope_id)
 
     return (sids, missing)
 

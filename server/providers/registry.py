@@ -63,7 +63,7 @@ def _check_token_budget(
                     """
                     SELECT COALESCE(SUM(pr.input_tokens + pr.output_tokens), 0) AS s
                     FROM provider_runs pr
-                    JOIN agents a ON a.agent_id = pr.agent_id
+                    JOIN agents a ON a.session_id = pr.session_id AND a.agent_id = pr.agent_id
                     WHERE pr.session_id = ? AND a.cluster_id = ?
                     """,
                     (session_id, cluster_id),
@@ -166,7 +166,7 @@ def _scan_visible_posts(
     return out, has_more, next_cursor
 
 
-def _release_agent_lease(conn: sqlite3.Connection, agent_id: str, lease_id: str, now: str) -> None:
+def _release_agent_lease(session_id: str, conn: sqlite3.Connection, agent_id: str, lease_id: str, now: str) -> None:
     """Release an agent lease conditionally, restoring working->idle while preserving terminal states."""
     if not lease_id:
         return
@@ -176,9 +176,9 @@ def _release_agent_lease(conn: sqlite3.Connection, agent_id: str, lease_id: str,
         SET status = CASE WHEN status = 'working' AND lease_id = ? THEN 'idle' ELSE status END,
             lease_id = CASE WHEN lease_id = ? THEN '' ELSE lease_id END,
             updated_at = ?
-        WHERE agent_id = ? AND lease_id = ?
+        WHERE agent_id = ? AND session_id = ? AND lease_id = ?
         """,
-        (lease_id, lease_id, now, agent_id, lease_id),
+        (lease_id, lease_id, now, agent_id, session_id, lease_id),
     )
 
 
@@ -1185,10 +1185,17 @@ class ProviderRegistry:
                     return {"agent_id": agent_id, "ok": False, "busy": True, "error": "AGENT_BUSY: concurrent claim failed."}
                 claimed = True
 
-                perms = resolve_effective_permissions(conn, agent_id)["effective"]
+                perms = resolve_effective_permissions(conn, agent_id, session_id=session_id)["effective"]
                 agent_role = _resolve_effective_agent_role(conn, session_id, agent_id, str(agent["role"] or "worker"))
-                compiled = compile_agent_prompt(conn, agent_id, provider_capabilities=st.get("capabilities"))
-                ws_root = str(agent["workspace_path"] or session["workspace_root"] or "")
+                compiled = compile_agent_prompt(
+                    conn, agent_id, provider_capabilities=st.get("capabilities"), session_id=session_id
+                )
+                # Revalidate stored paths (including legacy rows) at the dispatch boundary.
+                from ..hive_db import resolve_safe_workspace_root
+                data_dir = Path(db_path).resolve().parent
+                ws_root = resolve_safe_workspace_root(str(session["workspace_root"] or ""), data_dir=data_dir)
+                if ws_root and agent["workspace_path"]:
+                    ws_root = resolve_safe_workspace_root(str(agent["workspace_path"]), data_dir=data_dir)
 
                 last_read = int(agent["last_read_seq"] or 0)
                 recent_posts, _, max_seen_seq = _scan_visible_posts(conn, session_id, agent_id, last_read, 25)
@@ -1399,7 +1406,7 @@ class ProviderRegistry:
                 now = utc_now()
                 if cancel_event is not None and cancel_event.is_set():
                     if claimed:
-                        _release_agent_lease(conn2, agent_id, lease_id, now)
+                        _release_agent_lease(session_id, conn2, agent_id, lease_id, now)
                     return {
                         "agent_id": agent_id,
                         "ok": False,
@@ -1415,7 +1422,7 @@ class ProviderRegistry:
                 cur_gen = int(s_chk["execution_generation"] or 1) if s_chk and "execution_generation" in s_chk.keys() else -1
                 if not s_chk or cur_gen != exec_gen:
                     if claimed:
-                        _release_agent_lease(conn2, agent_id, lease_id, now)
+                        _release_agent_lease(session_id, conn2, agent_id, lease_id, now)
                     return {
                         "agent_id": agent_id,
                         "ok": False,
@@ -1500,8 +1507,8 @@ class ProviderRegistry:
                     )
                     if cluster_id:
                         conn2.execute(
-                            "UPDATE clusters SET tokens_used = tokens_used + ?, updated_at = ? WHERE cluster_id = ?",
-                            (total_tok, now, cluster_id),
+                            "UPDATE clusters SET tokens_used = tokens_used + ?, updated_at = ? WHERE session_id = ? AND cluster_id = ?",
+                            (total_tok, now, session_id, cluster_id),
                         )
 
                     post_budget_hit = _check_token_budget(conn2, session_id, cluster_id, pid, cfg)
@@ -1591,7 +1598,7 @@ class ProviderRegistry:
                         "elapsed_ms": res.elapsed_ms,
                     }
 
-                _release_agent_lease(conn2, agent_id, lease_id, now)
+                _release_agent_lease(session_id, conn2, agent_id, lease_id, now)
                 return {
                     "agent_id": agent_id,
                     "ok": False,
@@ -1605,7 +1612,7 @@ class ProviderRegistry:
                     conn_clean = connect_db(db_path)
                     try:
                         with write_transaction(conn_clean):
-                            _release_agent_lease(conn_clean, agent_id, lease_id, utc_now())
+                            _release_agent_lease(session_id, conn_clean, agent_id, lease_id, utc_now())
                     finally:
                         conn_clean.close()
                 except Exception as clean_exc:
@@ -1708,8 +1715,7 @@ class AutonomousSessionRunner:
     """Event-driven asynchronous autonomous runner for external Agora agents.
 
     Zero rounds, zero coordinator directives, and UNLIMITED turns/runtime by default
-    (terminates only on genuine conclusion, session close, configured token budget,
-    explicit stop, or an explicit user-supplied positive cap).
+    (subject to session termination, stop requests, budgets, and stall breakers).
     """
 
     def __init__(
@@ -1723,6 +1729,9 @@ class AutonomousSessionRunner:
         max_total_turns: int | None = None,
         max_runtime_sec: float | None = None,
         idle_nudge_sec: float = 10.0,
+        max_idle_nudges: int = 3,
+        native_wait_timeout_sec: float = 180.0,
+        no_progress_timeout_sec: float | None = 300.0,
         poll_interval_sec: float = 0.6,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
@@ -1736,6 +1745,10 @@ class AutonomousSessionRunner:
         self.max_total_turns: int | None = raw_turns if raw_turns > 0 else None
         self.max_runtime_sec: float | None = raw_rt if raw_rt > 0 else None
         self.idle_nudge_sec = max(2.0, float(idle_nudge_sec))
+        self.max_idle_nudges = max(0, int(max_idle_nudges))
+        self.native_wait_timeout_sec = max(0.0, float(native_wait_timeout_sec))
+        timeout = float(no_progress_timeout_sec) if no_progress_timeout_sec is not None else 0.0
+        self.no_progress_timeout_sec = None if timeout <= 0 else max(0.05, timeout)
         self.poll_interval_sec = max(0.2, float(poll_interval_sec))
         self.on_event = on_event
 
@@ -1752,6 +1765,9 @@ class AutonomousSessionRunner:
         self.started_at = 0.0
         self.last_progress_at = 0.0
         self.last_error = ""
+        self.consecutive_failures: int = 0
+        self.last_error_at: str = ""
+        self.consecutive_nudges: int = 0
         self.agent_errors: dict[str, str] = {}
         self.disabled_agents: dict[str, str] = {}
         self.retry_after_sec: dict[str, float] = {}
@@ -1769,6 +1785,9 @@ class AutonomousSessionRunner:
                 self.stopping = False
                 self.stopped_reason = ""
                 self.last_error = ""
+                self.consecutive_failures = 0
+                self.last_error_at = ""
+                self.consecutive_nudges = 0
                 self.agent_errors.clear()
                 self.disabled_agents.clear()
                 self.retry_after_sec.clear()
@@ -1838,9 +1857,13 @@ class AutonomousSessionRunner:
                 "max_concurrent": self.max_concurrent,
                 "max_total_turns": self.max_total_turns,
                 "max_runtime_sec": self.max_runtime_sec,
+                "no_progress_timeout_sec": self.no_progress_timeout_sec,
                 "elapsed_sec": elapsed,
                 "idle_sec": idle_sec,
                 "last_error": self.last_error,
+                "last_error_at": self.last_error_at,
+                "consecutive_failures": self.consecutive_failures,
+                "consecutive_nudges": self.consecutive_nudges,
                 "agent_errors": dict(self.agent_errors),
                 "disabled_agents": dict(self.disabled_agents),
                 "retry_after_sec": retry_map,
@@ -1854,13 +1877,16 @@ class AutonomousSessionRunner:
                 pass
 
     def _loop(self) -> None:
-        from ..dogfight import is_dogfight_session
+        from ..dogfight import compute_active_proposal_status, is_dogfight_session
         from ..topology import compute_wakeup_plan
 
         in_flight: dict[str, Future[dict[str, Any]]] = {}
         review_claims: dict[tuple[str, str], str] = {}
         abandoned_retries: dict[tuple[str, str], int] = {}
         last_activity_ts = time.monotonic()
+        previous_progress = None
+        last_protocol_progress_ts = time.monotonic()
+        native_block_since: float | None = None
         retry_deadlines: dict[str, float] = {}
         fail_counts: dict[str, int] = {}
         disabled: dict[str, str] = {}
@@ -1896,6 +1922,7 @@ class AutonomousSessionRunner:
                         retry_deadlines.pop(aid, None)
                         with self._lock:
                             self.turns_completed += 1
+                            self.consecutive_failures = 0
                             self.last_progress_at = now_done
                             self.agent_errors.pop(aid, None)
                             self.retry_after_sec.pop(aid, None)
@@ -1903,6 +1930,8 @@ class AutonomousSessionRunner:
                         err_txt = redact_diagnostic_text(res.get("error") or "unknown error")
                         with self._lock:
                             self.turns_failed += 1
+                            self.consecutive_failures += 1
+                            self.last_error_at = utc_now()
                             self.last_error = err_txt
                             self.agent_errors[aid] = err_txt
                         if res.get("budget_exceeded"):
@@ -2008,6 +2037,7 @@ class AutonomousSessionRunner:
                         }
                         for rk in [k for k in review_claims.keys() if k not in active_review_keys]:
                             review_claims.pop(rk, None)
+                    blocked_on_native_votes = False
                     if is_df:
                         df_row = conn.execute(
                             "SELECT terminal_status FROM dogfight_state WHERE session_id = ?", (self.session_id,)
@@ -2016,6 +2046,33 @@ class AutonomousSessionRunner:
                         if term != "IN_PROGRESS":
                             self.stopped_reason = term
                             break
+                        proposal = compute_active_proposal_status(conn, self.session_id)
+                        agreements = tuple(sorted(
+                            (aid, seq) for seq, voters in proposal["votes_by_seq"].items() for aid in voters
+                        ))
+                        pending = {proposal["providers"][aid] for aid in proposal["pending_voters"]}
+                        blocked_on_native_votes = pending == {"agy-native"}
+                        latest_proposal_seq = conn.execute(
+                            "SELECT COALESCE(MAX(seq), 0) FROM posts WHERE session_id = ? "
+                            "AND LOWER(post_type) = 'proposal' AND LOWER(channel) IN ('#public','#main','#arena')",
+                            (self.session_id,),
+                        ).fetchone()[0]
+                        progress = (term, proposal["leading_proposal_seq"], latest_proposal_seq,
+                                    agreements, proposal["fighter_statuses"])
+                    else:
+                        progress = (s_status, tuple(sorted((w["work_id"], w["status"]) for w in wi_all)))
+
+                    if progress != previous_progress:
+                        now_m = time.monotonic()
+                        last_protocol_progress_ts = now_m
+                        with self._lock:
+                            self.consecutive_nudges = 0
+                        native_block_since = None
+                        previous_progress = progress
+                    if not blocked_on_native_votes:
+                        native_block_since = None
+                    elif native_block_since is None:
+                        native_block_since = time.monotonic()
                     if self.max_total_turns is not None and (self.turns_completed + self.turns_failed) >= self.max_total_turns:
                         self.stopped_reason = "MAX_TOTAL_TURNS"
                         break
@@ -2165,6 +2222,19 @@ class AutonomousSessionRunner:
                         free_slots = min(free_slots, max(0, rem_turns))
                     now_m = time.monotonic()
 
+                    if native_block_since is not None and now_m - native_block_since >= self.native_wait_timeout_sec:
+                        self.stopped_reason = "BLOCKED_ON_NATIVE_VOTERS"
+                        break
+
+                    if (
+                        is_df
+                        and not blocked_on_native_votes
+                        and self.no_progress_timeout_sec is not None
+                        and (now_m - last_protocol_progress_ts) >= self.no_progress_timeout_sec
+                    ):
+                        self.stopped_reason = "STALLED_NO_PROGRESS"
+                        break
+
                     submitted: list[str] = []
                     for item in ext_w:
                         if free_slots <= 0:
@@ -2201,15 +2271,19 @@ class AutonomousSessionRunner:
                             abandoned_retries[akey] = abandoned_retries.get(akey, 0) + 1
                         free_slots -= 1
 
-                    # Anti-stall nudge ONLY when truly idle (zero in-flight, zero pending mentions, and no active/native-owned pending work).
+                    # Nudge only when truly idle and not awaiting native votes.
                     if (
-                        not in_flight
+                        not blocked_on_native_votes
+                        and not in_flight
                         and not ext_w
                         and not agy_w
                         and not has_pending_execution
                         and (now_m - last_activity_ts) >= self.idle_nudge_sec
                         and free_slots > 0
                     ):
+                        if self.consecutive_nudges >= self.max_idle_nudges:
+                            self.stopped_reason = "STALLED_NO_PROGRESS"
+                            break
                         cands = conn.execute(
                             """
                             SELECT a.agent_id, a.provider_id
@@ -2253,6 +2327,8 @@ class AutonomousSessionRunner:
                                 require_board_tools=True,
                             )
                             submitted.append(aid)
+                            with self._lock:
+                                self.consecutive_nudges += 1
                             last_activity_ts = now_m
                             break
 

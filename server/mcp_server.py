@@ -84,6 +84,7 @@ from server.hive_db import (  # noqa: E402
     connect_db,
     db_path_for_dir,
     get_default_data_dir,
+    resolve_safe_workspace_root as _resolve_safe_workspace_root,
     get_hive_meta,
     init_db,
     json_dumps,
@@ -99,6 +100,7 @@ from server.permissions import (  # noqa: E402
     IMMUTABLE_DENIED_TARGETS,
     manage_permissions,
     resolve_effective_permissions,
+    unique_target_session,
 )
 from server.prompt_compiler import compile_agent_prompt  # noqa: E402
 from server.providers.base import (  # noqa: E402
@@ -378,11 +380,13 @@ class AgoraService:
                         ad["permission_overrides"] = json_loads(ad.pop("permissions_json", "{}"), {})
                         ad["metadata"] = json_loads(ad.pop("metadata_json", "{}"), {})
                         try:
-                            ad["effective_permissions"] = resolve_effective_permissions(conn, ad["agent_id"])["effective"]
+                            ad["effective_permissions"] = resolve_effective_permissions(
+                                conn, ad["agent_id"], session_id=active_sid
+                            )["effective"]
                         except Exception:
                             ad["effective_permissions"] = dict(DEFAULT_PERMISSIONS)
                         try:
-                            compiled = compile_agent_prompt(conn, ad["agent_id"])
+                            compiled = compile_agent_prompt(conn, ad["agent_id"], session_id=active_sid)
                             ad["prompt_layers"] = compiled["layers"]
                             ad["prompt_sha256"] = compiled["sha256"]
                             ad["topology_kind"] = compiled["topology_kind"]
@@ -864,9 +868,10 @@ class AgoraService:
             },
             {
                 "name": "agora_agent_update",
-                "description": "Update one agent (agent_id + updates) or multiple agents atomically (batch: [{agent_id, updates}]).",
+                "description": "Update one agent (agent_id + updates) or multiple agents atomically (batch: [{agent_id, updates}]). updates.model_id and optional provider_id require a non-working agent with no posts.",
                 "inputSchema": _schema(
                     {
+                        "session_id": {"type": "string"},
                         "agent_id": {"type": "string"},
                         "updates": {"type": "object"},
                         "batch": {
@@ -898,7 +903,7 @@ class AgoraService:
             {
                 "name": "agora_compile_prompt",
                 "description": "Compile the 4-layer prompt (L0 Swarm Base -> L1 Team/Cluster Doctrine -> L2 Role -> L3 Brief/Capabilities) for an agent.",
-                "inputSchema": _schema({"agent_id": {"type": "string"}}, ["agent_id"]),
+                "inputSchema": _schema({"session_id": {"type": "string"}, "agent_id": {"type": "string"}}, ["agent_id"]),
             },
             {
                 "name": "agora_post",
@@ -1530,7 +1535,7 @@ class AgoraService:
                     str(p.get("elimination_mode") or ("voluntary_surrender" if is_df else "manual_approval"))
                 )
                 ver_mode = str(p.get("verification_mode") or ("claims_findings" if preset == "nway_competition" else "findings_gates"))
-                ws_root_default = str(p.get("workspace_root") or os.getcwd())
+                ws_root_default = _resolve_safe_workspace_root(str(p.get("workspace_root") or ""))
                 compile_prompts = bool(p.get("compile_prompts", True))
                 include_native_prompts_in_text = bool(p.get("include_native_prompts_in_text", True))
                 is_expert = preset.strip().lower() == "expert_system"
@@ -1655,7 +1660,7 @@ class AgoraService:
                         """,
                         (
                             sid, str(p["title"]), str(p.get("goal") or ""), preset, ws_root_default, conv_id,
-                            int(p.get("max_concurrent_active") or 6), int(p.get("max_mentions_per_post") or 6),
+                            int(p.get("max_concurrent_active") or 6), int(p["max_mentions_per_post"]) if p.get("max_mentions_per_post") is not None else 6,
                             allow_adv, ver_mode, elim_mode, int(p.get("defense_window_turns") or 2),
                             float(p.get("vote_quorum_ratio") or 0.66), 1 if p.get("read_only") else 0,
                             int(p.get("token_budget") or 0), json_dumps(meta_init), now, now,
@@ -1675,7 +1680,9 @@ class AgoraService:
                         ws_policy = str(cs.get("workspace_policy") or "inherit")
                         ws_path = str(cs.get("workspace_path") or "").strip()
                         if ws_policy == "worktree" and not ws_path:
-                            cand_root = str(cs.get("workspace_root") or ws_root_default or os.getcwd()).strip()
+                            cand_root = _resolve_safe_workspace_root(str(cs.get("workspace_root") or ws_root_default))
+                            if not cand_root:
+                                raise ValueError("A safe workspace_root is required for worktree creation.")
                             ws_path = create_cluster_worktree(cand_root, self.worktrees_dir, sid, cid)
                         conn.execute(
                             """
@@ -1692,7 +1699,7 @@ class AgoraService:
                             ),
                         )
                         append_event(conn, sid, "cluster_created", {"cluster_id": cid, "name": cs["_name"]})
-                        crow = dict(conn.execute("SELECT * FROM clusters WHERE cluster_id = ?", (cid,)).fetchone())
+                        crow = dict(conn.execute("SELECT * FROM clusters WHERE session_id = ? AND cluster_id = ?", (sid, cid)).fetchone())
                         crow.pop("integrity_hp", None)
                         crow.pop("max_integrity_hp", None)
                         created_clusters.append(crow)
@@ -1715,7 +1722,7 @@ class AgoraService:
                             ),
                         )
                         append_event(conn, sid, "team_created", {"team_id": tid, "cluster_id": cid, "name": ts["name"]})
-                        created_teams.append(dict(conn.execute("SELECT * FROM teams WHERE team_id = ?", (tid,)).fetchone()))
+                        created_teams.append(dict(conn.execute("SELECT * FROM teams WHERE session_id = ? AND team_id = ?", (sid, tid)).fetchone()))
 
                     for rel in raw_relations:
                         if not isinstance(rel, dict):
@@ -1763,18 +1770,18 @@ class AgoraService:
                             ),
                         )
                         if cid and role == "cluster_lead":
-                            conn.execute("UPDATE clusters SET lead_agent_id = ? WHERE cluster_id = ?", (aid, cid))
+                            conn.execute("UPDATE clusters SET lead_agent_id = ? WHERE session_id = ? AND cluster_id = ?", (aid, sid, cid))
                         if tid and role == "team_lead":
-                            conn.execute("UPDATE teams SET lead_agent_id = ? WHERE team_id = ?", (aid, tid))
+                            conn.execute("UPDATE teams SET lead_agent_id = ? WHERE session_id = ? AND team_id = ?", (aid, sid, tid))
                         if is_df:
                             register_dogfight_fighter(conn, sid, aid, cid, role)
                         append_event(conn, sid, "agent_registered", {"agent_id": aid, "provider_id": pid, "model_id": mid, "cluster_id": cid, "team_id": tid})
                         entry: dict[str, Any] = {
-                            "agent": dict(conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone())
+                            "agent": dict(conn.execute("SELECT * FROM agents WHERE session_id = ? AND agent_id = ?", (sid, aid)).fetchone())
                         }
                         if compile_prompts:
                             entry["compiled_prompt"] = compile_agent_prompt(
-                                conn, aid, provider_capabilities=probed_map.get(pid, {}).get("capabilities")
+                                conn, aid, provider_capabilities=probed_map.get(pid, {}).get("capabilities"), session_id=sid
                             )
                         created_agents.append(entry)
 
@@ -1883,9 +1890,9 @@ class AgoraService:
                         for ca in created_agents:
                             aid_c = str(ca["agent"]["agent_id"])
                             pid_c = str(ca["agent"]["provider_id"])
-                            ca["agent"] = dict(conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid_c,)).fetchone())
+                            ca["agent"] = dict(conn.execute("SELECT * FROM agents WHERE session_id = ? AND agent_id = ?", (sid, aid_c)).fetchone())
                             ca["compiled_prompt"] = compile_agent_prompt(
-                                conn, aid_c, provider_capabilities=probed_map.get(pid_c, {}).get("capabilities")
+                                conn, aid_c, provider_capabilities=probed_map.get(pid_c, {}).get("capabilities"), session_id=sid
                             )
 
                     op = p.get("opening_post")
@@ -2031,10 +2038,10 @@ class AgoraService:
                         str(p["title"]),
                         str(p.get("goal") or ""),
                         preset,
-                        str(p.get("workspace_root") or os.getcwd()),
+                        _resolve_safe_workspace_root(str(p.get("workspace_root") or "")),
                         conv_id,
                         int(p.get("max_concurrent_active") or 6),
-                        int(p.get("max_mentions_per_post") or 6),
+                        int(p["max_mentions_per_post"]) if p.get("max_mentions_per_post") is not None else 6,
                         allow_adv,
                         ver_mode,
                         elim_mode,
@@ -2278,11 +2285,11 @@ class AgoraService:
                         "SELECT workspace_root FROM sessions WHERE session_id = ?",
                         (sid,),
                     ).fetchone()
-                    candidate_root = (
-                        str(p.get("workspace_root") or "").strip()
-                        or (str(srow["workspace_root"] or "").strip() if srow else "")
-                        or os.getcwd()
+                    candidate_root = _resolve_safe_workspace_root(
+                        str(p.get("workspace_root") or (srow["workspace_root"] if srow else "") or "")
                     )
+                    if not candidate_root:
+                        raise ValueError("A safe workspace_root is required for worktree creation.")
                     ws_path = create_cluster_worktree(candidate_root, self.worktrees_dir, sid, cid)
                 conn.execute(
                     """
@@ -2291,7 +2298,7 @@ class AgoraService:
                          posture_mode, dispatch_policy, verification_status,
                          token_budget, status, permissions_json, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?, 'active', ?, ?, ?)
-                    ON CONFLICT(cluster_id) DO UPDATE SET
+                    ON CONFLICT(session_id, cluster_id) DO UPDATE SET
                         name = excluded.name,
                         mission = excluded.mission,
                         posture_mode = excluded.posture_mode,
@@ -2317,7 +2324,7 @@ class AgoraService:
                     ),
                 )
                 append_event(conn, sid, "cluster_created", {"cluster_id": cid, "name": p["name"]})
-                crow = dict(conn.execute("SELECT * FROM clusters WHERE cluster_id = ?", (cid,)).fetchone())
+                crow = dict(conn.execute("SELECT * FROM clusters WHERE session_id = ? AND cluster_id = ?", (sid, cid)).fetchone())
                 crow.pop("integrity_hp", None)
                 crow.pop("max_integrity_hp", None)
                 return _tool_result(f"Cluster {cid} ({p['name']}) ready.", crow)
@@ -2363,7 +2370,7 @@ class AgoraService:
                         (team_id, session_id, cluster_id, name, alignment_json, mention_policy,
                          quorum_k, private_room_enabled, status, permissions_json, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
-                    ON CONFLICT(team_id) DO UPDATE SET
+                    ON CONFLICT(session_id, team_id) DO UPDATE SET
                         cluster_id = excluded.cluster_id,
                         name = excluded.name,
                         alignment_json = excluded.alignment_json,
@@ -2390,7 +2397,7 @@ class AgoraService:
                 append_event(conn, sid, "team_created", {"team_id": tid, "cluster_id": p.get("cluster_id"), "name": p["name"]})
                 return _tool_result(
                     f"Team {tid} ({p['name']}) ready.",
-                    dict(conn.execute("SELECT * FROM teams WHERE team_id = ?", (tid,)).fetchone()),
+                    dict(conn.execute("SELECT * FROM teams WHERE session_id = ? AND team_id = ?", (sid, tid)).fetchone()),
                 )
             finally:
                 conn.close()
@@ -2433,16 +2440,16 @@ class AgoraService:
                     ),
                 )
                 if cid and role == "cluster_lead":
-                    conn.execute("UPDATE clusters SET lead_agent_id = ? WHERE cluster_id = ?", (aid, cid))
+                    conn.execute("UPDATE clusters SET lead_agent_id = ? WHERE session_id = ? AND cluster_id = ?", (aid, sid, cid))
                 if tid and role == "team_lead":
-                    conn.execute("UPDATE teams SET lead_agent_id = ? WHERE team_id = ?", (aid, tid))
+                    conn.execute("UPDATE teams SET lead_agent_id = ? WHERE session_id = ? AND team_id = ?", (aid, sid, tid))
                 register_dogfight_fighter(conn, sid, aid, cid, role)
-                compiled = compile_agent_prompt(conn, aid)
+                compiled = compile_agent_prompt(conn, aid, session_id=sid)
                 append_event(conn, sid, "agent_registered", {"agent_id": aid, "provider_id": pid, "model_id": mid, "cluster_id": cid, "team_id": tid})
                 return _tool_result(
                     f"Registered {aid} ({p['display_name']}) on {pid}:{mid} (topology={compiled['topology_kind']}).",
                     {
-                        "agent": dict(conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()),
+                        "agent": dict(conn.execute("SELECT * FROM agents WHERE session_id = ? AND agent_id = ?", (sid, aid)).fetchone()),
                         "compiled_prompt": compiled,
                     },
                 )
@@ -2452,7 +2459,8 @@ class AgoraService:
         if name == "agora_agent_update":
             conn = self._conn()
             try:
-                allowed = {"display_name", "role", "cluster_id", "team_id", "effort", "brief", "runtime_handle", "status", "workspace_mode", "workspace_path"}
+                allowed = {"display_name", "role", "cluster_id", "team_id", "effort", "brief", "runtime_handle",
+                           "status", "workspace_mode", "workspace_path", "model_id", "provider_id"}
                 raw_batch = p.get("batch")
                 if raw_batch is not None:
                     if not isinstance(raw_batch, list) or not raw_batch:
@@ -2475,7 +2483,10 @@ class AgoraService:
                     bad_keys = sorted(k for k in upd if k not in allowed)
                     if bad_keys:
                         raise ValueError(f"Unsupported agent update key(s) for {aid}: {bad_keys}. Allowed: {sorted(allowed)}.")
-                    arow_upd = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+                    sid = str(p.get("session_id") or "").strip() or unique_target_session(conn, "agent", aid)
+                    arow_upd = conn.execute(
+                        "SELECT * FROM agents WHERE session_id = ? AND agent_id = ?", (sid, aid)
+                    ).fetchone()
                     if not arow_upd:
                         raise ValueError(f"Agent not found: {aid}")
                     if "role" in upd and is_dogfight_session(conn, str(arow_upd["session_id"])):
@@ -2486,18 +2497,37 @@ class AgoraService:
                 updated_rows: list[dict[str, Any]] = []
                 with write_transaction(conn):
                     for aid, upd, arow_upd in prepared:
+                        sid = str(arow_upd["session_id"])
+                        if "model_id" in upd or "provider_id" in upd:
+                            current = conn.execute(
+                                "SELECT provider_id, status FROM agents WHERE session_id = ? AND agent_id = ?",
+                                (sid, aid),
+                            ).fetchone()
+                            if not current or current["status"] == "working" or arow_upd["status"] == "working":
+                                raise ValueError(f"Cannot change model while agent {aid} is working.")
+                            if conn.execute(
+                                "SELECT COUNT(*) FROM posts WHERE session_id = ? AND author_agent_id = ?",
+                                (sid, aid),
+                            ).fetchone()[0]:
+                                raise ValueError(f"Cannot change model after agent {aid} has posted.")
+                            pid = str(upd.get("provider_id", current["provider_id"]) or "").strip()
+                            mid = str(upd.get("model_id") or "").strip()
+                            if not pid or not mid:
+                                raise ValueError("Model changes require a nonempty provider and model_id.")
+                            self.registry.assert_model_available(conn, pid, mid)
+                            upd = {**upd, "provider_id": pid, "model_id": mid}
                         cols = [f"{k} = ?" for k in upd]
                         vals = [upd[k] for k in upd]
                         cols.append("updated_at = ?")
-                        vals.extend([now, aid])
-                        conn.execute(f"UPDATE agents SET {', '.join(cols)} WHERE agent_id = ?", vals)
+                        vals.extend([now, sid, aid])
+                        conn.execute(f"UPDATE agents SET {', '.join(cols)} WHERE session_id = ? AND agent_id = ?", vals)
                         rh = str(upd.get("runtime_handle") or "").strip()
-                        if rh and str(arow_upd["provider_id"]) == "agy-native":
+                        if rh and str(upd.get("provider_id", arow_upd["provider_id"])) == "agy-native":
                             conn.execute(
                                 "INSERT OR IGNORE INTO session_conversations (session_id, conversation_id, role, created_at) VALUES (?, ?, 'fighter', ?)",
                                 (str(arow_upd["session_id"]), rh, now),
                             )
-                        updated_rows.append(dict(conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()))
+                        updated_rows.append(dict(conn.execute("SELECT * FROM agents WHERE session_id = ? AND agent_id = ?", (sid, aid)).fetchone()))
 
                 if raw_batch is not None:
                     return _tool_result(
@@ -2531,7 +2561,7 @@ class AgoraService:
         if name == "agora_compile_prompt":
             conn = self._conn()
             try:
-                compiled = compile_agent_prompt(conn, str(p["agent_id"]))
+                compiled = compile_agent_prompt(conn, str(p["agent_id"]), session_id=p.get("session_id"))
                 max_prompt_bytes = 8000
                 header = f"Compiled {compiled['topology_kind']} prompt for {compiled['agent_id']} (sha256={compiled['sha256'][:12]}).\n\n"
                 suffix = "\n... (truncated at 8000 UTF-8 bytes; full prompt in structuredContent)"
@@ -2793,6 +2823,8 @@ class AgoraService:
                     wlines.append(
                         f"- EXT {w.get('target_agent_id')} ({w.get('provider_id')}:{w.get('model_id')}, unread={w.get('unread_count')}, channels={w.get('channels')})"
                     )
+                for alert in plan.get("alerts") or []:
+                    wlines.append(f"- alert: {alert.get('kind')} agent={alert.get('agent_id', '')}")
                 return _tool_result("\n".join(wlines), plan)
             finally:
                 conn.close()
@@ -2800,9 +2832,14 @@ class AgoraService:
         if name == "agora_dispatch_external":
             conn = self._conn()
             try:
+                sid = str(p["session_id"])
+                session = conn.execute("SELECT workspace_root FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                if not session:
+                    raise ValueError(f"Session not found: {sid}")
+                # The registry resolves workspace access per turn; empty means board-only.
                 results = self.registry.dispatch_external_agents(
                     conn,
-                    session_id=str(p["session_id"]),
+                    session_id=sid,
                     agent_ids=[str(x) for x in (p.get("agent_ids") or [])],
                     task_prompt=str(p.get("task_prompt") or ""),
                     receipts_dir=self.receipts_dir,
@@ -2917,22 +2954,28 @@ class AgoraService:
                 runner = self._autonomous_runners.get(sid)
             if runner is None:
                 st: dict[str, Any] = {"session_id": sid, "running": False, "stopping": False, "workers_alive": 0}
-                lines = [f"No autonomous runner active for {sid}."]
+                lines = [f"No autonomous runner active for {sid}. running=False"]
             else:
                 st = runner.status()
                 extra = ""
                 if st.get("disabled_agents"):
                     extra += f", disabled={list(st['disabled_agents'].keys())}"
                 if st.get("last_error"):
-                    extra += f", last_error={redact_diagnostic_text(st['last_error'], 200)}"
+                    label = "last_error(recovered)" if st.get("consecutive_failures") == 0 else "last_error"
+                    extra += f", {label}={redact_diagnostic_text(st['last_error'], 200)}"
                 lines = [
                     f"Autonomous runner {sid}: running={st['running']}, stopping={st['stopping']}, workers_alive={st['workers_alive']}, "
                     f"turns={st['turns_completed']}, failed={st['turns_failed']}, in_flight={st['in_flight']}, idle_sec={st['idle_sec']}, "
                     f"reason={st['stopped_reason'] or '-'}{extra}."
                 ]
-            if inc_df or inc_wk or inc_bd:
-                conn = self._conn()
-                try:
+            conn = self._conn()
+            try:
+                session = conn.execute("SELECT status FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                if not session:
+                    raise ValueError(f"Session not found: {sid}")
+                st["session_status"] = session["status"]
+                lines.append(f"Session: status={st['session_status']}")
+                if inc_df or inc_wk or inc_bd:
                     if inc_df and is_dogfight_session(conn, sid):
                         df_res = verify_dogfight(conn, sid)
                         st["dogfight"] = df_res
@@ -2940,12 +2983,26 @@ class AgoraService:
                             f"Dogfight: {df_res['status']} (terminal={df_res['terminal']}, "
                             f"factions={df_res['active_factions']}/{df_res['total_factions']}, standing={df_res['active_fighters']}/{df_res['total_fighters']})."
                         )
+                        if df_res.get("pending_voters"):
+                            if df_res.get("leading_proposal_seq"):
+                                lines[-1] += f" proposal=#{df_res['leading_proposal_seq']}"
+                            lines[-1] += " pending_voters=" + ",".join(df_res["pending_voters"])
                     if inc_wk:
                         wk_res = compute_wakeup_plan(conn, sid)
                         st["wakeup_plan"] = wk_res
                         lines.append(
                             f"Wakeups: agy={len(wk_res['agy_native_wakeups'])}, external={len(wk_res['external_wakeups'])}, slots={wk_res['available_slots']}."
                         )
+                        for wake in wk_res["agy_native_wakeups"]:
+                            if not wake["delivery_ready"] or not str(wake.get("runtime_handle") or "").strip():
+                                continue
+                            lines.append(
+                                f"- agy wakeup: agent={wake.get('target_agent_id', '')} handle={wake.get('runtime_handle', '')} "
+                                f"reason={wake.get('reason') or 'unread_mentions'} unread={wake.get('unread_count', 0)} "
+                                f"seqs={wake.get('first_seq', 0)}..{wake.get('last_seq', 0)}"
+                            )
+                        for alert in wk_res.get("alerts") or []:
+                            lines.append(f"- alert: {alert.get('kind')} agent={alert.get('agent_id', '')}")
                     if inc_bd:
                         req_viewer = str(p.get("viewer_agent_id") or "").strip()
                         req_since = int(p.get("since_seq") or 0)
@@ -2995,8 +3052,8 @@ class AgoraService:
                                         f"#{pd['seq']} [#public] {pd.get('author_agent_id') or pd.get('author_display') or 'system'} "
                                         f"({pd.get('post_type')}): {str(pd.get('body') or '')[:240]}"
                                     )
-                finally:
-                    conn.close()
+            finally:
+                conn.close()
             return _tool_result("\n".join(lines), st)
 
         if name == "agora_autonomous_stop":

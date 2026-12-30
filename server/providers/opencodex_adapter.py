@@ -16,6 +16,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from ..hive_db import resolve_safe_workspace_root
 from ..worktree import is_strictly_inside
 from .base import (
     ModelInfo,
@@ -28,6 +29,18 @@ from .base import (
 )
 
 sys.dont_write_bytecode = True
+
+def _opencodex_models_match(
+    requested: str, reported: str, catalog_ids: set[str] | None = None,
+) -> bool:
+    if models_match(requested, reported):
+        return True
+    req = (requested or "").strip().lower()
+    if not req.endswith("--fast"):
+        return False
+    base_id = req[:-6]
+    return bool(base_id) and models_match(base_id, reported) and (catalog_ids is None or req in catalog_ids)
+
 
 DEFAULT_OPENCODEX_BASE = "http://127.0.0.1:10100"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -654,12 +667,16 @@ def _compact_tool_output(fname: str, raw_output: str, limit_bytes: int) -> str:
 def _execute_local_tool(
     name: str,
     args: dict[str, Any],
-    root: Path,
+    root: Path | None,
     permissions: dict[str, Any],
     *,
     max_output_bytes: int = MAX_TOOL_OUTPUT_BYTES,
 ) -> str:
-    root_resolved = root.resolve()
+    denied = "ERROR: workspace_root is not authorized (disabled or inside plugin/data directory)."
+    safe_root = resolve_safe_workspace_root(str(root or ""))
+    if not safe_root:
+        return denied
+    root_resolved = Path(safe_root)
     if name == "read_file":
         if not permissions.get("workspace_read", True):
             return "ERROR: workspace_read permission revoked."
@@ -910,10 +927,26 @@ class OpenCodexAdapter(ProviderAdapter):
         deadline_monotonic: float | None = None,
     ) -> ProviderTurnResult:
         t0 = time.monotonic()
+
+        def _turn_result(**fields: Any) -> ProviderTurnResult:
+            fields.setdefault("model_verified", False)
+            result = ProviderTurnResult(**fields)
+            if receipts_dir and not result.receipt_path:
+                try:
+                    result.receipt_sha256, result.receipt_path = write_receipt(
+                        receipts_dir, self.provider_id, model_id, result.reported_model,
+                        f"{system_prompt}\n\n{user_prompt}", result.error,
+                        {"input_tokens": result.input_tokens, "output_tokens": result.output_tokens},
+                        model_verified=result.model_verified,
+                    )
+                except Exception:
+                    pass  # Preserve the original turn failure if receipt storage fails.
+            return result
+
         try:
             base = _resolve_base_url(config)
         except ValueError as exc:
-            return ProviderTurnResult(
+            return _turn_result(
                 ok=False, provider_id=self.provider_id, requested_model=model_id,
                 reported_model="", text="", error=redact_diagnostic_text(exc),
             )
@@ -921,7 +954,7 @@ class OpenCodexAdapter(ProviderAdapter):
         timeout = float(config.get("timeout_sec") or 180)
         api_mode = str(config.get("api_mode") or "auto").lower()
         use_stream = bool(config.get("stream", True))
-        root = Path(workspace_root).resolve() if workspace_root else Path.cwd()
+        root = None if not (workspace_root or "").strip() else Path(workspace_root).resolve() if workspace_root else Path.cwd()
         use_responses = api_mode in ("auto", "responses")
         cache_key = session_handle or f"agora-{model_id}"
         irreversible_tools = {"agora_dogfight_concede", "agora_dogfight_agree"}
@@ -1085,7 +1118,7 @@ class OpenCodexAdapter(ProviderAdapter):
                 nonlocal reported_raw, model_verified
                 rep = str(payload_obj.get("model") or "").strip()
                 if rep:
-                    if not models_match(model_id, rep):
+                    if not _opencodex_models_match(model_id, rep, None):
                         reported_raw = rep
                         model_verified = False
                         return f"MODEL_MISMATCH: requested '{model_id}' but OpenCodex reported '{rep}'."
@@ -1198,7 +1231,7 @@ class OpenCodexAdapter(ProviderAdapter):
 
             abort_err = _check_abort()
             if abort_err:
-                return ProviderTurnResult(
+                return _turn_result(
                     ok=False, provider_id=self.provider_id, requested_model=model_id,
                     reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
                     error=abort_err,
@@ -1207,7 +1240,7 @@ class OpenCodexAdapter(ProviderAdapter):
             if use_responses:
                 status_code, data = _call_responses()
                 if status_code == 0 and isinstance(data.get("_abort"), str):
-                    return ProviderTurnResult(
+                    return _turn_result(
                         ok=False, provider_id=self.provider_id, requested_model=model_id,
                         reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
                         error=str(data["_abort"]),
@@ -1215,7 +1248,7 @@ class OpenCodexAdapter(ProviderAdapter):
                 if status_code in (404, 405, 501) and api_mode == "auto":
                     use_responses = False
                 elif status_code != 200:
-                    return ProviderTurnResult(
+                    return _turn_result(
                         ok=False, provider_id=self.provider_id, requested_model=model_id,
                         reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
                         error=f"OpenCodex /v1/responses HTTP {status_code}: {redact_diagnostic_text(data, 300)}",
@@ -1361,7 +1394,7 @@ class OpenCodexAdapter(ProviderAdapter):
             if not use_responses:
                 abort_err = _check_abort()
                 if abort_err:
-                    return ProviderTurnResult(
+                    return _turn_result(
                         ok=False, provider_id=self.provider_id, requested_model=model_id,
                         reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
                         error=abort_err,
@@ -1372,13 +1405,13 @@ class OpenCodexAdapter(ProviderAdapter):
                 ]
                 status_code, data = _call_chat(messages)
                 if status_code == 0 and isinstance(data.get("_abort"), str):
-                    return ProviderTurnResult(
+                    return _turn_result(
                         ok=False, provider_id=self.provider_id, requested_model=model_id,
                         reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
                         error=str(data["_abort"]),
                     )
                 if status_code != 200:
-                    return ProviderTurnResult(
+                    return _turn_result(
                         ok=False, provider_id=self.provider_id, requested_model=model_id,
                         reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
                         error=f"OpenCodex /v1/chat/completions HTTP {status_code}: {redact_diagnostic_text(data, 300)}",
@@ -1387,7 +1420,7 @@ class OpenCodexAdapter(ProviderAdapter):
                 text, _, loop_err = _run_chat_tool_loop(messages, data, 0)
 
             if loop_err:
-                return ProviderTurnResult(
+                return _turn_result(
                     ok=False,
                     provider_id=self.provider_id,
                     requested_model=model_id,
@@ -1401,8 +1434,8 @@ class OpenCodexAdapter(ProviderAdapter):
                 )
 
             if reported_raw:
-                if not models_match(model_id, reported_raw):
-                    return ProviderTurnResult(
+                if not _opencodex_models_match(model_id, reported_raw, None):
+                    return _turn_result(
                         ok=False,
                         provider_id=self.provider_id,
                         requested_model=model_id,
@@ -1423,7 +1456,7 @@ class OpenCodexAdapter(ProviderAdapter):
             text = _strip_tool_artifacts(text)
 
             if not text and tool_calls_executed == 0:
-                return ProviderTurnResult(
+                return _turn_result(
                     ok=False, provider_id=self.provider_id, requested_model=model_id,
                     reported_model=reported, text="",
                     input_tokens=in_tok, output_tokens=out_tok,
@@ -1453,7 +1486,7 @@ class OpenCodexAdapter(ProviderAdapter):
                 model_verified=model_verified,
             )
         except Exception as exc:
-            return ProviderTurnResult(
+            return _turn_result(
                 ok=False, provider_id=self.provider_id, requested_model=model_id,
                 reported_model="", text="", elapsed_ms=int((time.monotonic() - t0) * 1000),
                 error=f"OpenCodex call failed: {type(exc).__name__}: {redact_diagnostic_text(exc)}",

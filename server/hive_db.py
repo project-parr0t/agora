@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE TABLE IF NOT EXISTS clusters (
-    cluster_id TEXT PRIMARY KEY,
+    cluster_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
     name TEXT NOT NULL,
     mission TEXT NOT NULL DEFAULT '',
@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS clusters (
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, cluster_id),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );
 
@@ -84,7 +85,7 @@ CREATE TABLE IF NOT EXISTS cluster_relations (
 );
 
 CREATE TABLE IF NOT EXISTS teams (
-    team_id TEXT PRIMARY KEY,
+    team_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
     cluster_id TEXT,
     name TEXT NOT NULL,
@@ -98,11 +99,12 @@ CREATE TABLE IF NOT EXISTS teams (
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, team_id),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS agents (
-    agent_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
     cluster_id TEXT,
     team_id TEXT,
@@ -125,6 +127,7 @@ CREATE TABLE IF NOT EXISTS agents (
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_id),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );
 
@@ -334,7 +337,7 @@ CREATE TABLE IF NOT EXISTS role_assignments (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (session_id, agent_id),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
-    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+    FOREIGN KEY (session_id, agent_id) REFERENCES agents(session_id, agent_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS work_items (
@@ -379,7 +382,7 @@ CREATE TABLE IF NOT EXISTS task_leases (
     released_at TEXT,
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
     FOREIGN KEY (work_id) REFERENCES work_items(work_id) ON DELETE CASCADE,
-    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+    FOREIGN KEY (session_id, agent_id) REFERENCES agents(session_id, agent_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -467,7 +470,7 @@ CREATE TABLE IF NOT EXISTS dogfight_fighters (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (session_id, agent_id),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
-    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+    FOREIGN KEY (session_id, agent_id) REFERENCES agents(session_id, agent_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS dogfight_agreements (
@@ -477,7 +480,7 @@ CREATE TABLE IF NOT EXISTS dogfight_agreements (
     created_at TEXT NOT NULL,
     PRIMARY KEY (session_id, agent_id),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
-    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+    FOREIGN KEY (session_id, agent_id) REFERENCES agents(session_id, agent_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_posts_session_seq ON posts(session_id, seq);
@@ -627,6 +630,21 @@ def get_default_data_dir() -> Path:
     return base.resolve()
 
 
+def resolve_safe_workspace_root(raw_root: str, *, data_dir: Path | None = None) -> str:
+    if not raw_root.strip():
+        return ""
+    try:
+        root = Path(raw_root).expanduser().resolve()
+        blocked = [Path(__file__).resolve().parent.parent, Path.home() / ".gemini" / "config" / "plugins", get_default_data_dir()]
+        if data_dir is not None:
+            blocked.append(data_dir)
+        if any(root.is_relative_to(path.resolve()) for path in blocked):
+            return ""
+        return str(root)
+    except (OSError, RuntimeError, ValueError):
+        return ""
+
+
 def db_path_for_dir(data_dir: str | Path) -> Path:
     p = Path(data_dir).resolve()
     p.mkdir(parents=True, exist_ok=True)
@@ -704,6 +722,72 @@ def compute_plugin_build_id(plugin_root: str | Path) -> str:
     return h.hexdigest()[:12]
 
 
+def _migrate_session_keys(conn: sqlite3.Connection) -> None:
+    """Rebuild only legacy entity tables and their unscoped agent references."""
+    children = ("role_assignments", "task_leases", "dogfight_fighters", "dogfight_agreements")
+    keys = {"clusters": "cluster_id", "teams": "team_id", "agents": "agent_id"}
+    keys.update({table: "agent_id" for table in children if table != "task_leases"})
+    rebuild = set()
+    for table, key in keys.items():
+        info = conn.execute(f"PRAGMA table_info({table})")
+        pk = sorted((r[5], r[1]) for r in info if r[5] > 0)
+        if pk != [(1, "session_id"), (2, key)]:
+            rebuild.add(table)
+
+    for table in children:
+        refs = [r for r in conn.execute(f"PRAGMA foreign_key_list({table})") if r[2] == "agents"]
+        # Both columns must belong to one constraint, with no legacy FK left over.
+        mappings = sorted((r[1], r[3], r[4], r[6]) for r in refs)
+        if len({r[0] for r in refs}) != 1 or mappings != [
+            (0, "session_id", "session_id", "CASCADE"),
+            (1, "agent_id", "agent_id", "CASCADE"),
+        ]:
+            rebuild.add(table)
+    if not rebuild:
+        return
+
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for table in sorted(rebuild):
+            info = conn.execute(f"PRAGMA table_info({table})").fetchall()
+            cols = [r[1] for r in info]
+            prefix = f"CREATE TABLE IF NOT EXISTS {table} ("
+            body = SCHEMA_SQL.split(prefix, 1)[1].split(";", 1)[0]
+            conn.execute(f"CREATE TABLE {table}__new ({body}")
+            # Older releases can have extra columns (e.g. cluster integrity counters).
+            canonical = _table_columns(conn, f"{table}__new")
+            for row in info:
+                if row[1] not in canonical:
+                    name = row[1].replace('"', '""')
+                    dtype = row[2].replace('"', '""')
+                    conn.execute(f'ALTER TABLE {table}__new ADD COLUMN "{name}" "{dtype}"')
+            names = ", ".join('"' + col.replace('"', '""') + '"' for col in cols)
+            conn.execute(f"INSERT INTO {table}__new ({names}) SELECT {names} FROM {table}")
+            conn.execute(f"DROP TABLE {table}")
+            conn.execute(f"ALTER TABLE {table}__new RENAME TO {table}")
+
+        for line in SCHEMA_SQL.splitlines():
+            if line.startswith("CREATE INDEX") and any(f" ON {table}(" in line for table in rebuild):
+                conn.execute(line)
+        # Check before committing as well so invalid legacy references roll back.
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(f"Session key migration: {len(violations)} foreign key violations")
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if violations:
+        raise RuntimeError(f"Session key migration: {len(violations)} foreign key violations")
+
+
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     """Idempotent schema migrations for pre-existing Agora SQLite databases."""
     s_cols = _table_columns(conn, "sessions")
@@ -739,6 +823,8 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     c_cols = _table_columns(conn, "clusters")
     if "verification_status" not in c_cols:
         conn.execute("ALTER TABLE clusters ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'unverified'")
+
+    _migrate_session_keys(conn)
 
     pr_cols = _table_columns(conn, "provider_runs")
     if "model_verified" not in pr_cols:

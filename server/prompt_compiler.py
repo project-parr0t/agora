@@ -12,7 +12,7 @@ import sys
 from typing import Any
 
 from .hive_db import json_loads
-from .permissions import resolve_effective_permissions
+from .permissions import resolve_effective_permissions, unique_target_session
 from .verification_engine import compute_cluster_verification_summary
 
 sys.dont_write_bytecode = True
@@ -78,15 +78,20 @@ def compile_agent_prompt(
     conn: sqlite3.Connection,
     agent_id: str,
     provider_capabilities: dict[str, Any] | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
-    agent = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+    if session_id is None:
+        session_id = unique_target_session(conn, "agent", agent_id)
+    agent = conn.execute(
+        "SELECT * FROM agents WHERE session_id = ? AND agent_id = ?", (session_id, agent_id)
+    ).fetchone()
     if not agent:
         raise ValueError(f"Agent not found: {agent_id}")
     session = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (agent["session_id"],)).fetchone()
     if not session:
         raise ValueError(f"Session not found: {agent['session_id']}")
 
-    perms_bundle = resolve_effective_permissions(conn, agent_id)
+    perms_bundle = resolve_effective_permissions(conn, agent_id, session_id=session_id)
     eff = perms_bundle["effective"]
     custom_items = ", ".join(f"{k}={v}" for k, v in sorted((eff.get("custom") or {}).items())) or "none"
 
@@ -115,8 +120,8 @@ def compile_agent_prompt(
 
     if agent["cluster_id"]:
         cluster = conn.execute(
-            "SELECT * FROM clusters WHERE cluster_id = ?",
-            (agent["cluster_id"],),
+            "SELECT * FROM clusters WHERE session_id = ? AND cluster_id = ?",
+            (session_id, agent["cluster_id"]),
         ).fetchone()
         if cluster:
             topology_kind = "cluster"
@@ -192,8 +197,8 @@ def compile_agent_prompt(
 
     if agent["team_id"]:
         team = conn.execute(
-            "SELECT * FROM teams WHERE team_id = ?",
-            (agent["team_id"],),
+            "SELECT * FROM teams WHERE session_id = ? AND team_id = ?",
+            (session_id, agent["team_id"]),
         ).fetchone()
         if team:
             topology_kind = "cluster+team" if topology_kind == "cluster" else "team"

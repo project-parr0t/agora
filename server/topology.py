@@ -12,7 +12,7 @@ adversarial sessions default to board_private_read=False until explicitly grante
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 import re
 import sqlite3
 import sys
@@ -23,7 +23,8 @@ from .hive_db import append_event, json_dumps, json_loads, utc_now
 sys.dont_write_bytecode = True
 
 MENTION_RE = re.compile(
-    r"(?<![A-Za-z0-9_])@(?:(agent|team|cluster|role|faction):([A-Za-z0-9_.:-]+)|(allies|opponents|all))\b",
+    r"(?<![A-Za-z0-9_.])@(?:(agent|team|cluster|role|faction):([A-Za-z0-9_.:-]+)\b"
+    r"|(allies|opponents|all)\b(?![-:]|\.[A-Za-z0-9_])|([A-Za-z0-9_.-]+)\b(?![-:]|\.[A-Za-z0-9_]))",
     re.IGNORECASE,
 )
 CITATION_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
@@ -36,7 +37,9 @@ def parse_mentions(body: str) -> list[dict[str, str]]:
     found: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for m in MENTION_RE.finditer(body or ""):
-        if m.group(3):
+        if m.group(4):
+            kind, target, raw = "bare", m.group(4), m.group(0)
+        elif m.group(3):
             kind = m.group(3).lower()
             target = kind
             raw = f"@{kind}"
@@ -44,7 +47,7 @@ def parse_mentions(body: str) -> list[dict[str, str]]:
             kind = m.group(1).lower()
             target = m.group(2)
             raw = f"@{kind}:{target}"
-        key = (kind, target.lower())
+        key = (kind, target if kind == "bare" else target.lower())
         if key not in seen:
             seen.add(key)
             found.append({"kind": kind, "target": target, "raw": raw})
@@ -180,7 +183,7 @@ def authorize_channel_access(
 
     from .permissions import resolve_effective_permissions
 
-    eff_perms = resolve_effective_permissions(conn, aid)["effective"]
+    eff_perms = resolve_effective_permissions(conn, aid, session_id=session_id)["effective"]
     has_priv_read = bool(eff_perms.get("board_private_read", False))
 
     if kind == "cluster":
@@ -369,14 +372,14 @@ def resolve_mentions_to_agents(
         target = m["target"]
         raw = m["raw"]
 
-        if kind == "agent":
+        if kind in ("agent", "bare"):
             row = conn.execute(
                 """
                 SELECT * FROM agents
-                WHERE session_id = ? AND (agent_id = ? OR LOWER(display_name) = LOWER(?))
+                WHERE session_id = ? AND (agent_id = ? COLLATE BINARY OR LOWER(display_name) = LOWER(?))
                 LIMIT 1
                 """,
-                (session_id, target, target),
+                (session_id, target, target if kind == "agent" else None),
             ).fetchone()
             if row:
                 if enforce_channel_scope and is_private_chan and not _can_recipient_read(str(row["agent_id"])):
@@ -547,7 +550,7 @@ def post_message(
         elif author_kind == "system":
             author_display = "Agora System"
         elif author_agent_id:
-            arow = conn.execute("SELECT display_name FROM agents WHERE agent_id = ?", (author_agent_id,)).fetchone()
+            arow = conn.execute("SELECT display_name FROM agents WHERE session_id = ? AND agent_id = ?", (session_id, author_agent_id)).fetchone()
             author_display = str(arow["display_name"]) if arow else author_agent_id
         else:
             author_display = author_kind.title()
@@ -564,7 +567,7 @@ def post_message(
         if exists_agent:
             from .permissions import resolve_effective_permissions
 
-            eff_perms = resolve_effective_permissions(conn, author_agent_id)["effective"]
+            eff_perms = resolve_effective_permissions(conn, author_agent_id, session_id=session_id)["effective"]
             if not eff_perms.get("board_post", True):
                 raise PermissionError(f"PERMISSION_DENIED: board_post revoked for agent {author_agent_id}")
             allow_all = bool(eff_perms.get("board_mention_all"))
@@ -574,7 +577,7 @@ def post_message(
         session_id,
         author_agent_id,
         parsed_mentions,
-        max_mentions_per_post=int(srow["max_mentions_per_post"] or 6),
+        max_mentions_per_post=int(srow["max_mentions_per_post"]) if srow["max_mentions_per_post"] is not None else 6,
         allow_all_mention=allow_all,
         channel=eff_channel,
         enforce_channel_scope=(author_kind != "system"),
@@ -597,6 +600,47 @@ def post_message(
     now = utc_now()
     meta = dict(metadata or {})
     meta["visibility_scope"] = chan_info["visibility_scope"]
+    combat = meta.get("combat")
+    if isinstance(combat, dict):
+        dogfight = str(srow["preset"]).strip().lower() == "dogfight"
+        proposal = dogfight and str(combat.get("action") or "").lower() == "proposal"
+        target = str(combat.get("target_agent_id") or "").strip()
+        cluster = str(combat.get("target_cluster_id") or "").strip()
+        fighters = {}
+        if proposal or target or (dogfight and cluster):
+            fighters = {
+                r["agent_id"]: r["cluster_id"] for r in conn.execute(
+                    "SELECT agent_id, cluster_id FROM dogfight_fighters "
+                    "WHERE session_id = ? AND combat_status = 'active' AND agent_id != ? ORDER BY agent_id",
+                    (session_id, author_agent_id),
+                )
+            }
+        recipients = []
+        if proposal:
+            recipients = list(fighters)
+        elif target and target in fighters:
+            recipients = [target]
+        elif cluster:
+            if dogfight:
+                recipients = [aid for aid, cid in fighters.items() if cid == cluster]
+            else:
+                recipients = [r["agent_id"] for r in _active_agents_in_cluster(conn, session_id, cluster, {})]
+
+        # Server routing bypasses textual caps, but never crosses private board boundaries.
+        by_target = {m["target_agent_id"]: m for m in resolved_mentions}
+        for aid in recipients:
+            if aid == author_agent_id:
+                continue
+            if chan_info.get("private") and not can_agent_view_channel(conn, session_id, aid, eff_channel):
+                raise PermissionError(f"CROSS_BOARD_MENTION_BLOCKED: {aid} cannot access {eff_channel}.")
+            if aid in by_target:
+                if proposal:
+                    by_target[aid]["mention_kind"] = "proposal"
+                continue
+            resolved_mentions.append({
+                "target_agent_id": aid, "raw_token": f"@agent:{aid}",
+                "mention_kind": "proposal" if proposal else "combat_target",
+            })
     if mentions_truncated:
         meta["mentions_truncated"] = True
 
@@ -634,8 +678,8 @@ def post_message(
 
     if author_agent_id:
         conn.execute(
-            "UPDATE agents SET last_active_at = ?, updated_at = ? WHERE agent_id = ?",
-            (now, now, author_agent_id),
+            "UPDATE agents SET last_active_at = ?, updated_at = ? WHERE session_id = ? AND agent_id = ?",
+            (now, now, session_id, author_agent_id),
         )
     conn.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
 
@@ -708,14 +752,24 @@ def compute_wakeup_plan(conn: sqlite3.Connection, session_id: str) -> dict[str, 
     ).fetchone()["c"]
     available_slots = max(0, max_concurrent - int(working_count))
 
+    leader = None
+    pending_voters = set()
+    if str(srow["preset"] or "").strip().lower() == "dogfight":
+        from .dogfight import compute_active_proposal_status, read_dogfight_state
+
+        if read_dogfight_state(conn, session_id).get("terminal_status") == "IN_PROGRESS":
+            proposal = compute_active_proposal_status(conn, session_id)
+            leader = proposal["leading_proposal_seq"]
+            pending_voters = set(proposal["pending_voters"])
+
     raw_mentions = conn.execute(
         """
-        SELECT m.target_agent_id, m.post_seq, p.channel,
+        SELECT m.target_agent_id, m.post_seq, m.mention_kind, p.channel,
                a.provider_id, a.model_id, a.runtime_handle, a.cluster_id, a.team_id, a.status, a.last_woken_at,
                a.display_name, a.role
         FROM mentions m
         JOIN posts p ON p.seq = m.post_seq AND p.session_id = m.session_id
-        JOIN agents a ON a.agent_id = m.target_agent_id
+        JOIN agents a ON a.session_id = m.session_id AND a.agent_id = m.target_agent_id
         WHERE m.session_id = ? AND m.status = 'unread' AND a.status IN ('idle','waiting')
         ORDER BY a.last_woken_at ASC, m.post_seq ASC
         """,
@@ -729,6 +783,9 @@ def compute_wakeup_plan(conn: sqlite3.Connection, session_id: str) -> dict[str, 
         if not can_agent_view_channel(conn, session_id, aid, str(r["channel"])):
             continue
         pseq = int(r["post_seq"])
+        if leader is not None and r["mention_kind"] == "proposal":
+            if pseq != leader or aid not in pending_voters:
+                continue
         entry = grouped.get(aid)
         if entry is None:
             grouped[aid] = {
@@ -751,27 +808,25 @@ def compute_wakeup_plan(conn: sqlite3.Connection, session_id: str) -> dict[str, 
             entry["first_seq"] = min(entry["first_seq"], pseq)
             entry["last_seq"] = max(entry["last_seq"], pseq)
 
-    # Fair N-way round-robin interleaving across clusters so one loud cluster cannot starve others.
-    by_cluster: dict[str, list[dict[str, Any]]] = {}
-    for item in grouped.values():
-        key = str(item.get("cluster_id") or "_flat")
-        by_cluster.setdefault(key, []).append(item)
+    if pending_voters:
+        for r in conn.execute(
+            """
+            SELECT agent_id AS target_agent_id, provider_id, model_id, runtime_handle,
+                   cluster_id, team_id, status, last_woken_at, display_name, role
+            FROM agents WHERE session_id = ? AND status IN ('idle','waiting') ORDER BY agent_id
+            """, (session_id,),
+        ):
+            aid = r["target_agent_id"]
+            if aid in pending_voters:
+                entry = grouped.setdefault(aid, dict(r, unread_count=0, first_seq=leader, last_seq=leader))
+                entry.update(reason="proposal_vote_pending", proposal_seq=leader)
 
-    interleaved: list[dict[str, Any]] = []
-    cluster_keys = sorted(by_cluster.keys())
-    while any(by_cluster.values()):
-        for ck in cluster_keys:
-            if by_cluster[ck]:
-                interleaved.append(by_cluster[ck].pop(0))
-
-    selected = interleaved[:available_slots]
-    agy_wakeups = [x for x in selected if x["provider_id"] == "agy-native"]
-    external_wakeups = [x for x in selected if x["provider_id"] != "agy-native"]
+    agy_wakeups: list[dict[str, Any]] = []
 
     # In expert_system mode, also emit native wakeups for ready items owned by idle agy-native agents
     # and in_review items when no external reviewer is available.
     if str(srow["preset"] or "").strip().lower() == "expert_system":
-        seen_agy = {str(x["target_agent_id"]) for x in agy_wakeups}
+        seen_agy = set(grouped)
         try:
             wi_rows = conn.execute(
                 "SELECT work_id, status, owner_agent_id, current_artifact_id FROM work_items "
@@ -870,6 +925,30 @@ def compute_wakeup_plan(conn: sqlite3.Connection, session_id: str) -> dict[str, 
                 raise
 
     alerts = detect_ping_pong(conn, session_id)
+    grouped.update((item["target_agent_id"], item) for item in agy_wakeups)
+    ready: dict[str, deque[dict[str, Any]]] = {}
+    unbound: dict[str, deque[dict[str, Any]]] = {}
+    for item in sorted(grouped.values(), key=lambda x: x["last_woken_at"] or ""):
+        item["delivery_ready"] = item["provider_id"] != "agy-native" or bool(
+            str(item.get("runtime_handle") or "").strip()
+        )
+        if not item["delivery_ready"]:
+            alerts.append({"kind": "missing_runtime_handle", "agent_id": item["target_agent_id"]})
+        key = str(item.get("cluster_id") or "_flat")
+        queues = ready if item["delivery_ready"] else unbound
+        queues.setdefault(key, deque()).append(item)
+
+    # Preserve cluster LRU within each tier; unbound agents only fill spare slots.
+    interleaved = []
+    for by_cluster in (ready, unbound):
+        cluster_keys = sorted(by_cluster, key=lambda k: (by_cluster[k][0]["last_woken_at"] or "", k))
+        while cluster_keys:
+            for key in cluster_keys:
+                interleaved.append(by_cluster[key].popleft())
+            cluster_keys = [key for key in cluster_keys if by_cluster[key]]
+    selected = interleaved[:available_slots]
+    agy_wakeups = [x for x in selected if x["provider_id"] == "agy-native"]
+    external_wakeups = [x for x in selected if x["provider_id"] != "agy-native"]
 
     return {
         "session_id": session_id,
@@ -877,6 +956,7 @@ def compute_wakeup_plan(conn: sqlite3.Connection, session_id: str) -> dict[str, 
         "currently_working": int(working_count),
         "available_slots": available_slots,
         "pending_total": len(interleaved),
+        "leading_proposal_seq": leader,
         "agy_native_wakeups": agy_wakeups,
         "external_wakeups": external_wakeups,
         "alerts": alerts,
@@ -908,8 +988,8 @@ def mark_mentions_acknowledged(
         if advance_last_read:
             # Only advance last_read_seq when explicitly requested (e.g., unfiltered delivery).
             conn.execute(
-                "UPDATE agents SET last_read_seq = MAX(last_read_seq, ?), updated_at = ? WHERE agent_id = ?",
-                (max(uniq), now, agent_id),
+                "UPDATE agents SET last_read_seq = MAX(last_read_seq, ?), updated_at = ? WHERE session_id = ? AND agent_id = ?",
+                (max(uniq), now, session_id, agent_id),
             )
         return int(cur.rowcount)
     if up_to_seq is not None:
@@ -922,8 +1002,8 @@ def mark_mentions_acknowledged(
         )
         if advance_last_read:
             conn.execute(
-                "UPDATE agents SET last_read_seq = MAX(last_read_seq, ?), updated_at = ? WHERE agent_id = ?",
-                (up_to_seq, now, agent_id),
+                "UPDATE agents SET last_read_seq = MAX(last_read_seq, ?), updated_at = ? WHERE session_id = ? AND agent_id = ?",
+                (up_to_seq, now, session_id, agent_id),
             )
     else:
         cur = conn.execute(

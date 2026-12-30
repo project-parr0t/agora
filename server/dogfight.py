@@ -676,7 +676,7 @@ def agree_proposal(
     conn: sqlite3.Connection,
     session_id: str,
     agent_id: str,
-    proposal_seq: int,
+    proposal_seq: int | None,
     *,
     caller_agent_id: str,
     withdraw: bool = False,
@@ -710,9 +710,11 @@ def agree_proposal(
             ).fetchone()
             if not existing:
                 raise ValueError(f"NO_ACTIVE_AGREEMENT: Fighter '{agent_id}' has no active agreement to withdraw.")
+            if proposal_seq is not None and int(existing["proposal_seq"]) != int(proposal_seq):
+                raise ValueError(f"PROPOSAL_MISMATCH: active agreement is for #{existing['proposal_seq']}, not #{int(proposal_seq)}.")
             conn.execute(
-                "DELETE FROM dogfight_agreements WHERE session_id = ? AND agent_id = ?",
-                (session_id, agent_id),
+                "DELETE FROM dogfight_agreements WHERE session_id = ? AND agent_id = ? AND proposal_seq = ?",
+                (session_id, agent_id, existing["proposal_seq"]),
             )
             append_event(
                 conn,
@@ -727,6 +729,8 @@ def agree_proposal(
                 "verification": verify_dogfight(conn, session_id),
             }
 
+        if proposal_seq is None:
+            raise ValueError("proposal_seq is required to agree.")
         pseq = int(proposal_seq)
         prow = conn.execute(
             "SELECT seq, channel, post_type, metadata_json FROM posts WHERE session_id = ? AND seq = ?",
@@ -754,6 +758,16 @@ def agree_proposal(
             raise ValueError(
                 f"NOT_A_DOGFIGHT_PROPOSAL: Post #{pseq} predates the current fight generation (boundary #{int(min_start_row['m'] or 0)})."
             )
+
+        existing = conn.execute(
+            "SELECT proposal_seq FROM dogfight_agreements WHERE session_id = ? AND agent_id = ?",
+            (session_id, agent_id),
+        ).fetchone()
+        if existing and int(existing["proposal_seq"]) == pseq:
+            return {
+                "agent_id": agent_id, "proposal_seq": pseq, "changed": False, "already_agreed": True,
+                "conclusion_seq": None, "verification": verify_dogfight(conn, session_id),
+            }
 
         seal_dogfight_roster_if_needed(conn, session_id, require_two_factions=True)
 
@@ -885,6 +899,41 @@ def reset_dogfight_state(conn: sqlite3.Connection, session_id: str) -> None:
         )
 
 
+def compute_active_proposal_status(conn: sqlite3.Connection, session_id: str) -> dict[str, Any]:
+    rows = conn.execute(
+        """
+        SELECT f.agent_id, f.combat_status, a.provider_id, p.seq
+        FROM dogfight_fighters f
+        LEFT JOIN agents a USING (session_id, agent_id)
+        LEFT JOIN dogfight_agreements d ON d.session_id = f.session_id AND d.agent_id = f.agent_id
+          AND f.combat_status = 'active'
+        LEFT JOIN posts p ON p.session_id = f.session_id AND p.seq = d.proposal_seq
+          AND LOWER(p.post_type) = 'proposal' AND LOWER(p.channel) IN ('#public','#main','#arena')
+        WHERE f.session_id = ? ORDER BY f.agent_id
+        """, (session_id,),
+    )
+    active_ids: set[str] = set()
+    votes: dict[int, list[str]] = {}
+    statuses = []
+    providers = {}
+    for aid, status, provider, seq in rows:
+        statuses.append((aid, status))
+        if status == "active":
+            active_ids.add(aid)
+            providers[aid] = provider
+            if seq is not None:
+                votes.setdefault(seq, []).append(aid)
+    leader = max(votes, key=lambda seq: (len(votes[seq]), seq), default=None)
+    return {
+        "leading_proposal_seq": leader,
+        "pending_voters": sorted(active_ids.difference(votes[leader])) if leader is not None else [],
+        "votes_by_seq": votes,
+        "active_ids": active_ids,
+        "fighter_statuses": tuple(statuses),
+        "providers": providers,
+    }
+
+
 def verify_dogfight(conn: sqlite3.Connection, session_id: str) -> dict[str, Any]:
     srow = conn.execute("SELECT session_id, preset, status FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
     if not srow:
@@ -966,8 +1015,11 @@ def verify_dogfight(conn: sqlite3.Connection, session_id: str) -> dict[str, Any]
         )
 
     term_status = str(st.get("terminal_status") or "IN_PROGRESS")
+    proposal = compute_active_proposal_status(conn, session_id)
     return {
         "session_id": session_id,
+        "leading_proposal_seq": proposal["leading_proposal_seq"],
+        "pending_voters": proposal["pending_voters"] if term_status == "IN_PROGRESS" else [],
         "preset": DOGFIGHT_PRESET,
         "status": term_status,
         "terminal": term_status != "IN_PROGRESS",
