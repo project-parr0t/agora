@@ -42,7 +42,6 @@ LIFECYCLE_FORCE_ASK_TOOLS = frozenset(
     {
         "agora_session_bootstrap",
         "agora_session_create",
-        "agora_autonomous_start",
         "agora_session_close",
         "agora_session_clear",
         "agora_annihilate_cluster",
@@ -55,8 +54,6 @@ PRIVILEGED_FORCE_ASK_TOOLS = frozenset(
         "agora_expert_decision_resolve",
         "agora_configure_provider",
         "agora_manage_permissions",
-        "agora_dispatch_external",
-        "agora_expert_budget_set",
     }
 )
 PRE_SESSION_READ_TOOLS = frozenset(
@@ -74,8 +71,10 @@ IN_SESSION_TOOLS = frozenset(
         "agora_dogfight_concede",
         "agora_dogfight_agree",
         "agora_verify_dogfight",
+        "agora_autonomous_start",
         "agora_autonomous_status",
         "agora_autonomous_stop",
+        "agora_dispatch_external",
         "agora_poll_wakeups",
         "agora_compile_prompt",
         "agora_agent_register",
@@ -90,6 +89,7 @@ IN_SESSION_TOOLS = frozenset(
         "agora_claim_submit",
         "agora_claim_review",
         "agora_expert_assign_role",
+        "agora_expert_budget_set",
         "agora_expert_work_create",
         "agora_expert_work_lease",
         "agora_expert_artifact_submit",
@@ -244,6 +244,11 @@ _ENTITY_LOOKUPS = (
     ("defender_agent_id", "agents", "agent_id"),
     ("reporter_agent_id", "agents", "agent_id"),
     ("assignee_agent_id", "agents", "agent_id"),
+    ("owner_agent_id", "agents", "agent_id"),
+    ("reviewer_agent_id", "agents", "agent_id"),
+    ("producer_agent_id", "agents", "agent_id"),
+    ("verifier_agent_id", "agents", "agent_id"),
+    ("raised_by_agent_id", "agents", "agent_id"),
 )
 
 
@@ -300,11 +305,110 @@ def _resolve_authoritative_sessions(
                 else:
                     missing = True
 
+    if tool_name == "agora_dispatch_external" and "agent_ids" in args:
+        agent_ids = args.get("agent_ids")
+        if not isinstance(agent_ids, list) or len(agent_ids) == 0:
+            missing = True
+        else:
+            for raw_aid in agent_ids:
+                if not isinstance(raw_aid, str) or not raw_aid.strip():
+                    missing = True
+                    continue
+                daid = raw_aid.strip()
+                r = conn.execute("SELECT session_id FROM agents WHERE agent_id = ? LIMIT 1", (daid,)).fetchone()
+                if r:
+                    sids.add(str(r["session_id"]))
+                else:
+                    missing = True
+
+    if tool_name == "agora_expert_work_create" and "depends_on" in args and args.get("depends_on") is not None:
+        deps = args.get("depends_on")
+        if not isinstance(deps, list):
+            missing = True
+        else:
+            for raw_wid in deps:
+                if not isinstance(raw_wid, str) or not raw_wid.strip():
+                    missing = True
+                    continue
+                dwid = raw_wid.strip()
+                r = conn.execute("SELECT session_id FROM work_items WHERE work_id = ? LIMIT 1", (dwid,)).fetchone()
+                if r:
+                    sids.add(str(r["session_id"]))
+                else:
+                    missing = True
+
+    if tool_name == "agora_expert_budget_set":
+        scope_id = str(args.get("scope_id") or "").strip()
+        scope_kind = str(args.get("scope_kind") or "").strip().lower()
+        if scope_id:
+            if scope_kind == "session":
+                sids.add(scope_id)
+            elif scope_kind == "cluster":
+                r = conn.execute("SELECT session_id FROM clusters WHERE cluster_id = ? LIMIT 1", (scope_id,)).fetchone()
+                if r:
+                    sids.add(str(r["session_id"]))
+                else:
+                    missing = True
+            elif scope_kind == "team":
+                r = conn.execute("SELECT session_id FROM teams WHERE team_id = ? LIMIT 1", (scope_id,)).fetchone()
+                if r:
+                    sids.add(str(r["session_id"]))
+                else:
+                    missing = True
+
     return (sids, missing)
+
+
+_ALLOWED_AUTONOMOUS_START_KEYS = frozenset(
+    {
+        "session_id",
+        "conversation_id",
+        "max_concurrent",
+        "max_total_turns",
+        "max_runtime_sec",
+        "idle_nudge_sec",
+        "poll_interval_sec",
+    }
+)
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_nonneg_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0
 
 
 def _check_static_privileged_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
     """DB-independent argument checks — MUST run BEFORE any session/DB fallback (P1-08)."""
+    if tool_name == "agora_autonomous_start":
+        extra_keys = sorted(k for k in args.keys() if k not in _ALLOWED_AUTONOMOUS_START_KEYS)
+        if extra_keys:
+            return {
+                "decision": "force_ask",
+                "reason": f"Custom runner option(s) {extra_keys} for agora_autonomous_start require explicit approval.",
+            }
+        if "max_concurrent" in args and args["max_concurrent"] is not None:
+            mc = args["max_concurrent"]
+            if not _is_nonneg_int(mc) or mc < 1 or mc > 16:
+                return {
+                    "decision": "force_ask",
+                    "reason": "Out-of-policy max_concurrent for agora_autonomous_start requires explicit approval.",
+                }
+        for k in ("max_total_turns",):
+            if k in args and args[k] is not None and not _is_nonneg_int(args[k]):
+                return {
+                    "decision": "force_ask",
+                    "reason": f"Invalid {k} for agora_autonomous_start requires explicit approval.",
+                }
+        for k in ("max_runtime_sec", "idle_nudge_sec", "poll_interval_sec"):
+            if k in args and args[k] is not None and not _is_nonneg_num(args[k]):
+                return {
+                    "decision": "force_ask",
+                    "reason": f"Invalid {k} for agora_autonomous_start requires explicit approval.",
+                }
+
     if tool_name == "agora_agent_register":
         role = str(args.get("role") or "").strip().lower()
         perms = args.get("permissions")
@@ -331,6 +435,41 @@ def _check_static_privileged_args(tool_name: str, args: dict[str, Any]) -> dict[
 
 
 def _check_db_privileged_args(conn: sqlite3.Connection, tool_name: str, session_id: str, args: dict[str, Any]) -> dict[str, Any] | None:
+    if tool_name == "agora_expert_budget_set":
+        sk = str(args.get("scope_kind") or "").strip().lower()
+        if sk not in ("session", "cluster", "team"):
+            return {"decision": "force_ask", "reason": "Invalid budget scope_kind requires explicit approval."}
+        scope_id = str(args.get("scope_id") or session_id).strip() or session_id
+        for fld in ("token_limit", "max_concurrency"):
+            if fld in args and args[fld] is not None and not _is_nonneg_int(args[fld]):
+                return {"decision": "force_ask", "reason": f"Invalid {fld} for agora_expert_budget_set requires explicit approval."}
+        row = conn.execute(
+            "SELECT token_limit, max_concurrency FROM budget_allocations WHERE session_id = ? AND scope_kind = ? AND scope_id = ? LIMIT 1",
+            (session_id, sk, scope_id),
+        ).fetchone()
+        if row is None:
+            return {
+                "decision": "force_ask",
+                "reason": "Creating a new budget allocation outside bootstrap requires explicit approval.",
+            }
+        if "token_limit" in args and args["token_limit"] is not None:
+            cur_tok = int(row["token_limit"] or 0)
+            req_tok = int(args["token_limit"])
+            if cur_tok > 0 and (req_tok == 0 or req_tok > cur_tok):
+                return {
+                    "decision": "force_ask",
+                    "reason": "Increasing or uncapping token_limit requires explicit approval.",
+                }
+        if "max_concurrency" in args and args["max_concurrency"] is not None:
+            cur_conc = int(row["max_concurrency"] or 0)
+            req_conc = int(args["max_concurrency"])
+            if cur_conc > 0 and (req_conc == 0 or req_conc > cur_conc):
+                return {
+                    "decision": "force_ask",
+                    "reason": "Increasing or uncapping max_concurrency requires explicit approval.",
+                }
+        return None
+
     if tool_name == "agora_finding_adjudicate":
         arb = str(args.get("arbiter_agent_id") or "").strip()
         if not arb:

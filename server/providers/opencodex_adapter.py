@@ -1,6 +1,7 @@
 """OpenCodex HTTP proxy adapter with dynamic /v1/models discovery and /v1/responses execution."""
 from __future__ import annotations
 
+from collections import deque
 import http.client
 import ipaddress
 import json
@@ -30,9 +31,14 @@ sys.dont_write_bytecode = True
 
 DEFAULT_OPENCODEX_BASE = "http://127.0.0.1:10100"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
-MAX_TOOL_TURNS = 10
+MAX_TOOL_TURNS = 6
 MAX_FILE_BYTES = 32_000
-MAX_SHELL_OUTPUT_CHARS = 16_000
+MAX_TOOL_OUTPUT_BYTES = 4096
+MAX_BOARD_OUTPUT_BYTES = 3072
+MAX_HISTORY_BYTES = 12288
+MAX_HISTORY_ROUNDS = 2
+MAX_REQUEST_INPUT_CHARS = 96_000
+MAX_SHELL_OUTPUT_CHARS = 8_000
 DEFAULT_SHELL_TIMEOUT_SEC = 30.0
 MAX_SHELL_TIMEOUT_SEC = 120.0
 BLOCKED_TARGET_MARKERS = (
@@ -576,7 +582,83 @@ def _resolve_contained_path(rel: str, root: Path) -> Path | None:
     return None
 
 
-def _execute_local_tool(name: str, args: dict[str, Any], root: Path, permissions: dict[str, Any]) -> str:
+def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, int, int]:
+    raw = text.encode("utf-8", errors="replace")
+    total = len(raw)
+    if total <= max_bytes:
+        return text, total, total
+    clipped = raw[:max(0, max_bytes)].decode("utf-8", errors="ignore")
+    return clipped, len(clipped.encode("utf-8", errors="replace")), total
+
+
+def _compact_tool_output(fname: str, raw_output: str, limit_bytes: int) -> str:
+    """Bound tool outputs safely so cumulative stateless replay cannot explode input tokens."""
+    eff_limit = max(256, int(limit_bytes))
+    encoded_len = len(raw_output.encode("utf-8", errors="replace"))
+    if encoded_len <= eff_limit:
+        return raw_output
+    if fname == "agora_read_board":
+        try:
+            obj = json.loads(raw_output)
+        except (TypeError, ValueError):
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("posts"), list):
+            posts = obj["posts"]
+            compact_posts: list[dict[str, Any]] = []
+            for p in posts:
+                if not isinstance(p, dict):
+                    continue
+                item = {k: v for k, v in p.items() if k != "body"}
+                body_str = str(p.get("body") or "")
+                item["body"] = body_str
+                compact_posts.append(item)
+            out_obj = dict(obj)
+            out_obj["posts"] = compact_posts
+            # Progressively tighten post body budgets, keeping newest posts intact when needed.
+            for per_body in (320, 180, 96, 40, 0):
+                for idx, cp in enumerate(compact_posts):
+                    orig = str(posts[idx].get("body") or "") if idx < len(posts) and isinstance(posts[idx], dict) else str(cp.get("body") or "")
+                    if len(orig.encode("utf-8", errors="replace")) > per_body:
+                        clip, _, _ = _truncate_utf8(orig, per_body)
+                        cp["body"] = clip + ("..." if per_body > 0 else "")
+                        cp["body_truncated"] = True
+                    else:
+                        cp["body"] = orig
+                        cp.pop("body_truncated", None)
+                ser = json.dumps(out_obj, ensure_ascii=False)
+                if len(ser.encode("utf-8", errors="replace")) <= eff_limit:
+                    return ser
+            while len(compact_posts) > 1:
+                compact_posts.pop(0)
+                out_obj["posts_dropped"] = int(out_obj.get("posts_dropped") or 0) + 1
+                ser = json.dumps(out_obj, ensure_ascii=False)
+                if len(ser.encode("utf-8", errors="replace")) <= eff_limit:
+                    return ser
+            return json.dumps(
+                {
+                    "ok": bool(out_obj.get("ok", True)),
+                    "returned_count": len(compact_posts),
+                    "has_more": True,
+                    "next_cursor": out_obj.get("next_cursor"),
+                    "acked_mentions": out_obj.get("acked_mentions"),
+                    "truncated": True,
+                },
+                ensure_ascii=False,
+            )
+    marker = f"\n...[truncated; {encoded_len} bytes total]..."
+    head_budget = max(64, eff_limit - len(marker.encode("utf-8")))
+    clip, _, _ = _truncate_utf8(raw_output, head_budget)
+    return clip + marker
+
+
+def _execute_local_tool(
+    name: str,
+    args: dict[str, Any],
+    root: Path,
+    permissions: dict[str, Any],
+    *,
+    max_output_bytes: int = MAX_TOOL_OUTPUT_BYTES,
+) -> str:
     root_resolved = root.resolve()
     if name == "read_file":
         if not permissions.get("workspace_read", True):
@@ -591,9 +673,59 @@ def _execute_local_tool(name: str, args: dict[str, Any], root: Path, permissions
             return "ERROR: blocked immutable Agora safety target."
         if not target.is_file():
             return f"ERROR: file not found: {rel}"
+        eff_max = max(256, min(MAX_TOOL_OUTPUT_BYTES, int(max_output_bytes)))
+        raw_offset = args.get("offset")
+        raw_limit = args.get("limit")
+        try:
+            offset = max(0, int(raw_offset)) if raw_offset is not None and not isinstance(raw_offset, bool) else 0
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            req_limit = int(raw_limit) if raw_limit is not None and not isinstance(raw_limit, bool) else eff_max
+        except (TypeError, ValueError):
+            req_limit = eff_max
+        total_size = target.stat().st_size
+        if offset >= total_size:
+            return f"[offset={offset} shown=0/{total_size} EOF]"
+        header_reserve = len(
+            f"[offset={total_size} shown={total_size}/{total_size} next={total_size}]\n".encode("utf-8")
+        )
+        rem_budget = eff_max - header_reserve
+        if rem_budget < 8:
+            return "ERROR: output budget too small for paginated read_file."
+        body_budget = min(req_limit, rem_budget)
+        if body_budget < 4:
+            return "ERROR: invalid read_file limit (minimum 4 bytes for UTF-8)."
         with target.open("rb") as fh:
-            raw = fh.read(MAX_FILE_BYTES)
-        return raw.decode("utf-8", errors="replace")
+            fh.seek(offset)
+            raw = fh.read(body_budget)
+        # Keep multi-byte UTF-8 sequences (up to 4 bytes) intact across pagination boundaries.
+        def _decode_bounded(buf: bytes, is_eof: bool) -> tuple[bytes, str]:
+            if not is_eof and len(buf) > 0:
+                for trim in range(min(4, len(buf))):
+                    cand = buf if trim == 0 else buf[:-trim]
+                    if not cand:
+                        continue
+                    try:
+                        return cand, cand.decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue
+            return buf, buf.decode("utf-8", errors="replace")
+
+        raw, text = _decode_bounded(raw, offset + len(raw) >= total_size)
+        while raw:
+            next_off = offset + len(raw)
+            if next_off < total_size:
+                header = f"[offset={offset} shown={len(raw)}/{total_size} next={next_off}]\n"
+                out = header + text
+            else:
+                out = text
+            if len(out.encode("utf-8")) <= eff_max:
+                return out
+            # Guard against U+FFFD expansion on malformed input bytes.
+            raw = raw[: max(1, len(raw) // 2)]
+            raw, text = _decode_bounded(raw, offset + len(raw) >= total_size)
+        return "ERROR: unable to fit read_file slice inside output budget."
     if name == "write_file":
         if not permissions.get("workspace_write", True):
             return "ERROR: workspace_write permission revoked."
@@ -836,10 +968,14 @@ class OpenCodexAdapter(ProviderAdapter):
                 {
                     "type": "function",
                     "name": "read_file",
-                    "description": "Read a workspace text file.",
+                    "description": f"Read a bounded UTF-8 excerpt (up to {MAX_TOOL_OUTPUT_BYTES} bytes) from a workspace text file.",
                     "parameters": {
                         "type": "object",
-                        "properties": {"path": {"type": "string"}},
+                        "properties": {
+                            "path": {"type": "string"},
+                            "offset": {"type": "integer", "description": "Byte offset to start reading from (default 0)."},
+                            "limit": {"type": "integer", "description": f"Max bytes to read (256..{MAX_TOOL_OUTPUT_BYTES})."},
+                        },
                         "required": ["path"],
                     },
                 }
@@ -894,10 +1030,10 @@ class OpenCodexAdapter(ProviderAdapter):
             if t.get("name")
         ]
 
-        def _dispatch_tool_call(fname: str, fargs: dict[str, Any]) -> str:
+        def _dispatch_tool_call(fname: str, fargs: dict[str, Any], *, max_output_bytes: int = MAX_TOOL_OUTPUT_BYTES) -> str:
             if fname in extra_tool_names and extra_tool_executor is not None:
                 return extra_tool_executor(fname, fargs)
-            return _execute_local_tool(fname, fargs, root, permissions)
+            return _execute_local_tool(fname, fargs, root, permissions, max_output_bytes=max_output_bytes)
 
         def _call_responses() -> tuple[int, dict[str, Any]]:
             payload: dict[str, Any] = {
@@ -988,9 +1124,14 @@ class OpenCodexAdapter(ProviderAdapter):
                 out = re.sub(r"<\|tool_call\|>.*?<\|/tool_call\|>", "", out, flags=re.IGNORECASE | re.DOTALL)
                 return out.strip()
 
+            def _payload_size_bytes(items: list[dict[str, Any]]) -> int:
+                return len(json.dumps(items, ensure_ascii=False).encode("utf-8", errors="replace"))
+
             def _run_chat_tool_loop(messages: list[dict[str, Any]], cur_fb: dict[str, Any], start_turns: int) -> tuple[str, int, str]:
                 nonlocal tool_calls_executed
                 turns = start_turns
+                base_messages = list(messages)
+                chat_rounds: deque[list[dict[str, Any]]] = deque(maxlen=MAX_HISTORY_ROUNDS)
                 out_text = ""
                 while True:
                     abort_err = _check_abort()
@@ -1008,7 +1149,8 @@ class OpenCodexAdapter(ProviderAdapter):
                     if turns >= MAX_TOOL_TURNS:
                         return "", turns, f"TOOL_DEPTH_EXHAUSTED: exceeded MAX_TOOL_TURNS={MAX_TOOL_TURNS}."
                     turns += 1
-                    messages.append(msg)
+                    round_msgs: list[dict[str, Any]] = [msg]
+                    per_call_cap = max(512, MAX_HISTORY_BYTES // max(1, len(tcalls)))
                     for tc in tcalls:
                         abort_err = _check_abort()
                         if abort_err:
@@ -1016,20 +1158,34 @@ class OpenCodexAdapter(ProviderAdapter):
                         fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                         fname = str(fn.get("name") or "")
                         fargs, arg_err = _parse_tool_args(fn.get("arguments"))
+                        base_lim = MAX_BOARD_OUTPUT_BYTES if fname == "agora_read_board" else MAX_TOOL_OUTPUT_BYTES
+                        call_cap = min(base_lim, per_call_cap)
                         if arg_err or fargs is None:
                             res_text = arg_err or "ERROR: INVALID_TOOL_ARGUMENTS"
                         elif fname in irreversible_tools and not model_verified:
                             res_text = "ERROR: MODEL_UNVERIFIED: refusing irreversible action without verified reported model."
                         else:
-                            res_text = _dispatch_tool_call(fname, fargs)
+                            res_text = _dispatch_tool_call(fname, fargs, max_output_bytes=call_cap)
                             tool_calls_executed += 1
-                        messages.append(
+                        res_text = _compact_tool_output(fname, res_text, call_cap)
+                        round_msgs.append(
                             {
                                 "role": "tool",
                                 "tool_call_id": str(tc.get("id") or ""),
                                 "content": res_text,
                             }
                         )
+                    chat_rounds.append(round_msgs)
+                    while len(chat_rounds) > 1 and sum(_payload_size_bytes(r) for r in chat_rounds) > MAX_HISTORY_BYTES:
+                        chat_rounds.popleft()
+                    req_messages = base_messages + [m for r in chat_rounds for m in r]
+                    while len(chat_rounds) > 1 and len(json.dumps(req_messages, ensure_ascii=False)) > MAX_REQUEST_INPUT_CHARS:
+                        chat_rounds.popleft()
+                        req_messages = base_messages + [m for r in chat_rounds for m in r]
+                    if len(json.dumps(req_messages, ensure_ascii=False)) > MAX_REQUEST_INPUT_CHARS:
+                        return "", turns, "CONTEXT_BUDGET_EXCEEDED: tool request exceeded MAX_REQUEST_INPUT_CHARS."
+                    messages.clear()
+                    messages.extend(req_messages)
                     abort_err = _check_abort()
                     if abort_err:
                         return "", turns, abort_err
@@ -1065,12 +1221,15 @@ class OpenCodexAdapter(ProviderAdapter):
                         error=f"OpenCodex /v1/responses HTTP {status_code}: {redact_diagnostic_text(data, 300)}",
                     )
                 else:
-                    # Stateless full-history function_call loop (no previous_response_id dependency).
-                    resp_input: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
-                    chat_fallback_msgs: list[dict[str, Any]] = [
+                    # Bounded sliding-window tool-history loop (prevents quadratic input-token replay).
+                    base_input: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
+                    resp_rounds: deque[list[dict[str, Any]]] = deque(maxlen=MAX_HISTORY_ROUNDS)
+                    resp_input: list[dict[str, Any]] = list(base_input)
+                    chat_base_msgs: list[dict[str, Any]] = [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ]
+                    chat_rounds_fb: deque[list[dict[str, Any]]] = deque(maxlen=MAX_HISTORY_ROUNDS)
                     cur_data = data
                     _accumulate_usage(cur_data)
                     new_handle = str(data.get("id") or cache_key)
@@ -1095,13 +1254,15 @@ class OpenCodexAdapter(ProviderAdapter):
                             cur_data = {}
                             break
                         turns += 1
-                        # Preserve all continuation-relevant output items in exact protocol order.
+                        round_items: list[dict[str, Any]] = []
+                        # Keep complete model turn items paired with their outputs so no call_id is orphaned.
                         for it in out_items:
                             if it.get("type") in ("reasoning", "message", "function_call"):
-                                resp_input.append(it)
+                                round_items.append(it)
                         prior_asst_text = _extract_responses_text(cur_data).strip()
                         chat_tcalls: list[dict[str, Any]] = []
                         chat_tool_results: list[dict[str, Any]] = []
+                        per_call_cap = max(512, MAX_HISTORY_BYTES // max(1, len(calls)))
                         for idx, fc in enumerate(calls):
                             abort_err = _check_abort()
                             if abort_err:
@@ -1111,27 +1272,44 @@ class OpenCodexAdapter(ProviderAdapter):
                             fname = str(fc.get("name") or "")
                             farg_str = fc.get("arguments") if isinstance(fc.get("arguments"), str) else json.dumps(fc.get("arguments") if fc.get("arguments") is not None else {})
                             fargs, arg_err = _parse_tool_args(fc.get("arguments"))
+                            base_lim = MAX_BOARD_OUTPUT_BYTES if fname == "agora_read_board" else MAX_TOOL_OUTPUT_BYTES
+                            call_cap = min(base_lim, per_call_cap)
                             if arg_err or fargs is None:
                                 res_text = arg_err or "ERROR: INVALID_TOOL_ARGUMENTS"
                             elif fname in irreversible_tools and not model_verified:
                                 res_text = "ERROR: MODEL_UNVERIFIED: refusing irreversible action without verified reported model."
                             else:
-                                res_text = _dispatch_tool_call(fname, fargs)
+                                res_text = _dispatch_tool_call(fname, fargs, max_output_bytes=call_cap)
                                 tool_calls_executed += 1
-                            resp_input.append({"type": "function_call_output", "call_id": cid, "output": res_text})
+                            res_text = _compact_tool_output(fname, res_text, call_cap)
+                            round_items.append({"type": "function_call_output", "call_id": cid, "output": res_text})
                             chat_tcalls.append({"id": cid, "type": "function", "function": {"name": fname, "arguments": farg_str}})
                             chat_tool_results.append({"role": "tool", "tool_call_id": cid, "content": res_text})
                         if loop_err:
                             cur_data = {}
                             break
-                        chat_fallback_msgs.append(
-                            {
-                                "role": "assistant",
-                                "content": prior_asst_text if prior_asst_text else None,
-                                "tool_calls": chat_tcalls,
-                            }
+                        resp_rounds.append(round_items)
+                        while len(resp_rounds) > 1 and sum(_payload_size_bytes(r) for r in resp_rounds) > MAX_HISTORY_BYTES:
+                            resp_rounds.popleft()
+                        resp_input = base_input + [item for r in resp_rounds for item in r]
+                        while len(resp_rounds) > 1 and (len(system_prompt) + len(json.dumps(resp_input, ensure_ascii=False))) > MAX_REQUEST_INPUT_CHARS:
+                            resp_rounds.popleft()
+                            resp_input = base_input + [item for r in resp_rounds for item in r]
+                        if (len(system_prompt) + len(json.dumps(resp_input, ensure_ascii=False))) > MAX_REQUEST_INPUT_CHARS:
+                            loop_err = "CONTEXT_BUDGET_EXCEEDED: tool request exceeded MAX_REQUEST_INPUT_CHARS."
+                            cur_data = {}
+                            break
+                        chat_rounds_fb.append(
+                            [
+                                {
+                                    "role": "assistant",
+                                    "content": prior_asst_text if prior_asst_text else None,
+                                    "tool_calls": chat_tcalls,
+                                },
+                                *chat_tool_results,
+                            ]
                         )
-                        chat_fallback_msgs.extend(chat_tool_results)
+                        chat_fallback_msgs = chat_base_msgs + [m for r in chat_rounds_fb for m in r]
                         follow_payload: dict[str, Any] = {
                             "model": model_id,
                             "instructions": system_prompt,

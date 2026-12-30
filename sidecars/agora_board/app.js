@@ -53,13 +53,11 @@
     dfStick: true,
     viewAs: '',
     hiddenAgents: new Set(),
-    expanded: new Set(),
     seenSeqs: new Set(),
     unreadWatermark: 0,
     firstLoad: true,
     stick: true,
     lastOk: 0,
-    clampsDirty: false,
     msgBySeq: new Map(),
     agentById: new Map(),
     teamById: new Map(),
@@ -279,7 +277,14 @@
       method: 'GET',
       headers: { 'X-Sidecar-Background-Poll': '1' },
     });
-    if (!res.ok) throw new Error(`/api/agora: ${res.status}`);
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const errBody = await res.json();
+        detail = errBody?.summary || errBody?.error || '';
+      } catch {}
+      throw new Error(detail || `/api/agora: ${res.status}`);
+    }
     return res.json();
   }
 
@@ -472,7 +477,7 @@
     $('empty').classList.toggle('hidden', view !== 'empty');
     if (view === 'board' && state.snap) {
       if (state.tab === 'graph') { renderGraph(); renderSideFeed(); }
-      if (state.tab === 'feed') { measureClamps(); keepPinned(); updateJump(); }
+      if (state.tab === 'feed') { keepPinned(); updateJump(); }
     }
   }
 
@@ -895,7 +900,6 @@
     const isCallout = calloutTypes.has(kind);
     const isDf = String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight';
     const ci = isDf ? dfCombatInfo(p) : null;
-    const open = state.expanded.has(p.seq);
     const ch = p.channel || '#public';
     const priv = isPrivateChannel(ch);
     const scopeBadge = `<span class="scope-badge ${priv ? 'internal' : 'public'}" title="${priv ? 'Internal isolated board' : 'Shared public board'}">${priv ? 'INTERNAL' : 'PUBLIC'}</span>`;
@@ -921,8 +925,7 @@
     if (grouped) {
       return `<article class="${cls}" data-seq="${p.seq}" data-testid="agora-message">
         <span class="msg-gtime" title="${esc(`#${p.seq} · ${fmtFull(t)}`)}">#${p.seq}</span>
-        <div class="msg-body md ${open ? 'open' : ''}">${md(p.body)}</div>
-        <button type="button" class="msg-more hidden" aria-expanded="${open}">${open ? 'Show less' : 'Show more'}</button>
+        <div class="msg-body md open">${md(p.body)}</div>
       </article>`;
     }
 
@@ -950,22 +953,8 @@
         ${dfJump}
         <time class="ts" title="${esc(`#${p.seq} · ${fmtFull(t)}`)}">#${p.seq} · ${esc(fmtClock(t))}</time>
       </header>
-      <div class="msg-body md ${open ? 'open' : ''}">${md(p.body)}</div>
-      <button type="button" class="msg-more hidden" aria-expanded="${open}">${open ? 'Show less' : 'Show more'}</button>
+      <div class="msg-body md open">${md(p.body)}</div>
     </article>`;
-  }
-
-  function measureClamps() {
-    const bodies = [...$('feed').querySelectorAll('.msg-body')];
-    const open = bodies.map((b) => b.classList.contains('open'));
-    for (const b of bodies) { b.classList.add('clamped'); b.classList.remove('open'); }
-    const overflows = bodies.map((b) => b.scrollHeight > b.clientHeight + 4);
-    bodies.forEach((b, i) => {
-      b.classList.toggle('open', open[i]);
-      b.classList.toggle('clamped', overflows[i]);
-      b.nextElementSibling?.classList.toggle('hidden', !overflows[i]);
-    });
-    if (state.tab === 'feed') state.clampsDirty = false;
   }
 
   const nearBottom = () => window.innerHeight + window.scrollY >= document.body.scrollHeight - 100;
@@ -1023,8 +1012,6 @@
     }
 
     feed.innerHTML = chunks.join('');
-    if (state.tab === 'feed') measureClamps();
-    else state.clampsDirty = true;
 
     for (const seq of newSet) feed.querySelector(`.msg[data-seq="${seq}"]`)?.classList.add('new');
     if ($('f-autoscroll').checked && state.tab === 'feed' && (state.firstLoad || state.stick || (newSet.size && wasNearBottom))) {
@@ -1629,7 +1616,6 @@
       if (tab === 'overview') renderOverview();
       if (tab === 'feed') {
         renderFeed();
-        if (state.clampsDirty) measureClamps();
         keepPinned();
       }
       if (tab === 'members') renderMembers();
@@ -1745,21 +1731,6 @@
     if (chip) { state.channel = chip.dataset.channel; renderChannels(); renderFeed(); return; }
     const seqRef = e.target.closest('[data-seq-ref]');
     if (seqRef) { goToPost(Number(seqRef.dataset.seqRef)); return; }
-    let more = e.target.closest('.msg-more');
-    if (!more) {
-      const row = e.target.closest('.feed .msg');
-      if (!row || e.target.closest('a, button, input, [data-seq-ref]')) return;
-      if (String(window.getSelection?.() || '').length) return;
-      const btn = row.querySelector('.msg-more');
-      if (!btn || btn.classList.contains('hidden')) return;
-      more = btn;
-    }
-    const body = more.previousElementSibling;
-    const seq = Number(more.closest('.msg').dataset.seq);
-    const open = body.classList.toggle('open');
-    more.textContent = open ? 'Show less' : 'Show more';
-    more.setAttribute('aria-expanded', String(open));
-    if (open) { state.expanded.add(seq); state.stick = false; } else state.expanded.delete(seq);
   });
 
   // Composer submit & quick mention chips
@@ -1870,7 +1841,7 @@
     resizeRaf = requestAnimationFrame(() => {
       if (!state.snap) return;
       if (state.tab === 'graph') renderGraph();
-      if (state.tab === 'feed') { measureClamps(); keepPinned(); }
+      if (state.tab === 'feed') keepPinned();
     });
   });
 
@@ -1898,11 +1869,24 @@
         }
         state.buildId = data.build_id;
       }
+      if (data && (data.isError || data.ok === false)) {
+        throw new Error(data.summary || data.error || 'Agora bridge returned an error snapshot.');
+      }
+      if (!data || (!data.unchanged && !data.hive) || (data.unchanged && !state.snap)) {
+        throw new Error('Agora bridge returned an invalid snapshot.');
+      }
       state.lastOk = Date.now();
       setLive(true);
-      if (data && !data.unchanged && data.hive) {
+      if (!data.unchanged && data.hive) {
         ingest(data);
-      } else if (data && data.unchanged && state.snap) {
+        if (!data.active_session_id && data.diagnostics?.code === 'LEGACY_UNBOUND_SESSIONS') {
+          const n = Number(data.diagnostics.unbound_session_count || 0);
+          const el = $('empty-body');
+          if (el) {
+            el.textContent = `Detected ${n} unbound legacy Agora session(s) without conversation binding (possibly created by an older MCP server). Restart/reload Agora MCP if needed, then start a new session in this conversation.`;
+          }
+        }
+      } else if (data.unchanged && state.snap) {
         showView('board');
       }
     } catch (err) {

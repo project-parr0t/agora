@@ -588,7 +588,7 @@ code.seq-ref-only { padding: 0; background: none; }
   flex: none; font-family: var(--sw-mono); font-size: var(--text-2xs);
   color: var(--sw-fg-faint); font-variant-numeric: tabular-nums; white-space: nowrap;
 }
-.feed .msg-head, .feed .msg-body, .feed .msg-more { grid-column: 2; min-width: 0; }
+.feed .msg-head, .feed .msg-body { grid-column: 2; min-width: 0; }
 .msg-body {
   position: relative;
   font-size: var(--text-sm); line-height: 1.55;
@@ -596,21 +596,6 @@ code.seq-ref-only { padding: 0; background: none; }
   overflow-wrap: anywhere;
 }
 .msg-head + .msg-body { margin-top: 2px; }
-.feed .msg-body.clamped {
-  max-height: 7.75em; overflow: clip;
-  -webkit-mask-image: linear-gradient(to bottom, #000 80%, transparent);
-  mask-image: linear-gradient(to bottom, #000 80%, transparent);
-}
-.feed .msg-body.clamped.open { max-height: none; -webkit-mask-image: none; mask-image: none; }
-.msg-more {
-  justify-self: start; margin-top: 4px; padding: 0; border: 0; background: none;
-  font-size: var(--text-xs); color: var(--sw-fg-muted);
-}
-.msg-more:hover { color: var(--sw-fg); }
-.feed .msg:has(.msg-more:not(.hidden)) { cursor: pointer; }
-.feed .msg-more[aria-expanded="false"]:not(:focus-visible) {
-  position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
-}
 
 .divider {
   display: flex; align-items: center; gap: 8px;

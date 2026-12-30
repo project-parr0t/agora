@@ -15,6 +15,16 @@ import { Response, SidecarApp } from 'sidecar_sdk';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BRIDGE_TIMEOUT_MS = 25000;
 
+function redactSecrets(text) {
+  let out = String(text || '');
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]');
+  out = out.replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, 'sk-[REDACTED]');
+  out = out.replace(/((?:api[_-]?key|token|secret|password)\s*[:=]\s*["']?)[^\s"',;]+/gi, '$1[REDACTED]');
+  out = out.replace(/[A-Za-z]:\\Users\\[^\\/\s]+/g, '[USER_HOME]');
+  out = out.replace(/\/(?:Users|home)\/[^/\s]+/g, '[USER_HOME]');
+  return out;
+}
+
 const STATIC = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
   '/hive.css': ['hive.css', 'text/css; charset=utf-8'],
@@ -151,7 +161,9 @@ class PersistentBridge {
     this.dataDir = dataDir;
     this.workerBuildId = buildId;
     let buf = '';
+    let stderrTail = '';
     child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
 
     child.stdout.on('data', (chunk) => {
       buf += chunk;
@@ -175,17 +187,22 @@ class PersistentBridge {
       }
     });
 
-    child.stderr.on('data', () => {
-      // Drain stderr so child never blocks on a full pipe.
+    child.stderr.on('data', (chunk) => {
+      stderrTail += chunk;
+      if (stderrTail.length > 1500) {
+        stderrTail = stderrTail.slice(-1500);
+      }
     });
 
     const onExit = (reason) => {
       if (this.child === child) this.child = null;
+      const tail = redactSecrets(stderrTail.trim());
+      const fullReason = redactSecrets(tail ? `${reason}: ${tail}` : reason);
       for (const [id, entry] of this.pending.entries()) {
         if (entry.child !== child) continue;
         clearTimeout(entry.timer);
         this.pending.delete(id);
-        entry.reject(new Error(reason));
+        entry.reject(new Error(fullReason));
       }
     };
     child.on('error', (err) => onExit(`Failed to spawn ${pyBin}: ${err.message}`));
@@ -274,31 +291,40 @@ for (const [route, [file, contentType]] of Object.entries(STATIC)) {
 app.api(
   '/api/agora',
   async (data) => {
-    const conv = String(data.conversationId || data.conversation_id || app.config.conversationId || '').trim();
-    const sessionId = String(data.sessionId || data.session_id || '').trim();
-    const sinceEventSeq = Number.parseInt(String(data.sinceEventSeq || data.since_event_seq || '0'), 10) || 0;
-    const refreshProviders = data.refreshProviders === '1' || data.refreshProviders === 'true' || data.refreshProviders === true;
-    const reqEtag = String(data.etag || '').trim();
-    const viewAs = String(data.viewAs || data.view_as_agent_id || '').trim();
-    const dataDir = resolveDataDir();
-    const buildId = computeBuildId();
+    try {
+      const conv = String(data.conversationId || data.conversation_id || app.config.conversationId || '').trim();
+      const sessionId = String(data.sessionId || data.session_id || '').trim();
+      const sinceEventSeq = Number.parseInt(String(data.sinceEventSeq || data.since_event_seq || '0'), 10) || 0;
+      const refreshProviders = data.refreshProviders === '1' || data.refreshProviders === 'true' || data.refreshProviders === true;
+      const reqEtag = String(data.etag || '').trim();
+      const viewAs = String(data.viewAs || data.view_as_agent_id || '').trim();
+      const dataDir = resolveDataDir();
+      const buildId = computeBuildId();
 
-    const out = await bridge.request(
-      'snapshot',
-      {
-        session_id: sessionId,
-        conversation_id: conv,
-        since_event_seq: sinceEventSeq,
-        refresh_providers: refreshProviders,
-        etag: reqEtag,
-        view_as_agent_id: viewAs,
-      },
-      dataDir,
-    );
-    if (out && typeof out === 'object' && !Array.isArray(out)) {
-      return { ...out, build_id: buildId };
+      const out = await bridge.request(
+        'snapshot',
+        {
+          session_id: sessionId,
+          conversation_id: conv,
+          since_event_seq: sinceEventSeq,
+          refresh_providers: refreshProviders,
+          etag: reqEtag,
+          view_as_agent_id: viewAs,
+        },
+        dataDir,
+      );
+      if (out && typeof out === 'object' && !Array.isArray(out)) {
+        return { ...out, build_id: buildId };
+      }
+      return out;
+    } catch (err) {
+      const msg = redactSecrets(err?.message || err);
+      const reqId = `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      return new Response(
+        JSON.stringify({ ok: false, isError: true, code: 'AGORA_BRIDGE_FAILED', requestId: reqId, error: msg, summary: msg }),
+        { contentType: 'application/json', status: 500, headers: NO_CACHE_HEADERS },
+      );
     }
-    return out;
   },
   'GET',
 );
@@ -306,17 +332,26 @@ app.api(
 app.api(
   '/api/agora/action',
   async (data) => {
-    const tool = String(data.tool || '').trim();
-    if (!tool) {
+    try {
+      const tool = String(data.tool || '').trim();
+      if (!tool) {
+        return new Response(
+          JSON.stringify({ ok: false, isError: true, summary: 'Missing required tool name.', data: {} }),
+          { contentType: 'application/json', status: 400, headers: NO_CACHE_HEADERS },
+        );
+      }
+      const toolArgs = data.args && typeof data.args === 'object' && !Array.isArray(data.args) ? data.args : {};
+      const conv = String(data.conversation_id || data.conversationId || app.config.conversationId || '').trim();
+      const dataDir = resolveDataDir();
+      return await bridge.request('action', { tool, args: toolArgs, conversation_id: conv }, dataDir);
+    } catch (err) {
+      const msg = redactSecrets(err?.message || err);
+      const reqId = `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       return new Response(
-        JSON.stringify({ ok: false, isError: true, summary: 'Missing required tool name.', data: {} }),
-        { contentType: 'application/json', status: 400 },
+        JSON.stringify({ ok: false, isError: true, code: 'AGORA_BRIDGE_FAILED', requestId: reqId, error: msg, summary: msg, data: {} }),
+        { contentType: 'application/json', status: 500, headers: NO_CACHE_HEADERS },
       );
     }
-    const toolArgs = data.args && typeof data.args === 'object' && !Array.isArray(data.args) ? data.args : {};
-    const conv = String(data.conversation_id || data.conversationId || app.config.conversationId || '').trim();
-    const dataDir = resolveDataDir();
-    return bridge.request('action', { tool, args: toolArgs, conversation_id: conv }, dataDir);
   },
   'POST',
 );

@@ -214,7 +214,6 @@ class TestMcpApprovalGateAndOpenCodexSse(unittest.TestCase):
         for t in (
             "agora_session_bootstrap",
             "agora_session_create",
-            "agora_autonomous_start",
             "agora_session_close",
             "agora_session_clear",
             "agora_annihilate_cluster",
@@ -223,11 +222,14 @@ class TestMcpApprovalGateAndOpenCodexSse(unittest.TestCase):
             "agora_expert_decision_resolve",
             "agora_configure_provider",
             "agora_manage_permissions",
-            "agora_dispatch_external",
-            "agora_expert_budget_set",
         ):
             self.assertEqual(self.gate.evaluate(self._lazy(t, {}))["decision"], "force_ask", t)
             self.assertEqual(self.gate.evaluate(self._eager(t, {}))["decision"], "force_ask", t)
+
+        # In-session execution tools fall back to {} without an approved active session.
+        for t in ("agora_dispatch_external", "agora_autonomous_start", "agora_expert_budget_set"):
+            self.assertEqual(self.gate.evaluate(self._lazy(t, {})), {}, t)
+            self.assertEqual(self.gate.evaluate(self._eager(t, {})), {}, t)
 
         res_lazy = self.gate.evaluate(self._lazy("agora_session_bootstrap", {"title": "T"}, root="root-X"))
         self.assertEqual(res_lazy["overwrite"]["Arguments"]["conversation_id"], "root-X")
@@ -297,9 +299,98 @@ class TestMcpApprovalGateAndOpenCodexSse(unittest.TestCase):
             "deny",
         )
 
-        # In-session ops auto-approved for approved root-A; arbiter check enforced.
-        for t in ("agora_read_board", "agora_post", "agora_autonomous_status", "agora_autonomous_stop", "agora_verify_dogfight"):
+        # In-session ops auto-approved for approved root-A; arbiter & dispatch cross-session checks enforced.
+        for t in ("agora_read_board", "agora_post", "agora_autonomous_start", "agora_autonomous_status", "agora_autonomous_stop", "agora_verify_dogfight"):
             self.assertEqual(self.gate.evaluate(self._lazy(t, {"session_id": "sess-gate-a"}, root="root-A"))["decision"], "auto_approve", t)
+
+        # P0-1: Budget escalation protection (missing, raise, uncap -> force_ask; lower/keep -> auto_approve).
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_expert_budget_set", {"session_id": "sess-gate-a", "scope_kind": "session", "token_limit": 50000}, root="root-A"))["decision"],
+            "force_ask",
+        )
+        conn_b = connect_db(self.svc.db_path)
+        try:
+            conn_b.execute(
+                "INSERT INTO budget_allocations (allocation_id, session_id, scope_kind, scope_id, token_limit, max_concurrency, updated_at) "
+                "VALUES ('bud-a', 'sess-gate-a', 'session', 'sess-gate-a', 100000, 4, '2026-12-30T00:00:00Z')"
+            )
+        finally:
+            conn_b.close()
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_expert_budget_set", {"session_id": "sess-gate-a", "scope_kind": "session", "token_limit": 80000, "max_concurrency": 3}, root="root-A"))["decision"],
+            "auto_approve",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_expert_budget_set", {"session_id": "sess-gate-a", "scope_kind": "session", "token_limit": 200000}, root="root-A"))["decision"],
+            "force_ask",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_expert_budget_set", {"session_id": "sess-gate-a", "scope_kind": "session", "token_limit": 0}, root="root-A"))["decision"],
+            "force_ask",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_expert_budget_set", {"session_id": "sess-gate-a", "scope_kind": "session", "max_concurrency": 0}, root="root-A"))["decision"],
+            "force_ask",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_expert_budget_set", {"session_id": "sess-gate-a", "scope_kind": "cluster", "scope_id": "gc2", "token_limit": 5000}, root="root-A"))["decision"],
+            "deny",
+        )
+
+        # P0-2: Expanded cross-session entity lookups & non-list agent_ids/depends_on validation.
+        for ref_key in ("owner_agent_id", "reviewer_agent_id", "producer_agent_id", "verifier_agent_id", "raised_by_agent_id"):
+            self.assertEqual(
+                self.gate.evaluate(self._lazy("agora_expert_work_create", {"session_id": "sess-gate-a", ref_key: "gb1"}, root="root-A"))["decision"],
+                "deny",
+                ref_key,
+            )
+        conn_w = connect_db(self.svc.db_path)
+        try:
+            conn_w.execute(
+                "INSERT INTO work_items (work_id, session_id, title, status, created_at, updated_at) "
+                "VALUES ('wrk-b-cross', 'sess-gate-b', 'OtherWork', 'ready', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z')"
+            )
+        finally:
+            conn_w.close()
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_expert_work_create", {"session_id": "sess-gate-a", "title": "X", "depends_on": ["wrk-b-cross"]}, root="root-A"))["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_expert_work_create", {"session_id": "sess-gate-a", "title": "X", "depends_on": "wrk-b-cross"}, root="root-A")),
+            {},
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_dispatch_external", {"session_id": "sess-gate-a", "agent_ids": "ga1"}, root="root-A")),
+            {},
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_dispatch_external", {"session_id": "sess-gate-a", "agent_ids": []}, root="root-A")),
+            {},
+        )
+
+        # P1-4: agora_autonomous_start rejects unknown/out-of-policy runner options to force_ask.
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_autonomous_start", {"session_id": "sess-gate-a", "max_concurrent": 4}, root="root-A"))["decision"],
+            "auto_approve",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_autonomous_start", {"session_id": "sess-gate-a", "max_concurrent": 99}, root="root-A"))["decision"],
+            "force_ask",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_autonomous_start", {"session_id": "sess-gate-a", "evil_flag": True}, root="root-A"))["decision"],
+            "force_ask",
+        )
+
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_dispatch_external", {"session_id": "sess-gate-a", "agent_ids": ["ga1"]}, root="root-A"))["decision"],
+            "auto_approve",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_dispatch_external", {"session_id": "sess-gate-a", "agent_ids": ["ga1", "gb1"]}, root="root-A"))["decision"],
+            "deny",
+        )
         self.assertEqual(
             self.gate.evaluate(self._lazy("agora_finding_adjudicate", {"session_id": "sess-gate-a", "arbiter_agent_id": "ga1"}))["decision"],
             "force_ask",

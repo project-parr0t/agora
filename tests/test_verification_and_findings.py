@@ -518,6 +518,7 @@ function makeFakeChild(name) {
   c.stdout = new EventEmitter();
   c.stdout.setEncoding = function(enc) { this.encoding = enc; };
   c.stderr = new EventEmitter();
+  c.stderr.setEncoding = function(enc) { this.encoding = enc; };
   c.stdin = { writes: [], write(s) { this.writes.push(s); } };
   c.kill = () => { c.killed = true; };
   return c;
@@ -534,6 +535,7 @@ const resolveSidecarApiPath = () => '/fake/sidecar_api.py';
 const dirname = (p) => p;
 const BRIDGE_TIMEOUT_MS = 5000;
 const computeBuildId = () => 'build-test-1';
+const redactSecrets = (s) => String(s || '');
 """ + bridge_src + r"""
 (async () => {
   const b = new PersistentBridge();

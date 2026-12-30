@@ -227,6 +227,29 @@ def _is_tool_artifact_text(raw_text: str) -> bool:
     return False
 
 
+EXPERT_REVIEWER_ROLES = frozenset(
+    {"reviewer", "verifier", "arbiter", "team_lead", "cluster_lead", "coordinator"}
+)
+
+
+def _supports_autonomous_board_tools(provider_id: str) -> bool:
+    return str(provider_id or "").strip() == "opencodex"
+
+
+def _resolve_effective_agent_role(conn: sqlite3.Connection, session_id: str, agent_id: str, fallback_role: str) -> str:
+    role = str(fallback_role or "worker").strip().lower()
+    try:
+        ra = conn.execute(
+            "SELECT role FROM role_assignments WHERE session_id = ? AND agent_id = ? LIMIT 1",
+            (session_id, agent_id),
+        ).fetchone()
+        if ra and ra["role"]:
+            role = str(ra["role"]).strip().lower()
+    except sqlite3.OperationalError:
+        pass
+    return role
+
+
 def _build_agora_board_tools(
     db_path: Path,
     session_id: str,
@@ -234,6 +257,8 @@ def _build_agora_board_tools(
     cluster_id: str | None,
     is_dogfight: bool,
     *,
+    is_expert: bool = False,
+    agent_role: str = "worker",
     expected_generation: int | None = None,
     expected_lease_id: str | None = None,
     cancel_event: threading.Event | None = None,
@@ -241,6 +266,8 @@ def _build_agora_board_tools(
 ) -> tuple[list[dict[str, Any]], Callable[[str, dict[str, Any]], str], list[dict[str, Any]]]:
     """Build native Agora board/dogfight function tools for external agents (server-bound identity)."""
     recorded_actions: list[dict[str, Any]] = []
+    norm_role = str(agent_role or "worker").strip().lower()
+    can_review_expert = norm_role in EXPERT_REVIEWER_ROLES
     chan_hint = f"'#public' or '#cluster:{cluster_id}'" if cluster_id else "'#public'"
     post_desc = (
         (
@@ -348,6 +375,82 @@ def _build_agora_board_tools(
                 },
             ]
         )
+    if is_expert:
+        tools.extend(
+            [
+                {
+                    "type": "function",
+                    "name": "agora_expert_dispatch_plan",
+                    "description": "Inspect the live Expert System Work DAG (ready/blocked/in_review items, leases, pending CEO decisions, recommendations).",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+                {
+                    "type": "function",
+                    "name": "agora_expert_work_lease",
+                    "description": "Claim or release an atomic lease on a ready work item as yourself.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "work_id": {"type": "string"},
+                            "action": {"type": "string", "enum": ["claim", "release"]},
+                        },
+                        "required": ["work_id"],
+                    },
+                },
+                {
+                    "type": "function",
+                    "name": "agora_expert_artifact_submit",
+                    "description": "Submit a deliverable artifact linked to your leased in_progress work item and move it to in_review.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "work_id": {"type": "string"},
+                            "title": {"type": "string"},
+                            "summary": {"type": "string"},
+                            "ref_path": {"type": "string"},
+                            "revision": {"type": "string"},
+                        },
+                        "required": ["work_id", "title", "summary"],
+                    },
+                },
+            ]
+        )
+        if can_review_expert:
+            tools.extend(
+                [
+                    {
+                        "type": "function",
+                        "name": "agora_expert_review_submit",
+                        "description": "Submit an independent review (approved | changes_requested | rejected) on an in_review work item. Self-approval is rejected. Approving promotes unblocked downstream items to ready.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "work_id": {"type": "string"},
+                                "verdict": {"type": "string", "enum": ["approved", "changes_requested", "rejected"]},
+                                "notes": {"type": "string"},
+                                "artifact_id": {"type": "string"},
+                            },
+                            "required": ["work_id", "verdict", "notes"],
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "name": "agora_quality_gate_set",
+                        "description": "Update a required quality gate status (pending | running | passed | failed) as independent verifier.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "cluster_id": {"type": "string"},
+                                "gate_name": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "running", "passed", "failed"]},
+                                "notes": {"type": "string"},
+                                "producer_agent_id": {"type": "string"},
+                            },
+                            "required": ["cluster_id", "gate_name", "status"],
+                        },
+                    },
+                ]
+            )
 
     def _check_generation(conn: sqlite3.Connection) -> str:
         if cancel_event is not None and cancel_event.is_set():
@@ -577,6 +680,106 @@ def _build_agora_board_tools(
                     },
                     ensure_ascii=False,
                 )
+
+            if is_expert and fname in (
+                "agora_expert_dispatch_plan",
+                "agora_expert_work_lease",
+                "agora_expert_artifact_submit",
+                "agora_expert_review_submit",
+                "agora_quality_gate_set",
+            ):
+                from ..expert_system import (
+                    claim_work_lease,
+                    compute_expert_dispatch_plan,
+                    release_work_lease,
+                    submit_artifact,
+                    submit_review,
+                )
+                from ..verification_engine import set_quality_gate
+
+                with write_transaction(conn):
+                    gen_err = _check_generation(conn)
+                    if gen_err:
+                        return f"ERROR: {gen_err}"
+                    if fname == "agora_expert_dispatch_plan":
+                        plan = compute_expert_dispatch_plan(conn, session_id)
+                        return json.dumps({"ok": True, "plan": plan}, ensure_ascii=False)
+                    if fname == "agora_expert_work_lease":
+                        wid = str(fargs.get("work_id") or "").strip()
+                        act = str(fargs.get("action") or "claim").strip().lower()
+                        if not wid:
+                            return "ERROR: INVALID_TOOL_ARGUMENTS: 'work_id' is required."
+                        if act == "release":
+                            out = release_work_lease(conn, session_id, wid, agent_id)
+                        elif act == "claim":
+                            out = claim_work_lease(conn, session_id, wid, agent_id)
+                        else:
+                            return f"ERROR: INVALID_TOOL_ARGUMENTS: invalid lease action '{act}'."
+                        recorded_actions.append({"tool": fname, "work_id": wid, "action": act})
+                        return json.dumps({"ok": True, "lease": out}, ensure_ascii=False)
+                    if fname == "agora_expert_artifact_submit":
+                        wid = str(fargs.get("work_id") or "").strip()
+                        title = str(fargs.get("title") or "").strip()
+                        summary = str(fargs.get("summary") or "").strip()
+                        ref_path = str(fargs.get("ref_path") or "#public").strip()
+                        rev = str(fargs.get("revision") or "r1").strip()
+                        if not wid or not title:
+                            return "ERROR: INVALID_TOOL_ARGUMENTS: 'work_id' and 'title' are required."
+                        out = submit_artifact(
+                            conn,
+                            session_id,
+                            wid,
+                            title,
+                            author_agent_id=agent_id,
+                            ref_path=ref_path,
+                            revision=rev,
+                            summary=summary,
+                        )
+                        recorded_actions.append({"tool": fname, "work_id": wid, "artifact_id": out.get("artifact_id")})
+                        return json.dumps({"ok": True, "artifact": out}, ensure_ascii=False)
+                    if fname == "agora_expert_review_submit":
+                        if not can_review_expert:
+                            return f"ERROR: PERMISSION_DENIED: role '{norm_role}' cannot submit reviews."
+                        wid = str(fargs.get("work_id") or "").strip()
+                        verdict = str(fargs.get("verdict") or "").strip().lower()
+                        notes = str(fargs.get("notes") or "").strip()
+                        aid_opt = str(fargs.get("artifact_id") or "").strip() or None
+                        if not wid or not verdict:
+                            return "ERROR: INVALID_TOOL_ARGUMENTS: 'work_id' and 'verdict' are required."
+                        out = submit_review(
+                            conn,
+                            session_id,
+                            wid,
+                            agent_id,
+                            verdict,
+                            artifact_id=aid_opt,
+                            notes=notes,
+                        )
+                        recorded_actions.append({"tool": fname, "work_id": wid, "verdict": verdict})
+                        return json.dumps({"ok": True, "review": out}, ensure_ascii=False)
+                    if fname == "agora_quality_gate_set":
+                        if not can_review_expert:
+                            return f"ERROR: PERMISSION_DENIED: role '{norm_role}' cannot update quality gates."
+                        cid = str(fargs.get("cluster_id") or "").strip()
+                        gname = str(fargs.get("gate_name") or "").strip()
+                        gstatus = str(fargs.get("status") or "").strip().lower()
+                        if gstatus not in ("pending", "running", "passed", "failed"):
+                            return "ERROR: INVALID_TOOL_ARGUMENTS: gate status must be pending|running|passed|failed."
+                        notes = str(fargs.get("notes") or "").strip()
+                        prod = str(fargs.get("producer_agent_id") or "").strip()
+                        out = set_quality_gate(
+                            conn,
+                            session_id,
+                            cid,
+                            gname,
+                            gstatus,
+                            required=True,
+                            producer_agent_id=prod,
+                            verifier_agent_id=agent_id,
+                            notes=notes,
+                        )
+                        recorded_actions.append({"tool": fname, "cluster_id": cid, "gate_name": gname, "status": gstatus})
+                        return json.dumps({"ok": True, "gate": out}, ensure_ascii=False)
 
             return f"ERROR: unsupported Agora tool '{fname}'."
         except (PermissionError, ValueError, TypeError) as exc:
@@ -890,6 +1093,7 @@ class ProviderRegistry:
                     return {"agent_id": agent_id, "ok": False, "stale_generation": True, "error": "STALE_GENERATION: session was stopped or reset."}
 
                 is_df = is_dogfight_session(conn, session_id)
+                is_expert = str(session["preset"] or "").strip().lower() == "expert_system"
                 if is_df:
                     df_st = conn.execute(
                         "SELECT terminal_status FROM dogfight_state WHERE session_id = ?", (session_id,)
@@ -982,6 +1186,7 @@ class ProviderRegistry:
                 claimed = True
 
                 perms = resolve_effective_permissions(conn, agent_id)["effective"]
+                agent_role = _resolve_effective_agent_role(conn, session_id, agent_id, str(agent["role"] or "worker"))
                 compiled = compile_agent_prompt(conn, agent_id, provider_capabilities=st.get("capabilities"))
                 ws_root = str(agent["workspace_path"] or session["workspace_root"] or "")
 
@@ -1036,6 +1241,42 @@ class ProviderRegistry:
                         if teammates:
                             df_state_block += f"- Your teammates in #cluster:{cluster_id}: {', '.join(teammates)}\n"
 
+                expert_state_block = ""
+                if is_expert:
+                    wi_rows = conn.execute(
+                        "SELECT work_id, status, owner_agent_id, title, current_artifact_id FROM work_items "
+                        "WHERE session_id = ? ORDER BY priority ASC, created_at ASC, work_id ASC",
+                        (session_id,),
+                    ).fetchall()
+                    qg_rows = conn.execute(
+                        "SELECT cluster_id, gate_name, status FROM quality_gates "
+                        "WHERE session_id = ? ORDER BY cluster_id ASC, gate_name ASC",
+                        (session_id,),
+                    ).fetchall()
+                    peer_rows = conn.execute(
+                        "SELECT agent_id, display_name, role, provider_id, status FROM agents "
+                        "WHERE session_id = ? ORDER BY agent_id ASC",
+                        (session_id,),
+                    ).fetchall()
+                    wi_lines = [
+                        f"  - {r['work_id']} [{r['status']}] owner={r['owner_agent_id'] or 'unassigned'} art={r['current_artifact_id'] or '-'} :: {r['title']}"
+                        for r in wi_rows
+                    ] or ["  - (none)"]
+                    qg_lines = [
+                        f"  - {r['cluster_id']}/{r['gate_name']} = {r['status']}"
+                        for r in qg_rows
+                    ] or ["  - (none)"]
+                    peer_lines = [
+                        f"  - @agent:{r['agent_id']} ({r['display_name']}, role={r['role']}, provider={r['provider_id']}, status={r['status']})"
+                        for r in peer_rows
+                    ]
+                    expert_state_block = (
+                        "Live Expert System State:\n"
+                        "Work DAG:\n" + "\n".join(wi_lines) + "\n"
+                        "Quality Gates:\n" + "\n".join(qg_lines) + "\n"
+                        "Team Peers:\n" + "\n".join(peer_lines) + "\n"
+                    )
+
                 board_ctx = "\n".join(ctx_lines)
                 system_prompt = compiled["compiled_prompt"]
                 if use_board_tools:
@@ -1049,6 +1290,29 @@ class ProviderRegistry:
                             "Unread board updates and live state are ALREADY provided below; call agora_read_board only if you need older history. "
                             "Plain assistant text is NOT auto-posted; always invoke agora_post explicitly with channel."
                         )
+                    elif is_expert:
+                        rev_tool_hint = (
+                            ", agora_expert_review_submit, agora_quality_gate_set"
+                            if agent_role in EXPERT_REVIEWER_ROLES
+                            else ""
+                        )
+                        rev_guidance = (
+                            "If an 'in_review' work item awaits independent review (and you are NOT its owner/author), review its latest artifact via agora_expert_review_submit (approved or changes_requested), update applicable quality gates if verified, and @agent:<next_owner> on #public. "
+                            if agent_role in EXPERT_REVIEWER_ROLES
+                            else ""
+                        )
+                        system_prompt += (
+                            "\n\n## [Native Agora Autonomous Expert Tools]\n"
+                            f"You have direct tool access to: agora_read_board, agora_post(channel='#public'{priv_note}), "
+                            "agora_expert_dispatch_plan, agora_expert_work_lease, agora_expert_artifact_submit"
+                            f"{rev_tool_hint}. "
+                            "Act autonomously based on the live Work DAG below — DO NOT wait for coordinator dispatch. "
+                            "If a work item assigned to you is 'ready', claim its lease, do your work, submit artifact, and @agent:<reviewer> on #public. "
+                            f"{rev_guidance}"
+                            "Never approve your own work or steal work assigned to another agent. "
+                            "Unread board updates and live DAG state are provided below. "
+                            "Plain assistant text is NOT auto-posted; always invoke agora_post explicitly with channel when posting. Keep posts concise and in character."
+                        )
                     else:
                         system_prompt += (
                             "\n\n## [Native Agora Tools]\n"
@@ -1059,8 +1323,9 @@ class ProviderRegistry:
 
                 full_user_prompt = (
                     (df_state_block + "\n" if df_state_block else "")
+                    + (expert_state_block + "\n" if expert_state_block else "")
                     + (f"Unread Agora Board Updates:\n{board_ctx}\n\n" if board_ctx else "")
-                    + (f"Task:\n{task_prompt}" if task_prompt else "Act autonomously on the Agora board using your tools.")
+                    + (f"Task:\n{task_prompt}" if task_prompt else "Act autonomously on the Agora board and Work DAG using your tools.")
                 )
                 model_id = str(agent["model_id"])
                 effort = str(agent["effort"] or "medium")
@@ -1080,6 +1345,8 @@ class ProviderRegistry:
                     agent_id,
                     str(cluster_id) if cluster_id else None,
                     is_df,
+                    is_expert=is_expert,
+                    agent_role=agent_role,
                     expected_generation=exec_gen,
                     expected_lease_id=lease_id,
                     cancel_event=cancel_event,
@@ -1271,13 +1538,15 @@ class ProviderRegistry:
 
                     post_seq: int | None = None
                     cleaned_text = (res.text or "").strip()
-                    if (
-                        not use_board_tools
-                        and not board_actions
+                    posted_via_tool = any(act.get("tool") == "agora_post" for act in board_actions)
+                    allow_auto_fallback = (
+                        not posted_via_tool
+                        and (not use_board_tools or not (is_df or is_expert))
                         and auto_post
                         and not _is_tool_artifact_text(cleaned_text)
                         and next_status == "waiting"
-                    ):
+                    )
+                    if allow_auto_fallback:
                         can_fallback = str(s_chk["status"] or "") not in ("closed", "archived", "paused")
                         if can_fallback and is_df:
                             df_chk = conn2.execute(
@@ -1589,6 +1858,8 @@ class AutonomousSessionRunner:
         from ..topology import compute_wakeup_plan
 
         in_flight: dict[str, Future[dict[str, Any]]] = {}
+        review_claims: dict[tuple[str, str], str] = {}
+        abandoned_retries: dict[tuple[str, str], int] = {}
         last_activity_ts = time.monotonic()
         retry_deadlines: dict[str, float] = {}
         fail_counts: dict[str, int] = {}
@@ -1612,6 +1883,8 @@ class AutonomousSessionRunner:
                 budget_stop = False
                 for aid in done_ids:
                     fut = in_flight.pop(aid)
+                    for rk in [k for k, v in review_claims.items() if v == aid]:
+                        review_claims.pop(rk, None)
                     try:
                         res = fut.result()
                     except Exception as exc:
@@ -1659,7 +1932,7 @@ class AutonomousSessionRunner:
                 conn = connect_db(self.db_path)
                 try:
                     srow = conn.execute(
-                        "SELECT status, execution_generation FROM sessions WHERE session_id = ?",
+                        "SELECT status, preset, execution_generation FROM sessions WHERE session_id = ?",
                         (self.session_id,),
                     ).fetchone()
                     if not srow:
@@ -1676,6 +1949,65 @@ class AutonomousSessionRunner:
                         self.stopped_reason = "SESSION_RESET"
                         break
                     is_df = is_dogfight_session(conn, self.session_id)
+                    is_expert = str(srow["preset"] or "").strip().lower() == "expert_system"
+                    has_pending_execution = False
+                    wi_all: list[sqlite3.Row] = []
+                    native_enabled_ids: set[str] = set()
+                    if is_expert:
+                        from ..expert_system import _expire_stale_leases
+
+                        try:
+                            with write_transaction(conn):
+                                _expire_stale_leases(conn, self.session_id)
+                        except Exception:
+                            pass
+                        wi_all = conn.execute(
+                            "SELECT work_id, status, owner_agent_id, current_artifact_id FROM work_items WHERE session_id = ?",
+                            (self.session_id,),
+                        ).fetchall()
+                        if wi_all and all(str(w["status"]) in ("done", "cancelled") for w in wi_all):
+                            self.stopped_reason = "ALL_WORK_DONE"
+                            break
+                        native_enabled_ids = {
+                            str(r["agent_id"])
+                            for r in conn.execute(
+                                "SELECT agent_id FROM agents WHERE session_id = ? AND provider_id = 'agy-native' "
+                                "AND status NOT IN ('eliminated','retired','killed')",
+                                (self.session_id,),
+                            ).fetchall()
+                        }
+                        # Only treat work as actively pending when owned by an enabled agy-native agent
+                        # OR currently executing in_flight. Abandoned external in_progress items must NOT
+                        # permanently suppress recovery or anti-stall checks.
+                        has_pending_execution = any(
+                            (
+                                str(w["status"]) == "in_progress"
+                                and (
+                                    str(w["owner_agent_id"] or "") in native_enabled_ids
+                                    or str(w["owner_agent_id"] or "") in in_flight
+                                )
+                            )
+                            or (
+                                str(w["status"]) == "ready"
+                                and str(w["owner_agent_id"] or "") in native_enabled_ids
+                            )
+                            for w in wi_all
+                        )
+                        active_ip_keys = {
+                            (str(w["work_id"]), str(w["owner_agent_id"] or ""))
+                            for w in wi_all
+                            if str(w["status"]) == "in_progress"
+                        }
+                        for ak in [k for k in abandoned_retries.keys() if k not in active_ip_keys]:
+                            abandoned_retries.pop(ak, None)
+                        # Drop review claims whose work item left in_review or moved to a new artifact.
+                        active_review_keys = {
+                            (str(w["work_id"]), str(w["current_artifact_id"] or ""))
+                            for w in wi_all
+                            if str(w["status"]) == "in_review"
+                        }
+                        for rk in [k for k in review_claims.keys() if k not in active_review_keys]:
+                            review_claims.pop(rk, None)
                     if is_df:
                         df_row = conn.execute(
                             "SELECT terminal_status FROM dogfight_state WHERE session_id = ?", (self.session_id,)
@@ -1710,8 +2042,122 @@ class AutonomousSessionRunner:
                             break
 
                     plan = compute_wakeup_plan(conn, self.session_id)
-                    ext_w = plan.get("external_wakeups") or []
+                    ext_w = list(plan.get("external_wakeups") or [])
                     agy_w = plan.get("agy_native_wakeups") or []
+                    if is_expert:
+                        mention_ext_ids = {str(it.get("target_agent_id") or "") for it in ext_w}
+                        seen_ext = set(mention_ext_ids)
+                        idle_ext = {
+                            str(r["agent_id"]): (
+                                str(r["provider_id"]),
+                                _resolve_effective_agent_role(conn, self.session_id, str(r["agent_id"]), str(r["role"] or "")),
+                            )
+                            for r in conn.execute(
+                                "SELECT agent_id, provider_id, role FROM agents "
+                                "WHERE session_id = ? AND provider_id != 'agy-native' AND status IN ('idle','waiting')",
+                                (self.session_id,),
+                            ).fetchall()
+                        }
+                        ready_ext_owners = {
+                            str(w["owner_agent_id"] or "")
+                            for w in wi_all
+                            if str(w["status"]) == "ready" and str(w["owner_agent_id"] or "") in idle_ext
+                        }
+                        # 1) Wake external owner of any 'ready' work item.
+                        for oid in sorted(ready_ext_owners):
+                            if oid not in seen_ext:
+                                ext_w.append({"target_agent_id": oid, "provider_id": idle_ext[oid][0], "reason": "work_ready"})
+                                seen_ext.add(oid)
+                        # 1b) Bounded recovery wakeup for abandoned external 'in_progress' items (owner idle, not in_flight).
+                        recovery_keys_by_agent: dict[str, list[tuple[str, str]]] = {}
+                        for w in wi_all:
+                            if str(w["status"]) != "in_progress":
+                                continue
+                            wid = str(w["work_id"])
+                            oid = str(w["owner_agent_id"] or "")
+                            if not oid or oid not in idle_ext or oid in in_flight or oid in disabled:
+                                continue
+                            akey = (wid, oid)
+                            tries = abandoned_retries.get(akey, 0)
+                            if tries >= 2:
+                                continue
+                            recovery_keys_by_agent.setdefault(oid, []).append(akey)
+                            if oid not in seen_ext:
+                                ext_w.append({"target_agent_id": oid, "provider_id": idle_ext[oid][0], "reason": "work_in_progress_recovery"})
+                                seen_ext.add(oid)
+                        # 2) Single-flight reviewer routing for 'in_review' items missing a review on current_artifact_id.
+                        claimed_reviewers: set[str] = set()
+                        pending_review_count = 0
+                        for w in wi_all:
+                            if str(w["status"]) != "in_review":
+                                continue
+                            wid = str(w["work_id"])
+                            cur_art = str(w["current_artifact_id"] or "")
+                            oid = str(w["owner_agent_id"] or "")
+                            art_author = ""
+                            if cur_art:
+                                ar = conn.execute("SELECT author_agent_id FROM artifacts WHERE artifact_id = ?", (cur_art,)).fetchone()
+                                art_author = str(ar["author_agent_id"] or "") if ar else ""
+                                already_rev = conn.execute(
+                                    "SELECT COUNT(*) AS c FROM reviews WHERE session_id = ? AND work_id = ? AND artifact_id = ?",
+                                    (self.session_id, wid, cur_art),
+                                ).fetchone()["c"]
+                                if int(already_rev) > 0:
+                                    review_claims.pop((wid, cur_art), None)
+                                    continue
+                            pending_review_count += 1
+                            rkey = (wid, cur_art)
+                            existing_claim = review_claims.get(rkey, "")
+                            if existing_claim:
+                                if existing_claim in in_flight:
+                                    claimed_reviewers.add(existing_claim)
+                                    continue
+                                if existing_claim in idle_ext and existing_claim not in disabled:
+                                    claimed_reviewers.add(existing_claim)
+                                    if existing_claim not in seen_ext:
+                                        ext_w.append({"target_agent_id": existing_claim, "provider_id": idle_ext[existing_claim][0], "reason": "work_in_review"})
+                                        seen_ext.add(existing_claim)
+                                    continue
+                                review_claims.pop(rkey, None)
+                            eligible = [
+                                (aid_c, pid_c, role_c)
+                                for aid_c, (pid_c, role_c) in sorted(idle_ext.items())
+                                if _supports_autonomous_board_tools(pid_c)
+                                and role_c in EXPERT_REVIEWER_ROLES
+                                and aid_c != oid
+                                and aid_c != art_author
+                                and aid_c not in in_flight
+                                and aid_c not in disabled
+                                and aid_c not in claimed_reviewers
+                            ]
+                            if not eligible:
+                                continue
+                            role_rank = {"reviewer": 0, "verifier": 1, "team_lead": 2, "cluster_lead": 3, "coordinator": 4, "arbiter": 5}
+                            picked_aid, picked_pid, _ = min(
+                                eligible,
+                                key=lambda x: (0 if x[0] in mention_ext_ids else 1, role_rank.get(x[2], 9), x[0]),
+                            )
+                            review_claims[rkey] = picked_aid
+                            claimed_reviewers.add(picked_aid)
+                            if picked_aid not in seen_ext:
+                                ext_w.append({"target_agent_id": picked_aid, "provider_id": picked_pid, "reason": "work_in_review"})
+                                seen_ext.add(picked_aid)
+                        # Defer redundant external reviewers/managers when an in_review item already has a single-flight reviewer
+                        # and the other manager owns no ready work item.
+                        if claimed_reviewers and pending_review_count <= len(claimed_reviewers):
+                            ext_w = [
+                                it
+                                for it in ext_w
+                                if (
+                                    str(it.get("target_agent_id") or "") in claimed_reviewers
+                                    or str(it.get("target_agent_id") or "") in ready_ext_owners
+                                    or str(it.get("target_agent_id") or "") in recovery_keys_by_agent
+                                    or str(it.get("reason") or "") == "work_in_progress_recovery"
+                                    or idle_ext.get(str(it.get("target_agent_id") or ""), ("", ""))[1] not in EXPERT_REVIEWER_ROLES
+                                )
+                            ]
+                    else:
+                        recovery_keys_by_agent = {}
                     plan_slots = int(plan.get("available_slots") or 0)
                     free_slots = min(max(0, self.max_concurrent - len(in_flight)), max(0, plan_slots))
                     if self.max_total_turns is not None:
@@ -1751,13 +2197,16 @@ class AutonomousSessionRunner:
                             require_board_tools=True,
                         )
                         submitted.append(aid)
+                        for akey in recovery_keys_by_agent.get(aid, ()):
+                            abandoned_retries[akey] = abandoned_retries.get(akey, 0) + 1
                         free_slots -= 1
 
-                    # Anti-stall nudge ONLY when truly idle (zero in-flight, zero pending mentions).
+                    # Anti-stall nudge ONLY when truly idle (zero in-flight, zero pending mentions, and no active/native-owned pending work).
                     if (
                         not in_flight
                         and not ext_w
                         and not agy_w
+                        and not has_pending_execution
                         and (now_m - last_activity_ts) >= self.idle_nudge_sec
                         and free_slots > 0
                     ):

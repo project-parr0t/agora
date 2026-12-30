@@ -33,6 +33,7 @@ from server.hive_db import SCHEMA_VERSION, _migrate_schema, connect_db, get_hive
 from server.mcp_server import AgoraService
 from server.permissions import resolve_effective_permissions
 from server.prompt_compiler import compile_agent_prompt
+from server.verification_engine import set_quality_gate
 from server.sidecar_api import _compute_db_fingerprint
 
 
@@ -707,6 +708,566 @@ console.log('MULTI_HIVE_VM_OK');
             self.assertEqual(val, "art_second")
         finally:
             conn.close()
+
+    def test_expert_autonomous_board_tools_and_all_work_done(self):
+        """Verify role-gated expert_system native tools, governance checks, and ALL_WORK_DONE termination."""
+        from server.providers.registry import AutonomousSessionRunner, ProviderRegistry, _build_agora_board_tools
+
+        sid, c_eng, c_qa, lead, dev, rev = self._setup_expert_session()
+        conn = connect_db(self.svc.db_path)
+        try:
+            w1 = create_work_item(conn, sid, "Auto Spec", cluster_id=c_eng, owner_agent_id=dev, priority=1)
+        finally:
+            conn.close()
+
+        # P0-4: Coding role (implementer) gets work/artifact tools ONLY, NOT review/quality-gate tools.
+        dev_tools, dev_exec, dev_actions = _build_agora_board_tools(
+            self.svc.db_path, sid, dev, c_eng, False, is_expert=True, agent_role="implementer"
+        )
+        tool_names = {t["name"] for t in dev_tools}
+        for req_name in ("agora_expert_dispatch_plan", "agora_expert_work_lease", "agora_expert_artifact_submit"):
+            self.assertIn(req_name, tool_names)
+        for denied_name in ("agora_expert_review_submit", "agora_quality_gate_set"):
+            self.assertNotIn(denied_name, tool_names)
+        self.assertIn("PERMISSION_DENIED", dev_exec("agora_expert_review_submit", {"work_id": w1["work_id"], "verdict": "approved", "notes": "self"}))
+        self.assertIn("PERMISSION_DENIED", dev_exec("agora_quality_gate_set", {"cluster_id": c_eng, "gate_name": "auto_gate", "status": "passed"}))
+
+        # P0-5: Assigned ready work cannot be hijacked by another agent (including reviewer/manager).
+        _, rev_exec_pre, _ = _build_agora_board_tools(
+            self.svc.db_path, sid, rev, c_qa, False, is_expert=True, agent_role="reviewer"
+        )
+        hijack_res = rev_exec_pre("agora_expert_work_lease", {"work_id": w1["work_id"], "action": "claim"})
+        self.assertIn("PERMISSION_DENIED", hijack_res)
+
+        self.assertTrue(json.loads(dev_exec("agora_expert_dispatch_plan", {}))["ok"])
+        self.assertTrue(json.loads(dev_exec("agora_expert_work_lease", {"work_id": w1["work_id"], "action": "claim"}))["ok"])
+        art_res = json.loads(
+            dev_exec(
+                "agora_expert_artifact_submit",
+                {"work_id": w1["work_id"], "title": "Spec", "summary": "Done"},
+            )
+        )
+        self.assertTrue(art_res["ok"])
+        self.assertEqual(len(dev_actions), 2)
+
+        # Independent reviewer approves via native tool & sets quality gate.
+        rev_tools, rev_exec, rev_actions = _build_agora_board_tools(
+            self.svc.db_path, sid, rev, c_qa, False, is_expert=True, agent_role="reviewer"
+        )
+        rev_tool_names = {t["name"] for t in rev_tools}
+        self.assertIn("agora_expert_review_submit", rev_tool_names)
+        self.assertIn("agora_quality_gate_set", rev_tool_names)
+        rev_res = json.loads(
+            rev_exec("agora_expert_review_submit", {"work_id": w1["work_id"], "verdict": "approved", "notes": "OK"})
+        )
+        self.assertTrue(rev_res["ok"])
+
+        # P0-3: Quality gate enforces stored DB producer_agent_id (blocks omitted/spoofed producer & coding verifier).
+        conn = connect_db(self.svc.db_path)
+        try:
+            set_quality_gate(conn, sid, c_eng, "auto_gate", "pending", producer_agent_id=dev)
+            with self.assertRaises(PermissionError):
+                set_quality_gate(conn, sid, c_eng, "auto_gate", "passed", producer_agent_id="", verifier_agent_id=dev)
+            with self.assertRaises(PermissionError):
+                set_quality_gate(conn, sid, c_eng, "auto_gate", "passed", producer_agent_id=lead, verifier_agent_id=rev)
+            with self.assertRaises(PermissionError):
+                set_quality_gate(conn, sid, c_eng, "new_gate", "passed", producer_agent_id=lead, verifier_agent_id=dev)
+        finally:
+            conn.close()
+
+        gate_res = json.loads(
+            rev_exec("agora_quality_gate_set", {"cluster_id": c_eng, "gate_name": "auto_gate", "status": "passed"})
+        )
+        self.assertTrue(gate_res["ok"])
+        self.assertEqual(gate_res["gate"]["producer_agent_id"], dev)
+        # Waived gate is blocked from autonomous tool surface.
+        self.assertIn("ERROR:", rev_exec("agora_quality_gate_set", {"cluster_id": c_eng, "gate_name": "auto_gate", "status": "waived"}))
+        self.assertEqual(len(rev_actions), 2)
+
+        # Runner stops cleanly with ALL_WORK_DONE when every work item is done.
+        runner = AutonomousSessionRunner(ProviderRegistry(), self.svc.db_path, self.svc.receipts_dir, sid, poll_interval_sec=0.2)
+        runner.start()
+        runner._thread.join(timeout=5.0)
+        st = runner.status()
+        self.assertFalse(st["running"])
+        self.assertEqual(st["stopped_reason"], "ALL_WORK_DONE")
+
+    def test_atomic_expert_bootstrap_and_native_wakeups(self):
+        from server.topology import compute_wakeup_plan
+
+        res = self.svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "exp-atomic-1",
+                "title": "Atomic Expert",
+                "preset": "expert_system",
+                "skip_model_check": True,
+                "clusters": [
+                    {
+                        "cluster_id": "ea_dev",
+                        "name": "Dev",
+                        "members": [
+                            {"agent_id": "ea_coder", "display_name": "Coder", "role": "implementer", "provider_id": "agy-native", "model_id": "gemini-helium-high", "runtime_handle": "h-coder"},
+                            {"agent_id": "ea_rev", "display_name": "Rev", "role": "reviewer", "provider_id": "agy-native", "model_id": "gemini-helium-high", "runtime_handle": "h-rev"},
+                        ],
+                    }
+                ],
+                "budgets": [{"scope_kind": "session", "token_limit": 200000, "max_concurrency": 3}],
+                "work_items": [
+                    {"work_id": "ew1", "title": "Build", "cluster_id": "ea_dev", "owner_agent_id": "ea_coder"},
+                    {"work_id": "ew2", "title": "Deploy", "cluster_id": "ea_dev", "owner_agent_id": "ea_coder", "depends_on": ["ew1"]},
+                ],
+                "quality_gates": [{"cluster_id": "ea_dev", "gate_name": "build_ok", "producer_agent_id": "ea_coder"}],
+            },
+        )
+        self.assertFalse(res["isError"], res["content"][0]["text"])
+        sc = res["structuredContent"]
+        self.assertEqual(len(sc["role_assignments"]), 2)
+        self.assertEqual(len(sc["budgets"]), 1)
+        self.assertEqual(len(sc["work_items"]), 2)
+        self.assertEqual(len(sc["quality_gates"]), 1)
+        self.assertIn("[subagent=agora-coder]", res["content"][0]["text"])
+        self.assertIn("[subagent=agora-worker]", res["content"][0]["text"])
+        self.assertIn("agora-monitor", res["content"][0]["text"])
+
+        conn = connect_db(self.svc.db_path)
+        try:
+            plan = compute_wakeup_plan(conn, "exp-atomic-1")
+            wakes = plan["agy_native_wakeups"]
+            self.assertTrue(any(w["target_agent_id"] == "ea_coder" and w.get("reason") == "work_ready" for w in wakes))
+        finally:
+            conn.close()
+
+    def test_opencodex_context_bounding_and_single_flight_reviewer(self):
+        from server.providers.base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult
+        from server.providers.opencodex_adapter import (
+            MAX_BOARD_OUTPUT_BYTES,
+            MAX_HISTORY_BYTES,
+            MAX_TOOL_OUTPUT_BYTES,
+            OpenCodexAdapter,
+            _compact_tool_output,
+            _execute_local_tool,
+        )
+        from server.providers.registry import AutonomousSessionRunner, ProviderRegistry
+
+        # 1) read_file returns bounded excerpt with offset continuation metadata.
+        big_file = Path(self.tmp.name) / "big.txt"
+        big_file.write_text("A" * 32000, encoding="utf-8")
+        out1 = _execute_local_tool("read_file", {"path": "big.txt"}, Path(self.tmp.name), {"workspace_read": True})
+        self.assertIn("next=", out1)
+        self.assertLessEqual(len(out1.encode("utf-8")), MAX_TOOL_OUTPUT_BYTES)
+
+        # 2) agora_read_board compaction stays <= MAX_BOARD_OUTPUT_BYTES and valid JSON.
+        huge_board = json.dumps(
+            {
+                "ok": True,
+                "posts": [{"seq": i, "channel": "#public", "author_agent_id": "a", "post_type": "message", "body": "X" * 2000} for i in range(1, 25)],
+                "has_more": False,
+                "next_cursor": 25,
+                "acked_mentions": 0,
+            }
+        )
+        comp = _compact_tool_output("agora_read_board", huge_board, MAX_BOARD_OUTPUT_BYTES)
+        self.assertLessEqual(len(comp.encode("utf-8")), MAX_BOARD_OUTPUT_BYTES)
+        self.assertTrue(json.loads(comp)["ok"])
+
+        # 3) Single-flight reviewer routing dispatches only ONE reviewer despite concurrent mentions + in_review,
+        #    and suppresses idle manager nudges while agy-native owns a ready work item.
+        calls: list[str] = []
+        import threading
+        import time as _t
+
+        lock = threading.Lock()
+        started = threading.Event()
+        release = threading.Event()
+
+        class MockOC(ProviderAdapter):
+            provider_id = "opencodex"
+            display_name = "MockOC"
+
+            def probe(self, config, enabled=True):
+                return ProviderStatus(
+                    provider_id="opencodex", display_name="MockOC", status="connected", enabled=True,
+                    models=[ModelInfo(provider_id="opencodex", model_id="sol", display_name="Sol")],
+                )
+
+            def run_turn(self, **kwargs):
+                with lock:
+                    calls.append(kwargs.get("session_handle") or "turn")
+                started.set()
+                release.wait(timeout=1.5)
+                return ProviderTurnResult(
+                    ok=True, provider_id="opencodex", requested_model="sol", reported_model="sol",
+                    text="done", model_verified=True,
+                )
+
+        svc = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[MockOC()]))
+        svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "exp-sf-1",
+                "title": "SingleFlight",
+                "preset": "expert_system",
+                "skip_model_check": True,
+                "clusters": [
+                    {
+                        "cluster_id": "sf_c",
+                        "name": "C",
+                        "members": [
+                            {"agent_id": "sf_dev", "display_name": "Dev", "role": "implementer", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+                            {"agent_id": "sf_m1", "display_name": "M1", "role": "cluster_lead", "provider_id": "opencodex", "model_id": "sol"},
+                            {"agent_id": "sf_m2", "display_name": "M2", "role": "team_lead", "provider_id": "opencodex", "model_id": "sol"},
+                            {"agent_id": "sf_qa", "display_name": "QA", "role": "reviewer", "provider_id": "opencodex", "model_id": "sol"},
+                        ],
+                    }
+                ],
+                "work_items": [{"work_id": "sfw1", "title": "W1", "cluster_id": "sf_c", "owner_agent_id": "sf_dev"}],
+            },
+        )
+        # While sf_dev (agy-native) owns ready sfw1, idle nudge MUST stay silent (0 calls).
+        runner_idle = AutonomousSessionRunner(svc.registry, svc.db_path, svc.receipts_dir, "exp-sf-1", idle_nudge_sec=0.1, poll_interval_sec=0.1)
+        runner_idle.start()
+        _t.sleep(0.45)
+        runner_idle.stop()
+        if runner_idle._thread is not None:
+            runner_idle._thread.join(timeout=3.0)
+        self.assertEqual(len(calls), 0, f"Unexpected idle nudge while native dev owns ready work: {calls}")
+
+        # Submit artifact -> in_review AND mention ALL 3 external managers concurrently.
+        conn = connect_db(svc.db_path)
+        try:
+            claim_work_lease(conn, "exp-sf-1", "sfw1", "sf_dev")
+            submit_artifact(conn, "exp-sf-1", "sfw1", "Art", author_agent_id="sf_dev", summary="S")
+        finally:
+            conn.close()
+        svc.call_tool("agora_post", {"session_id": "exp-sf-1", "channel": "#public", "author_agent_id": "sf_dev", "body": "@agent:sf_m1 @agent:sf_m2 @agent:sf_qa please review sfw1"})
+
+        runner_rev = AutonomousSessionRunner(svc.registry, svc.db_path, svc.receipts_dir, "exp-sf-1", max_concurrent=4, poll_interval_sec=0.1)
+        runner_rev.start()
+        self.assertTrue(started.wait(timeout=3.0))
+        _t.sleep(0.35)
+        with lock:
+            concurrent_count = len(calls)
+        release.set()
+        runner_rev.stop()
+        if runner_rev._thread is not None:
+            runner_rev._thread.join(timeout=3.0)
+        # Ensure pool worker finishes before tearDown cleans up SQLite file on Windows.
+        dl_fin = _t.monotonic() + 3.0
+        while _t.monotonic() < dl_fin and runner_rev.status().get("workers_alive", 0) > 0:
+            _t.sleep(0.05)
+        self.assertEqual(concurrent_count, 1, f"Expected single-flight reviewer dispatch (1), got {concurrent_count}")
+        self.assertLessEqual(MAX_HISTORY_BYTES, 16384)
+
+    def test_opencodex_tool_loop_bounds_five_32kb_reads_and_keeps_call_ids_paired(self):
+        from server.providers.opencodex_adapter import MAX_REQUEST_INPUT_CHARS, OpenCodexAdapter
+
+        big_file = Path(self.tmp.name) / "huge_loop.txt"
+        big_file.write_text("B" * 32000, encoding="utf-8")
+        seen_inputs: list[list[dict]] = []
+        turn_idx = {"n": 0}
+
+        def _fake_http(method, url, *, body=None, timeout=5.0):
+            if body and isinstance(body.get("input"), list):
+                seen_inputs.append(body["input"])
+            turn_idx["n"] += 1
+            n = turn_idx["n"]
+            if n <= 5:
+                return 200, {
+                    "id": f"resp_{n}",
+                    "model": "sol",
+                    "usage": {"input_tokens": 100, "output_tokens": 20},
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": f"cid_{n}",
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": "huge_loop.txt", "offset": (n - 1) * 4096}),
+                        }
+                    ],
+                }
+            return 200, {
+                "id": "resp_final",
+                "model": "sol",
+                "usage": {"input_tokens": 100, "output_tokens": 20},
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "OK bounded"}]}],
+            }
+
+        adapter = OpenCodexAdapter()
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=_fake_http):
+            res = adapter.run_turn(
+                model_id="sol",
+                system_prompt="SYS",
+                user_prompt="Read file repeatedly",
+                effort="medium",
+                permissions={"workspace_read": True, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name,
+                session_handle="loop-bound",
+                config={"url": "http://127.0.0.1:10100", "api_mode": "responses", "stream": False},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+            )
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(res.text, "OK bounded")
+        self.assertEqual(len(seen_inputs), 6)
+        for inp in seen_inputs:
+            ser = json.dumps(inp, ensure_ascii=False)
+            self.assertLessEqual(len(ser), MAX_REQUEST_INPUT_CHARS)
+            self.assertLess(len(ser), 30000)
+            fc_ids = {it.get("call_id") for it in inp if isinstance(it, dict) and it.get("type") == "function_call"}
+            out_ids = {it.get("call_id") for it in inp if isinstance(it, dict) and it.get("type") == "function_call_output"}
+            self.assertTrue(out_ids.issubset(fc_ids), f"Orphaned function_call_output: {out_ids - fc_ids}")
+
+    def test_bootstrap_auto_starts_autonomous_for_dogfight_and_expert_only_when_enabled(self):
+        import time as _t
+        from server.providers.base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult
+        from server.providers.registry import ProviderRegistry
+
+        class QuietOC(ProviderAdapter):
+            provider_id = "opencodex"
+            display_name = "QuietOC"
+
+            def probe(self, config, enabled=True):
+                return ProviderStatus(
+                    provider_id="opencodex", display_name="QuietOC", status="connected", enabled=True,
+                    models=[ModelInfo(provider_id="opencodex", model_id="sol", display_name="Sol")],
+                )
+
+            def run_turn(self, **kwargs):
+                return ProviderTurnResult(
+                    ok=True, provider_id="opencodex", requested_model="sol", reported_model="sol",
+                    text="", model_verified=True,
+                )
+
+        svc = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[QuietOC()]))
+        for sid, preset in (("auto-df-def", "dogfight"), ("auto-ex-def", "expert_system")):
+            r = svc.call_tool(
+                "agora_session_bootstrap",
+                {
+                    "session_id": sid,
+                    "title": sid,
+                    "preset": preset,
+                    "clusters": [
+                        {
+                            "cluster_id": f"c_{sid}",
+                            "name": "C",
+                            "members": [{"agent_id": f"a_{sid}", "display_name": "A", "role": "vanguard" if preset == "dogfight" else "reviewer", "provider_id": "opencodex", "model_id": "sol"}],
+                        }
+                    ],
+                },
+            )
+            self.assertFalse(r["isError"], r["content"][0]["text"])
+            try:
+                self.assertIn("autonomous_runner", r["structuredContent"])
+                self.assertTrue(r["structuredContent"]["autonomous_runner"]["ok"])
+            finally:
+                runner = svc._autonomous_runners.get(sid)
+                svc.call_tool("agora_autonomous_stop", {"session_id": sid})
+                if runner and runner._thread is not None:
+                    runner._thread.join(timeout=3.0)
+                dl = _t.monotonic() + 3.0
+                while runner and _t.monotonic() < dl and runner.status().get("workers_alive", 0) > 0:
+                    _t.sleep(0.05)
+
+        r_off = svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "auto-ex-off",
+                "title": "OptOut",
+                "preset": "expert_system",
+                "start_autonomous": False,
+                "clusters": [
+                    {
+                        "cluster_id": "c_off",
+                        "name": "C",
+                        "members": [{"agent_id": "a_off", "display_name": "A", "role": "reviewer", "provider_id": "opencodex", "model_id": "sol"}],
+                    }
+                ],
+            },
+        )
+        self.assertFalse(r_off["isError"], r_off["content"][0]["text"])
+        self.assertNotIn("autonomous_runner", r_off["structuredContent"])
+
+    def test_read_file_pagination_continuity_and_abandoned_external_recovery(self):
+        import re
+        import threading
+        import time as _t
+        from server.providers.base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult
+        from server.providers.opencodex_adapter import MAX_TOOL_OUTPUT_BYTES, _compact_tool_output, _execute_local_tool
+        from server.providers.registry import AutonomousSessionRunner, ProviderRegistry
+
+        # 1) Pagination byte continuity with UTF-8 multi-byte chars (incl. 4-byte emoji) and tight parallel max_output_bytes.
+        sample = ("0123456789한글😀테스트ABCDE\n" * 400).encode("utf-8")
+        pfile = Path(self.tmp.name) / "paged.txt"
+        pfile.write_bytes(sample)
+        reconstructed: list[bytes] = []
+        offset = 0
+        for cap in (MAX_TOOL_OUTPUT_BYTES, 1024, 1500, 256, MAX_TOOL_OUTPUT_BYTES):
+            if offset >= len(sample):
+                break
+            out = _execute_local_tool(
+                "read_file",
+                {"path": "paged.txt", "offset": offset},
+                Path(self.tmp.name),
+                {"workspace_read": True},
+                max_output_bytes=cap,
+            )
+            self.assertLessEqual(len(out.encode("utf-8")), cap)
+            self.assertEqual(_compact_tool_output("read_file", out, cap), out)
+            m = re.match(r"^\[offset=\d+ shown=\d+/\d+ next=(\d+)\]\n", out)
+            if m:
+                next_off = int(m.group(1))
+                body = out[m.end():].encode("utf-8")
+                self.assertEqual(offset + len(body), next_off)
+                reconstructed.append(body)
+                offset = next_off
+            else:
+                reconstructed.append(out.encode("utf-8"))
+                offset = len(sample)
+        while offset < len(sample):
+            out = _execute_local_tool(
+                "read_file", {"path": "paged.txt", "offset": offset}, Path(self.tmp.name), {"workspace_read": True}
+            )
+            self.assertLessEqual(len(out.encode("utf-8")), MAX_TOOL_OUTPUT_BYTES)
+            m = re.match(r"^\[offset=\d+ shown=\d+/\d+ next=(\d+)\]\n", out)
+            if m:
+                body = out[m.end():].encode("utf-8")
+                next_off = int(m.group(1))
+                self.assertEqual(offset + len(body), next_off)
+                reconstructed.append(body)
+                offset = next_off
+            else:
+                reconstructed.append(out.encode("utf-8"))
+                offset = len(sample)
+        self.assertEqual(b"".join(reconstructed), sample)
+
+        # Specific 4-byte emoji split-at-byte-3 boundary test (b"A"*253 + 4-byte emoji + b"tail").
+        emoji_sample = b"A" * 253 + "😀".encode("utf-8") + b"tail" * 80
+        efile = Path(self.tmp.name) / "emoji.txt"
+        efile.write_bytes(emoji_sample)
+        e_parts: list[bytes] = []
+        e_off = 0
+        while e_off < len(emoji_sample):
+            out = _execute_local_tool(
+                "read_file",
+                {"path": "emoji.txt", "offset": e_off},
+                Path(self.tmp.name),
+                {"workspace_read": True},
+                max_output_bytes=300,
+            )
+            self.assertLessEqual(len(out.encode("utf-8")), 300)
+            m = re.match(r"^\[offset=\d+ shown=\d+/\d+ next=(\d+)\]\n", out)
+            if m:
+                body = out[m.end():].encode("utf-8")
+                e_parts.append(body)
+                e_off = int(m.group(1))
+            else:
+                e_parts.append(out.encode("utf-8"))
+                e_off = len(emoji_sample)
+        self.assertEqual(b"".join(e_parts), emoji_sample)
+
+        # Small-buffer (limit=4) UTF-8 boundary test: b"A" + 4-byte emoji + b"B".
+        small_emoji = b"A" + "😀".encode("utf-8") + b"B"
+        se_file = Path(self.tmp.name) / "small_emoji.txt"
+        se_file.write_bytes(small_emoji)
+        se_first = _execute_local_tool(
+            "read_file",
+            {"path": "small_emoji.txt", "offset": 0, "limit": 4},
+            Path(self.tmp.name),
+            {"workspace_read": True},
+        )
+        self.assertEqual(se_first, "[offset=0 shown=1/6 next=1]\nA")
+        se_parts: list[bytes] = []
+        se_off = 0
+        while se_off < len(small_emoji):
+            out = _execute_local_tool(
+                "read_file",
+                {"path": "small_emoji.txt", "offset": se_off, "limit": 4},
+                Path(self.tmp.name),
+                {"workspace_read": True},
+            )
+            self.assertNotIn("\ufffd", out)
+            m = re.match(r"^\[offset=\d+ shown=\d+/\d+ next=(\d+)\]\n", out)
+            if m:
+                se_parts.append(out[m.end():].encode("utf-8"))
+                se_off = int(m.group(1))
+            else:
+                se_parts.append(out.encode("utf-8"))
+                se_off = len(small_emoji)
+        self.assertEqual(b"".join(se_parts), small_emoji)
+
+        # Sub-4-byte limits must be rejected explicitly so a 4-byte UTF-8 char is never split or replaced.
+        lead_emoji = "😀B".encode("utf-8")
+        le_file = Path(self.tmp.name) / "lead_emoji.txt"
+        le_file.write_bytes(lead_emoji)
+        for bad_limit in (0, 1, 2, 3):
+            err_out = _execute_local_tool(
+                "read_file",
+                {"path": "lead_emoji.txt", "offset": 0, "limit": bad_limit},
+                Path(self.tmp.name),
+                {"workspace_read": True},
+            )
+            self.assertTrue(err_out.startswith("ERROR:"), f"limit={bad_limit} should error, got {err_out!r}")
+
+        # 2) Abandoned external in_progress work item triggers bounded recovery wakeup (does not deadlock).
+        woke = threading.Event()
+        wake_count = {"n": 0}
+
+        class RecoveryOC(ProviderAdapter):
+            provider_id = "opencodex"
+            display_name = "RecoveryOC"
+
+            def probe(self, config, enabled=True):
+                return ProviderStatus(
+                    provider_id="opencodex", display_name="RecoveryOC", status="connected", enabled=True,
+                    models=[ModelInfo(provider_id="opencodex", model_id="sol", display_name="Sol")],
+                )
+
+            def run_turn(self, **kwargs):
+                wake_count["n"] += 1
+                woke.set()
+                return ProviderTurnResult(
+                    ok=True, provider_id="opencodex", requested_model="sol", reported_model="sol",
+                    text="still working", model_verified=True,
+                )
+
+        svc = AgoraService(self.tmp.name, registry=ProviderRegistry(adapters=[RecoveryOC()]))
+        svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "exp-abn-1",
+                "title": "Abandoned",
+                "preset": "expert_system",
+                "skip_model_check": True,
+                "clusters": [
+                    {
+                        "cluster_id": "abn_c",
+                        "name": "C",
+                        "members": [{"agent_id": "abn_ext", "display_name": "Ext", "role": "implementer", "provider_id": "opencodex", "model_id": "sol"}],
+                    }
+                ],
+                "work_items": [{"work_id": "abnw1", "title": "Stuck", "cluster_id": "abn_c", "owner_agent_id": "abn_ext"}],
+            },
+        )
+        conn = connect_db(svc.db_path)
+        try:
+            claim_work_lease(conn, "exp-abn-1", "abnw1", "abn_ext")
+        finally:
+            conn.close()
+
+        runner = AutonomousSessionRunner(svc.registry, svc.db_path, svc.receipts_dir, "exp-abn-1", poll_interval_sec=0.1, idle_nudge_sec=60.0)
+        runner.start()
+        try:
+            self.assertTrue(woke.wait(timeout=3.0), "Abandoned external in_progress item should trigger recovery wakeup")
+            _t.sleep(0.45)
+        finally:
+            runner.stop()
+            if runner._thread is not None:
+                runner._thread.join(timeout=3.0)
+            dl = _t.monotonic() + 3.0
+            while _t.monotonic() < dl and runner.status().get("workers_alive", 0) > 0:
+                _t.sleep(0.05)
+        self.assertGreaterEqual(wake_count["n"], 1)
+        self.assertLessEqual(wake_count["n"], 2, f"Expected bounded recovery wakeups (<=2), got {wake_count['n']}")
 
 
 if __name__ == "__main__":

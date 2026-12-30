@@ -724,7 +724,11 @@
         ${tokLine}
       </div>
       <b>${esc(session ? session.title : 'No active Agora session')}</b>
-      <p>${esc(session ? (session.goal || session.summary || 'Coordinate clusters, teams, and multi-provider workers through the shared board.') : 'Create a session via /agora or agora_session_create to begin.')}</p>
+      <p>${esc(session
+        ? (session.goal || session.summary || 'Coordinate clusters, teams, and multi-provider workers through the shared board.')
+        : (snap.diagnostics?.code === 'LEGACY_UNBOUND_SESSIONS'
+          ? `Detected ${Number(snap.diagnostics.unbound_session_count || 0)} unbound legacy session(s) without conversation binding (possibly created by an older MCP server). Reload Agora MCP if needed, then start a new session in this conversation.`
+          : 'Create a session via /agora or agora_session_create to begin.'))}</p>
       <div class="o2-goal-ctrl">
         <span class="select sm"><select data-act="select-session" aria-label="Active session">${sessOpts}</select></span>
         <span class="spacer"></span>

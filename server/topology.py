@@ -767,6 +767,108 @@ def compute_wakeup_plan(conn: sqlite3.Connection, session_id: str) -> dict[str, 
     selected = interleaved[:available_slots]
     agy_wakeups = [x for x in selected if x["provider_id"] == "agy-native"]
     external_wakeups = [x for x in selected if x["provider_id"] != "agy-native"]
+
+    # In expert_system mode, also emit native wakeups for ready items owned by idle agy-native agents
+    # and in_review items when no external reviewer is available.
+    if str(srow["preset"] or "").strip().lower() == "expert_system":
+        seen_agy = {str(x["target_agent_id"]) for x in agy_wakeups}
+        try:
+            wi_rows = conn.execute(
+                "SELECT work_id, status, owner_agent_id, current_artifact_id FROM work_items "
+                "WHERE session_id = ? AND status IN ('ready', 'in_review') ORDER BY priority ASC, created_at ASC, work_id ASC",
+                (session_id,),
+            ).fetchall()
+            idle_native = {
+                str(r["agent_id"]): dict(r)
+                for r in conn.execute(
+                    "SELECT agent_id, provider_id, model_id, runtime_handle, cluster_id, team_id, status, last_woken_at, display_name, role "
+                    "FROM agents WHERE session_id = ? AND provider_id = 'agy-native' AND status IN ('idle','waiting')",
+                    (session_id,),
+                ).fetchall()
+            }
+            ext_reviewer_exists = bool(
+                conn.execute(
+                    "SELECT 1 FROM agents WHERE session_id = ? AND provider_id = 'opencodex' "
+                    "AND status NOT IN ('eliminated','retired','killed') "
+                    "AND LOWER(role) IN ('reviewer','verifier','team_lead','cluster_lead','coordinator','arbiter') LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+            )
+            for w in wi_rows:
+                st_w = str(w["status"])
+                wid = str(w["work_id"])
+                oid = str(w["owner_agent_id"] or "")
+                if st_w == "ready" and oid in idle_native and oid not in seen_agy:
+                    ag = idle_native[oid]
+                    agy_wakeups.append(
+                        {
+                            "target_agent_id": oid,
+                            "unread_count": 0,
+                            "first_seq": 0,
+                            "last_seq": 0,
+                            "provider_id": ag["provider_id"],
+                            "model_id": ag["model_id"],
+                            "runtime_handle": ag["runtime_handle"],
+                            "cluster_id": ag["cluster_id"],
+                            "team_id": ag["team_id"],
+                            "status": ag["status"],
+                            "last_woken_at": ag["last_woken_at"],
+                            "display_name": ag["display_name"],
+                            "role": ag["role"],
+                            "reason": "work_ready",
+                            "work_id": wid,
+                        }
+                    )
+                    seen_agy.add(oid)
+                elif st_w == "in_review" and not ext_reviewer_exists:
+                    cur_art = str(w["current_artifact_id"] or "")
+                    art_author = ""
+                    if cur_art:
+                        ar = conn.execute("SELECT author_agent_id FROM artifacts WHERE artifact_id = ?", (cur_art,)).fetchone()
+                        art_author = str(ar["author_agent_id"] or "") if ar else ""
+                        rev_cnt = conn.execute(
+                            "SELECT COUNT(*) AS c FROM reviews WHERE session_id = ? AND work_id = ? AND artifact_id = ?",
+                            (session_id, wid, cur_art),
+                        ).fetchone()["c"]
+                        if int(rev_cnt) > 0:
+                            continue
+                    picked = next(
+                        (
+                            aid_n
+                            for aid_n, ag_n in sorted(idle_native.items())
+                            if str(ag_n["role"] or "").lower() in ("reviewer", "verifier", "team_lead", "cluster_lead", "coordinator")
+                            and aid_n != oid
+                            and aid_n != art_author
+                            and aid_n not in seen_agy
+                        ),
+                        "",
+                    )
+                    if picked:
+                        ag = idle_native[picked]
+                        agy_wakeups.append(
+                            {
+                                "target_agent_id": picked,
+                                "unread_count": 0,
+                                "first_seq": 0,
+                                "last_seq": 0,
+                                "provider_id": ag["provider_id"],
+                                "model_id": ag["model_id"],
+                                "runtime_handle": ag["runtime_handle"],
+                                "cluster_id": ag["cluster_id"],
+                                "team_id": ag["team_id"],
+                                "status": ag["status"],
+                                "last_woken_at": ag["last_woken_at"],
+                                "display_name": ag["display_name"],
+                                "role": ag["role"],
+                                "reason": "work_in_review",
+                                "work_id": wid,
+                            }
+                        )
+                        seen_agy.add(picked)
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+
     alerts = detect_ping_pong(conn, session_id)
 
     return {

@@ -554,6 +554,16 @@ class AgoraService:
             models_bundle = self.registry.list_models(conn, available_only=False, refresh=refresh_providers)
             latest_ev = conn.execute("SELECT COALESCE(MAX(event_seq), 0) AS m FROM events").fetchone()["m"]
             dogfight_bundle = build_dogfight_snapshot(conn, active_sid) if active_sid else None
+            diagnostics: dict[str, Any] | None = None
+            if conv and not sessions:
+                unbound_cnt = conn.execute(
+                    "SELECT COUNT(*) AS c FROM sessions WHERE TRIM(COALESCE(conversation_id, '')) = '' AND status = 'active'"
+                ).fetchone()["c"]
+                if int(unbound_cnt) > 0:
+                    diagnostics = {
+                        "code": "LEGACY_UNBOUND_SESSIONS",
+                        "unbound_session_count": int(unbound_cnt),
+                    }
             default_info = resolve_default_data_dir_info()
             storage_info = {
                 "source": default_info["source"] if str(self.data_dir) == default_info["data_dir"] else "explicit",
@@ -580,6 +590,7 @@ class AgoraService:
                 "sessions": sessions,
                 "active_session_id": active_sid,
                 **({"error": "CONVERSATION_MISMATCH", "error_detail": mismatch_error} if mismatch_error else {}),
+                **({"diagnostics": diagnostics} if diagnostics else {}),
                 "session": session_detail,
                 "dogfight": dogfight_bundle,
                 "clusters": clusters,
@@ -695,9 +706,16 @@ class AgoraService:
                         "relations": {"type": "array", "items": {"type": "object"}},
                         "agents": {"type": "array", "items": {"type": "object"}},
                         "opening_post": {"type": ["string", "object"]},
+                        "role_assignments": {"type": "array", "items": {"type": "object"}},
+                        "work_items": {"type": "array", "items": {"type": "object"}},
+                        "quality_gates": {"type": "array", "items": {"type": "object"}},
+                        "budgets": {"type": "array", "items": {"type": "object"}},
                         "compile_prompts": {"type": "boolean", "default": True},
                         "include_native_prompts_in_text": {"type": "boolean", "default": True},
-                        "start_autonomous": {"type": "boolean", "default": False},
+                        "start_autonomous": {
+                            "type": "boolean",
+                            "description": "Defaults to true for dogfight and expert_system presets (auto-starts AutonomousSessionRunner); false otherwise. Pass explicit false to opt out.",
+                        },
                         "runner_options": {"type": "object"},
                         "skip_model_check": {"type": "boolean", "default": False},
                     },
@@ -1515,7 +1533,20 @@ class AgoraService:
                 ws_root_default = str(p.get("workspace_root") or os.getcwd())
                 compile_prompts = bool(p.get("compile_prompts", True))
                 include_native_prompts_in_text = bool(p.get("include_native_prompts_in_text", True))
-                start_autonomous = bool(p.get("start_autonomous", False))
+                is_expert = preset.strip().lower() == "expert_system"
+                skip_model_check = bool(p.get("skip_model_check", False))
+                raw_start_auto = p.get("start_autonomous")
+                if raw_start_auto is None:
+                    start_autonomous = (
+                        preset.strip().lower() in ("dogfight", "expert_system")
+                        and not skip_model_check
+                    )
+                else:
+                    start_autonomous = bool(raw_start_auto)
+                raw_role_assignments = p.get("role_assignments") if isinstance(p.get("role_assignments"), list) else []
+                raw_work_items = p.get("work_items") if isinstance(p.get("work_items"), list) else []
+                raw_quality_gates = p.get("quality_gates") if isinstance(p.get("quality_gates"), list) else []
+                raw_budgets = p.get("budgets") if isinstance(p.get("budgets"), list) else []
                 raw_runner_options = p.get("runner_options")
                 if raw_runner_options is not None and not isinstance(raw_runner_options, dict):
                     raise ValueError("INVALID_RUNNER_OPTIONS: runner_options must be an object.")
@@ -1529,7 +1560,6 @@ class AgoraService:
                         f"INVALID_RUNNER_OPTIONS: unsupported key(s) {bad_runner_keys}; allowed: {sorted(allowed_runner_keys)}."
                     )
                 validated_runner_options = {k: runner_options[k] for k in allowed_runner_keys if k in runner_options}
-                skip_model_check = bool(p.get("skip_model_check", False))
 
                 raw_clusters = p.get("clusters") if isinstance(p.get("clusters"), list) else []
                 raw_relations = p.get("relations") if isinstance(p.get("relations"), list) else []
@@ -1602,6 +1632,10 @@ class AgoraService:
                 created_teams: list[dict[str, Any]] = []
                 created_relations: list[dict[str, Any]] = []
                 created_agents: list[dict[str, Any]] = []
+                created_role_assignments: list[dict[str, Any]] = []
+                created_work_items: list[dict[str, Any]] = []
+                created_quality_gates: list[dict[str, Any]] = []
+                created_budgets: list[dict[str, Any]] = []
                 opening_post_seq: int | None = None
 
                 meta_init = (
@@ -1744,6 +1778,116 @@ class AgoraService:
                             )
                         created_agents.append(entry)
 
+                    if is_expert:
+                        explicit_ra_map = {
+                            str(ra.get("agent_id") or "").strip(): ra
+                            for ra in raw_role_assignments
+                            if isinstance(ra, dict) and str(ra.get("agent_id") or "").strip()
+                        }
+                        for a_spec, ca in zip(agent_specs, created_agents):
+                            ag = ca["agent"]
+                            aid = str(ag["agent_id"])
+                            ra_in = explicit_ra_map.pop(aid, {})
+                            r_role = str(ra_in.get("role") or ag["role"] or "worker")
+                            r_cid = _resolve_cluster_ref(ra_in["cluster_id"]) if ra_in.get("cluster_id") else ag["cluster_id"]
+                            r_tid = str(ra_in["team_id"]) if ra_in.get("team_id") else ag["team_id"]
+                            r_pc = bool(ra_in.get("is_player_coach", a_spec.get("is_player_coach", False)))
+                            r_title = str(ra_in.get("title") or a_spec.get("title") or "")
+                            created_role_assignments.append(
+                                assign_role(
+                                    conn, sid, aid, r_role,
+                                    department_cluster_id=r_cid, team_id=r_tid,
+                                    is_player_coach=r_pc, title=r_title,
+                                )
+                            )
+                        for aid_rem, ra_in in explicit_ra_map.items():
+                            created_role_assignments.append(
+                                assign_role(
+                                    conn, sid, aid_rem,
+                                    str(ra_in.get("role") or "worker"),
+                                    department_cluster_id=_resolve_cluster_ref(ra_in["cluster_id"]) if ra_in.get("cluster_id") else None,
+                                    team_id=str(ra_in.get("team_id") or "") or None,
+                                    is_player_coach=bool(ra_in.get("is_player_coach", False)),
+                                    title=str(ra_in.get("title") or ""),
+                                )
+                            )
+
+                    team_name_map = {str(t["name"]): str(t["team_id"]) for t in created_teams}
+                    def _resolve_team_ref(raw_ref: Any) -> str | None:
+                        ref = str(raw_ref or "").strip()
+                        if not ref:
+                            return None
+                        return team_name_map.get(ref, ref)
+
+                    for b_in in raw_budgets:
+                        if not isinstance(b_in, dict):
+                            continue
+                        sk = str(b_in.get("scope_kind") or "session").strip().lower()
+                        raw_sc_id = str(b_in.get("scope_id") or "").strip()
+                        if sk == "session":
+                            sc_id = sid
+                        elif sk == "cluster":
+                            sc_id = _resolve_cluster_ref(raw_sc_id) if raw_sc_id else ""
+                        elif sk == "team":
+                            sc_id = _resolve_team_ref(raw_sc_id) or ""
+                        else:
+                            sc_id = raw_sc_id
+                        created_budgets.append(
+                            set_budget_allocation(
+                                conn, sid, sk, sc_id,
+                                token_limit=int(b_in.get("token_limit") or 0),
+                                max_concurrency=int(b_in.get("max_concurrency") or 0),
+                            )
+                        )
+
+                    for w_in in raw_work_items:
+                        if not isinstance(w_in, dict) or not str(w_in.get("title") or "").strip():
+                            continue
+                        w_cid = _resolve_cluster_ref(w_in["cluster_id"]) if w_in.get("cluster_id") else None
+                        w_tid = _resolve_team_ref(w_in.get("team_id"))
+                        w_deps = [str(d).strip() for d in (w_in.get("depends_on") or []) if str(d).strip()]
+                        created_work_items.append(
+                            create_work_item(
+                                conn, sid, str(w_in["title"]),
+                                cluster_id=w_cid,
+                                team_id=w_tid,
+                                owner_agent_id=str(w_in.get("owner_agent_id") or ""),
+                                description=str(w_in.get("description") or ""),
+                                acceptance_criteria=str(w_in.get("acceptance_criteria") or ""),
+                                priority=int(w_in.get("priority") if w_in.get("priority") is not None else 2),
+                                depends_on=w_deps,
+                                requires_ceo=bool(w_in.get("requires_ceo", False)),
+                                estimated_tokens=int(w_in.get("estimated_tokens") or 0),
+                                work_id=str(w_in.get("work_id") or ""),
+                            )
+                        )
+
+                    for g_in in raw_quality_gates:
+                        if not isinstance(g_in, dict) or not str(g_in.get("gate_name") or "").strip():
+                            continue
+                        g_cid = _resolve_cluster_ref(g_in.get("cluster_id") or "")
+                        created_quality_gates.append(
+                            set_quality_gate(
+                                conn, sid, g_cid, str(g_in["gate_name"]),
+                                str(g_in.get("status") or "pending"),
+                                required=bool(g_in.get("required", True)),
+                                evidence_ref=str(g_in.get("evidence_ref") or ""),
+                                producer_agent_id=str(g_in.get("producer_agent_id") or ""),
+                                verifier_agent_id=str(g_in.get("verifier_agent_id") or ""),
+                                notes=str(g_in.get("notes") or ""),
+                            )
+                        )
+
+                    if is_expert and compile_prompts and created_role_assignments:
+                        # Re-compile prompts after role/player-coach assignments are persisted.
+                        for ca in created_agents:
+                            aid_c = str(ca["agent"]["agent_id"])
+                            pid_c = str(ca["agent"]["provider_id"])
+                            ca["agent"] = dict(conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid_c,)).fetchone())
+                            ca["compiled_prompt"] = compile_agent_prompt(
+                                conn, aid_c, provider_capabilities=probed_map.get(pid_c, {}).get("capabilities")
+                            )
+
                     op = p.get("opening_post")
                     if isinstance(op, str) and op.strip():
                         posted = post_message(conn, session_id=sid, channel="#public", author_agent_id="", author_kind="system", body=op.strip(), post_type="system")
@@ -1775,12 +1919,34 @@ class AgoraService:
                     summary_lines.append("Clusters: " + ", ".join(f"{c['cluster_id']} ({c['name']})" for c in created_clusters))
                 for ca in created_agents:
                     ag = ca.get("agent") or ca
+                    type_hint = ""
+                    if ag.get("provider_id") == "agy-native":
+                        ag_role = str(ag.get("role") or "worker").lower()
+                        is_pc = any(
+                            ra.get("agent_id") == ag.get("agent_id") and bool(ra.get("is_player_coach"))
+                            for ra in created_role_assignments
+                        )
+                        needs_write = (not is_df) and (
+                            is_pc or ag_role in ("worker", "implementer", "specialist")
+                        )
+                        type_hint = f" [subagent={ 'agora-coder' if needs_write else 'agora-worker' }]"
                     summary_lines.append(
-                        f"- {ag.get('agent_id')} | cluster={ag.get('cluster_id') or '-'} | role={ag.get('role')} | {ag.get('provider_id')}:{ag.get('model_id')}"
+                        f"- {ag.get('agent_id')} | cluster={ag.get('cluster_id') or '-'} | role={ag.get('role')} | {ag.get('provider_id')}:{ag.get('model_id')}{type_hint}"
+                    )
+                if created_work_items or created_quality_gates or created_budgets:
+                    summary_lines.append(
+                        f"Expert setup: {len(created_role_assignments)} role_assignments, "
+                        f"{len(created_work_items)} work_items, {len(created_quality_gates)} quality_gates, "
+                        f"{len(created_budgets)} budgets."
                     )
                 if compile_prompts and include_native_prompts_in_text:
                     native_entries = [ca for ca in created_agents if (ca.get("agent") or {}).get("provider_id") == "agy-native" and ca.get("compiled_prompt")]
                     if native_entries:
+                        if preset.strip().lower() in ("dogfight", "expert_system"):
+                            summary_lines.append(
+                                "\nAutonomy hint: Spawn one `agora-monitor` subagent with session_id="
+                                f"{sid} to wake sleeping agy-native workers via send_message (zero coordinator polling)."
+                            )
                         summary_lines.append("\nAGY-Native Compiled Prompts (ready for invoke_subagent):")
                         used_bytes = len("\n".join(summary_lines).encode("utf-8"))
                         max_boot_bytes = 24000
@@ -1819,6 +1985,10 @@ class AgoraService:
                     "teams": created_teams,
                     "relations": created_relations,
                     "agents": created_agents,
+                    "role_assignments": created_role_assignments,
+                    "work_items": created_work_items,
+                    "quality_gates": created_quality_gates,
+                    "budgets": created_budgets,
                     "opening_post_seq": opening_post_seq,
                     "active_models": active_models,
                     "elapsed_ms": elapsed_ms,

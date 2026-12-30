@@ -494,7 +494,6 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_session_work ON artifacts(session_id, w
 CREATE INDEX IF NOT EXISTS idx_reviews_session_work ON reviews(session_id, work_id);
 CREATE INDEX IF NOT EXISTS idx_dogfight_fighters_cluster ON dogfight_fighters(session_id, cluster_id, combat_status);
 CREATE INDEX IF NOT EXISTS idx_dogfight_agreements_prop ON dogfight_agreements(session_id, proposal_seq);
-CREATE INDEX IF NOT EXISTS idx_sessions_conv_status_updated ON sessions(conversation_id, status, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS session_conversations (
     session_id TEXT NOT NULL,

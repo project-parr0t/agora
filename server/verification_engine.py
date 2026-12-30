@@ -726,9 +726,34 @@ def set_quality_gate(
     now = utc_now()
     with write_transaction(conn):
         existing = conn.execute(
-            "SELECT gate_id FROM quality_gates WHERE session_id = ? AND cluster_id = ? AND gate_name = ?",
+            "SELECT gate_id, producer_agent_id FROM quality_gates WHERE session_id = ? AND cluster_id = ? AND gate_name = ?",
             (session_id, cluster_id, gname),
         ).fetchone()
+        stored_producer = str(existing["producer_agent_id"] or "").strip() if existing else ""
+        supplied_producer = (producer_agent_id or "").strip()
+        supplied_verifier = (verifier_agent_id or "").strip()
+        if stored_producer and supplied_producer and supplied_producer != stored_producer:
+            raise PermissionError(
+                f"PERMISSION_DENIED: producer_agent_id mismatch for quality gate '{gname}' "
+                f"(stored='{stored_producer}', supplied='{supplied_producer}')."
+            )
+        effective_producer = stored_producer or supplied_producer
+        if st == "passed":
+            if effective_producer and supplied_verifier and effective_producer == supplied_verifier:
+                raise PermissionError(
+                    f"PERMISSION_DENIED: self-approval forbidden for quality gate '{gname}' ({supplied_verifier})."
+                )
+            if supplied_verifier:
+                vrow = conn.execute(
+                    "SELECT role FROM agents WHERE session_id = ? AND agent_id = ?",
+                    (session_id, supplied_verifier),
+                ).fetchone()
+                if vrow:
+                    vrole = str(vrow["role"] or "").strip().lower()
+                    if vrole in ("worker", "implementer", "specialist"):
+                        raise PermissionError(
+                            f"PERMISSION_DENIED: coding role '{vrole}' ('{supplied_verifier}') cannot mark quality gate '{gname}' passed."
+                        )
         gid = str(existing["gate_id"]) if existing else new_id("gate")
         conn.execute(
             """
@@ -745,7 +770,7 @@ def set_quality_gate(
                 notes = excluded.notes,
                 updated_at = excluded.updated_at
             """,
-            (gid, session_id, cluster_id, gname, st, 1 if required else 0, evidence_ref, producer_agent_id, verifier_agent_id, notes, now),
+            (gid, session_id, cluster_id, gname, st, 1 if required else 0, evidence_ref, effective_producer, supplied_verifier, notes, now),
         )
         vsum = recompute_cluster_verification_status(conn, session_id, cluster_id)
         append_event(

@@ -376,19 +376,33 @@ def claim_work_lease(
 
         if str(wrow["status"]) != "ready":
             raise ValueError(f"Work item {work_id} cannot accept a new lease while status={wrow['status']} (must be ready).")
+        owner_id = str(wrow["owner_agent_id"] or "").strip()
+        if owner_id and owner_id != agent_id:
+            raise PermissionError(
+                f"PERMISSION_DENIED: work item '{work_id}' is assigned to '{owner_id}' and cannot be leased by '{agent_id}'."
+            )
 
         lease_id = new_id("lse")
         exp = _expires_at(ttl_sec)
+        cur_w = conn.execute(
+            """
+            UPDATE work_items
+            SET owner_agent_id = ?, status = 'in_progress', updated_at = ?
+            WHERE work_id = ? AND session_id = ? AND status = 'ready'
+              AND (owner_agent_id IS NULL OR owner_agent_id = '' OR owner_agent_id = ?)
+            """,
+            (agent_id, now, work_id, session_id, agent_id),
+        )
+        if cur_w.rowcount != 1:
+            raise ValueError(
+                f"LEASE_CONFLICT: work item '{work_id}' is no longer ready/claimable by '{agent_id}'."
+            )
         conn.execute(
             """
             INSERT INTO task_leases (lease_id, session_id, work_id, agent_id, status, leased_at, expires_at)
             VALUES (?, ?, ?, ?, 'active', ?, ?)
             """,
             (lease_id, session_id, work_id, agent_id, now, exp),
-        )
-        conn.execute(
-            "UPDATE work_items SET owner_agent_id = ?, status = 'in_progress', updated_at = ? WHERE work_id = ? AND session_id = ?",
-            (agent_id, now, work_id, session_id),
         )
         append_event(
             conn,
