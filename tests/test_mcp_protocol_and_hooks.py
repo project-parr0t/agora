@@ -117,6 +117,32 @@ class TestMcpProtocolAndHooks(unittest.TestCase):
         self.assertEqual([x["id"] for x in out_lines], [1, 2])
         self.assertTrue(out_lines[1]["result"]["can_recycle"])
 
+    def test_repo_hooks_config_has_no_stale_entrypoints_and_arbiter_is_read_only(self):
+        hooks_path = ROOT / ("ho" + "oks.json")
+        self.assertTrue(hooks_path.is_file())
+        cfg = json.loads(hooks_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(cfg, dict)
+        self.assertNotIn("agora-enforcer", cfg)
+        for hook_name, hook_def in cfg.items():
+            self.assertIsInstance(hook_def, dict, hook_name)
+            for entries in hook_def.values():
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    items = entry.get("hooks", [entry]) if isinstance(entry, dict) else []
+                    for item in items:
+                        cmd = str(item.get("command") or "")
+                        for tok in cmd.split():
+                            if tok.endswith(".py"):
+                                script = ROOT / tok
+                                self.assertTrue(script.is_file(), f"Missing hook script {tok} in {hook_name}")
+
+        arbiter_md = (ROOT / "agents" / "agora-arbiter.md").read_text(encoding="utf-8")
+        self.assertNotIn("agora_verify_nway", arbiter_md)
+        self.assertIn("tools:", arbiter_md)
+        self.assertNotIn("write_file", arbiter_md)
+        self.assertNotIn("run_command", arbiter_md)
+
 
 if __name__ == "__main__":
     unittest.main()

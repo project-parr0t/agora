@@ -101,6 +101,7 @@
 
   // Also accept host theme-change postMessage when preload.js is absent (e.g. standalone preview iframe)
   window.addEventListener('message', (ev) => {
+    if (window.parent && window.parent !== window && ev.source !== window.parent) return;
     const d = ev.data;
     if (!d || typeof d !== 'object') return;
     if (d.type === 'theme-change' && d.payload?.cssVariables && typeof d.payload.cssVariables === 'object') {
@@ -140,6 +141,10 @@
   };
   const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
   const isDead = (st) => st === 'eliminated' || st === 'retired' || st === 'killed';
+  const isSessionClosed = (session) =>
+    window.AgoraHive?.isSessionClosed
+      ? window.AgoraHive.isSessionClosed(session)
+      : (!session || session.status === 'closed' || session.status === 'archived');
   const fmtBytes = (n) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 
   let toastTimer = 0;
@@ -438,10 +443,8 @@
       });
     },
     onOpenChannel(ch) {
-      state.channel = ch;
       selectTab('feed', false);
-      renderChannels();
-      renderFeed();
+      openChannel(ch);
     },
     onJumpSeq(seq) {
       goToPost(seq);
@@ -514,6 +517,8 @@
       state.unreadWatermark = 0;
       state.firstLoad = true;
       state.channel = '';
+      state.hiddenAgents.clear();
+      state.publicCat = 'all';
       state.dfFilter = 'all';
       state.dfFaction = '';
       state.dfActiveSeq = null;
@@ -636,13 +641,15 @@
     if (!s) return [];
     const map = new Map();
     const ensure = (ch, meta = {}) => {
-      const key = ch.startsWith('#') ? ch : `#${ch}`;
+      const key = String(ch || '#public').startsWith('#') ? String(ch || '#public') : `#${ch}`;
       const cur = map.get(key) || { name: key, count: 0, privateRoom: false, label: key };
-      map.set(key, { ...cur, ...meta });
+      const next = { ...cur, ...meta };
+      map.set(key, next);
+      return next;
     };
     const posts = s.posts || [];
     ensure('#public', { label: '#public', privateRoom: false });
-    if (posts.some((p) => p.channel === '#arena')) ensure('#arena', { label: '#arena (legacy)', privateRoom: false });
+    if (posts.some((p) => (p.channel || '').replace(/^#?/, '#') === '#arena')) ensure('#arena', { label: '#arena (legacy)', privateRoom: false });
     for (const c of s.clusters || []) {
       ensure(`#cluster:${c.cluster_id}`, { label: `#cluster:${c.name}`, privateRoom: true });
     }
@@ -650,9 +657,8 @@
       ensure(`#team:${t.team_id}`, { privateRoom: Boolean(t.private_room_enabled), label: `#team:${t.name}` });
     }
     for (const p of posts) {
-      const ch = p.channel || '#public';
-      ensure(ch);
-      map.get(ch).count += 1;
+      const entry = ensure(p.channel || '#public');
+      entry.count += 1;
     }
     return [...map.values()];
   }
@@ -695,13 +701,27 @@
     if (cats) {
       cats.classList.toggle('hidden', !showCats);
       if (isDf) {
-        const dfOpts = (state.snap?.clusters || []).map((c) => `<option value="${esc(c.cluster_id)}"${state.dfFaction === c.cluster_id ? ' selected' : ''}>${esc(c.name)}</option>`).join('');
-        cats.innerHTML = [['all', 'All'], ['attacks', 'Attacks'], ['defenses', 'Defenses'], ['kos', 'KOs']]
-          .map(([k, lbl]) => `<button type="button" class="cat-pill${state.dfFilter === k ? ' on' : ''}" data-df-cat="${k}" aria-pressed="${state.dfFilter === k}">${lbl}</button>`).join('') +
-          `<span class="select sm" style="margin-left:auto"><select data-df-faction aria-label="Filter by faction"><option value="">All factions</option>${dfOpts}</select></span>`;
+        const dfOpts = '<option value="">All factions</option>' +
+          (state.snap?.clusters || []).map((c) => `<option value="${esc(c.cluster_id)}">${esc(c.name)}</option>`).join('');
+        const pillHtml = [['all', 'All'], ['attacks', 'Attacks'], ['defenses', 'Defenses'], ['kos', 'KOs']]
+          .map(([k, lbl]) => `<button type="button" class="cat-pill${state.dfFilter === k ? ' on' : ''}" data-df-cat="${k}" aria-pressed="${state.dfFilter === k}">${lbl}</button>`).join('');
+        let pillsWrap = cats.querySelector('.df-cat-pills');
+        let fSel = cats.querySelector('select[data-df-faction]');
+        if (!pillsWrap || !fSel) {
+          cats.innerHTML = `<span class="df-cat-pills" style="display:contents">${pillHtml}</span>` +
+            `<span class="select sm" style="margin-left:auto"><select data-df-faction aria-label="Filter by faction">${dfOpts}</select></span>`;
+          fSel = cats.querySelector('select[data-df-faction]');
+        } else if (pillsWrap.innerHTML !== pillHtml) {
+          pillsWrap.innerHTML = pillHtml;
+        }
+        if (fSel) {
+          if (fSel.innerHTML !== dfOpts) fSel.innerHTML = dfOpts;
+          fSel.value = state.dfFaction || '';
+        }
       } else {
-        cats.innerHTML = [['all', 'All'], ['discussion', 'Discussion'], ['arena', 'Arena'], ['findings', 'Findings'], ['rulings', 'Rulings']]
+        const pubHtml = [['all', 'All'], ['discussion', 'Discussion'], ['arena', 'Arena'], ['findings', 'Findings'], ['rulings', 'Rulings']]
           .map(([k, lbl]) => `<button type="button" class="cat-pill${state.publicCat === k ? ' on' : ''}" data-cat="${k}" aria-pressed="${state.publicCat === k}">${lbl}</button>`).join('');
+        if (cats.innerHTML !== pubHtml) cats.innerHTML = pubHtml;
       }
     }
 
@@ -766,7 +786,7 @@
   function renderComposerOptions() {
     const s = state.snap;
     if (!s) return;
-    const closed = !s.session || s.session.status === 'closed';
+    const closed = isSessionClosed(s.session);
     const chans = collectChannels();
     const cChan = $('c-channel');
     const prevChan = cChan.value;
@@ -806,7 +826,7 @@
     $('c-send').disabled = closed || state.sending || previewLocked;
     $('c-closed-note').classList.toggle('hidden', !closed && !previewLocked);
     if (previewLocked && !closed) $('c-closed-note').textContent = 'Agent perspective preview is read-only. Switch back to User (God-view) to post.';
-    else if (closed) $('c-closed-note').textContent = 'Session is closed (board is read-only).';
+    else if (closed) $('c-closed-note').textContent = s.session?.status === 'archived' ? 'Session is archived (board is read-only).' : 'Session is closed (board is read-only).';
   }
 
   function filtersActive() {
@@ -1648,19 +1668,20 @@
     $('filters').classList.toggle('hidden', !open);
     $('f-toggle').setAttribute('aria-expanded', String(open));
   });
-  $('f-channel').addEventListener('input', () => {
-    state.channel = $('f-channel').value;
+  function openChannel(ch) {
+    state.channel = ch ? (String(ch).startsWith('#') ? String(ch) : `#${ch}`) : '';
     renderChannels();
     renderComposerOptions();
     renderFeed();
+  }
+
+  $('f-channel').addEventListener('input', () => {
+    openChannel($('f-channel').value);
   });
   $('channel-tabs').addEventListener('click', (e) => {
     const t = e.target.closest('[data-channel]');
     if (!t || !state.snap) return;
-    state.channel = t.dataset.channel;
-    renderChannels();
-    renderComposerOptions();
-    renderFeed();
+    openChannel(t.dataset.channel);
   });
   $('public-cats')?.addEventListener('click', (e) => {
     const dfCat = e.target.closest('[data-df-cat]');
@@ -1728,7 +1749,7 @@
     if (dfJump) { jumpToBlow(Number(dfJump.dataset.dfJump)); return; }
     if (e.target.closest('[data-clear-filters]')) { clearFilters(); return; }
     const chip = e.target.closest('.msg-channel[data-channel]');
-    if (chip) { state.channel = chip.dataset.channel; renderChannels(); renderFeed(); return; }
+    if (chip) { openChannel(chip.dataset.channel); return; }
     const seqRef = e.target.closest('[data-seq-ref]');
     if (seqRef) { goToPost(Number(seqRef.dataset.seqRef)); return; }
   });
@@ -1754,7 +1775,7 @@
     e.preventDefault();
     const s = state.snap;
     const body = $('c-body').value.trim();
-    if (!s?.active_session_id || !body || state.sending) return;
+    if (!s?.active_session_id || !body || state.sending || state.viewAs || isSessionClosed(s.session)) return;
     state.sending = true;
     renderComposerOptions();
     try {
@@ -1857,7 +1878,7 @@
     try {
       const data = await fetchSnapshot({ forceFull });
       if (data && typeof data.build_id === 'string' && data.build_id) {
-        if (state.buildId && data.build_id !== state.buildId) {
+        if (state.transport === 'sidecar' && state.buildId && data.build_id !== state.buildId) {
           try {
             sessionStorage.setItem('agora_ui_restore', JSON.stringify({
               selectedSessionId: state.selectedSessionId || '',

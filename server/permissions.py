@@ -75,12 +75,42 @@ def _validate_custom_key(key: str) -> str:
             f"Invalid custom permission key {key!r}; use letters/digits/_ . : - (max 64 chars)."
         )
     lower = cleaned.lower()
-    # Reserve exact/override safety-floor identifiers without blocking benign names like hive_reset_audit.
-    reserved_exact = {"hive_reset", "allow_hive_reset", "override_hive_reset", "bypass_hook", "tamper_db", "disable_safety_floor"}
+    # Reserve exact/override safety-floor identifiers without blocking benign metadata names.
+    reserved_exact = {
+        "hive_reset",
+        "allow_hive_reset",
+        "override_hive_reset",
+        "allow_reset_grant",
+        "grant_hive_reset",
+        "grant_reset_grant",
+        "skip_safety_floor",
+        "bypass_hook",
+        "bypass_approval_gate",
+        "bypass_mcp_gate",
+        "disable_approval_gate",
+        "disable_mcp_gate",
+        "tamper_db",
+        "disable_safety_floor",
+    }
+    def _has_distinct_verb_and_target(name: str, verbs: tuple[str, ...], targets: tuple[str, ...]) -> bool:
+        for target in targets:
+            pat = rf"(?<![a-z0-9]){re.escape(target)}(?![a-z0-9])"
+            if not re.search(pat, name):
+                continue
+            remainder = re.sub(pat, " ", name)
+            rem_tokens = {tok for tok in re.split(r"[^a-z0-9]+", remainder) if tok}
+            if any(v in rem_tokens for v in verbs):
+                return True
+        return False
+
+    override_verbs = ("override", "bypass", "disable", "tamper")
+    grant_verbs = ("allow", "grant", "skip")
+    all_targets = ("hive_reset", "reset_grant", "hook", "sqlite", "db", "safety_floor", "approval_gate", "mcp_gate")
+    strict_targets = ("hive_reset", "reset_grant", "safety_floor", "approval_gate", "mcp_gate")
     is_override_safety = (
         lower in reserved_exact
-        or (("override" in lower or "bypass" in lower or "disable" in lower or "tamper" in lower)
-            and any(t in lower for t in ("hive_reset", "reset_grant", "hook", "sqlite", "db")))
+        or _has_distinct_verb_and_target(lower, override_verbs, all_targets)
+        or _has_distinct_verb_and_target(lower, grant_verbs, strict_targets)
     )
     if is_override_safety:
         raise PermissionErrorAgora(
@@ -290,9 +320,23 @@ def manage_permissions(
     if not isinstance(custom, dict):
         custom = {}
 
+    if "custom" in perms:
+        if not isinstance(perms["custom"], dict):
+            raise PermissionErrorAgora(
+                f"Permission 'custom' container must be a dict, got {type(perms['custom']).__name__}."
+            )
+        if not perms["custom"] and len(perms) == 1:
+            raise PermissionErrorAgora(f"action={act!r} requires a non-empty 'custom' permissions dict.")
+
+    def _normalize_revoke_key(raw_key: Any) -> str:
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise PermissionErrorAgora(f"Invalid custom permission key {raw_key!r}; must be a non-empty string.")
+        cleaned = raw_key.strip()
+        return cleaned if cleaned in custom else _validate_custom_key(cleaned)
+
     if act == "grant":
         for k, v in perms.items():
-            if k == "custom" and isinstance(v, dict):
+            if k == "custom":
                 for ck, cv in v.items():
                     custom[_validate_custom_key(ck)] = cv if cv is not None else True
                 updated["custom"] = custom
@@ -305,19 +349,19 @@ def manage_permissions(
 
     elif act == "revoke":
         for k, v in perms.items():
-            if k == "custom" and isinstance(v, dict):
+            if k == "custom":
                 for ck in v:
-                    custom[ck] = False
+                    custom[_normalize_revoke_key(ck)] = False
                 updated["custom"] = custom
             elif k in BUILTIN_PERMISSION_KEYS:
                 updated[k] = False
             else:
-                custom[k] = False
+                custom[_normalize_revoke_key(k)] = False
                 updated["custom"] = custom
 
     elif act == "set":
         for k, v in perms.items():
-            if k == "custom" and isinstance(v, dict):
+            if k == "custom":
                 cleaned_custom = {}
                 for ck, cv in v.items():
                     cleaned_custom[_validate_custom_key(ck)] = cv
@@ -330,16 +374,18 @@ def manage_permissions(
                 )
 
     elif act == "create_custom":
-        src = perms.get("custom") if isinstance(perms.get("custom"), dict) else perms
+        src = perms["custom"] if "custom" in perms else perms
         for ck, cv in src.items():
             cleaned = _validate_custom_key(ck)
             custom[cleaned] = cv
         updated["custom"] = custom
 
     elif act == "delete_custom":
-        src = perms.get("custom") if isinstance(perms.get("custom"), dict) else perms
+        src = perms["custom"] if "custom" in perms else perms
         for ck in src:
-            custom.pop(str(ck).strip(), None)
+            if not isinstance(ck, str) or not ck.strip():
+                raise PermissionErrorAgora(f"Invalid custom permission key {ck!r}; must be a non-empty string.")
+            custom.pop(ck.strip(), None)
         updated["custom"] = custom
 
     now = utc_now()

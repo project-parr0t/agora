@@ -879,7 +879,10 @@ def compute_wakeup_plan(conn: sqlite3.Connection, session_id: str) -> dict[str, 
                     cur_art = str(w["current_artifact_id"] or "")
                     art_author = ""
                     if cur_art:
-                        ar = conn.execute("SELECT author_agent_id FROM artifacts WHERE artifact_id = ?", (cur_art,)).fetchone()
+                        ar = conn.execute(
+                            "SELECT author_agent_id FROM artifacts WHERE session_id = ? AND artifact_id = ?",
+                            (session_id, cur_art),
+                        ).fetchone()
                         art_author = str(ar["author_agent_id"] or "") if ar else ""
                         rev_cnt = conn.execute(
                             "SELECT COUNT(*) AS c FROM reviews WHERE session_id = ? AND work_id = ? AND artifact_id = ?",

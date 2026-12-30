@@ -126,6 +126,23 @@ class TestHiveLifecycle(unittest.TestCase):
         blocked = self.svc.call_tool("agora_post", {"session_id": sid, "body": "late message"})
         self.assertTrue(blocked["isError"])
 
+    def test_create_hive_backup_closes_src_when_dest_connect_fails(self):
+        import sqlite3
+        from unittest import mock
+        from server.hive_db import create_hive_backup
+
+        fake_src = mock.MagicMock()
+
+        def fake_connect(path, timeout=10.0):
+            if "hive-epoch-" in str(path):
+                raise sqlite3.OperationalError("dest open failed")
+            return fake_src
+
+        with mock.patch("server.hive_db.sqlite3.connect", side_effect=fake_connect):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "dest open failed"):
+                create_hive_backup(self.svc.db_path, self.svc.backup_dir, 1)
+        fake_src.close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

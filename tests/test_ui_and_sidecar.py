@@ -330,6 +330,310 @@ class TestUiAndSidecar(unittest.TestCase):
             for tok in must_not:
                 self.assertNotIn(tok, fm, f"{name} should not grant {tok}")
 
+    def test_sidecar_action_host_conversation_isolation_and_strict_reset_bool(self):
+        from server.sidecar_api import _compute_db_fingerprint, run_action
+        from server.hive_db import connect_db, utc_now
+
+        svc = AgoraService(self.tmp.name)
+        s_a = svc.call_tool(
+            "agora_session_create",
+            {"title": "ConvA", "goal": "A", "conversation_id": "conv-a"},
+        )["structuredContent"]["session_id"]
+        s_b = svc.call_tool(
+            "agora_session_create",
+            {"title": "ConvB", "goal": "B", "conversation_id": "conv-b"},
+        )["structuredContent"]["session_id"]
+        svc.call_tool(
+            "agora_agent_register",
+            {"session_id": s_b, "agent_id": "w-b", "display_name": "WB", "role": "worker", "provider_id": "agy-native", "model_id": "gemini"},
+        )
+        # Create a pending decision in conv-b.
+        dec_res = svc.call_tool(
+            "agora_expert_decision_escalate",
+            {"session_id": s_b, "title": "Secret B Decision", "summary": "Only conv-b CEO"},
+        )
+        self.assertFalse(dec_res["isError"], dec_res)
+        dec_b = dec_res["structuredContent"]["decision_id"]
+
+        # Create a pending reset request in conv-b.
+        for bad_val in (None, False, "false", "true", 1):
+            args = {"conversation_id": "conv-b", "reason": "bad bool"}
+            if bad_val is not None:
+                args["confirm_request_only"] = bad_val
+            out_bad = run_action(self.tmp.name, tool="agora_hive_reset", args=args, conversation_id="conv-b")
+            self.assertFalse(out_bad["ok"], f"Expected rejection for confirm_request_only={bad_val!r}")
+            self.assertTrue(out_bad["isError"])
+            self.assertIn("PERMISSION_DENIED", out_bad["summary"])
+
+        ok_ticket = run_action(
+            self.tmp.name,
+            tool="agora_hive_reset",
+            args={"conversation_id": "conv-b", "reason": "valid ticket", "confirm_request_only": True},
+            conversation_id="conv-b",
+        )
+        self.assertTrue(ok_ticket["ok"], ok_ticket)
+        req_b = ok_ticket["data"]["request_id"]
+
+        # 1. Nested payload.session_id in agora_app_manage_entity MUST be blocked cross-conversation.
+        deny_manage = run_action(
+            self.tmp.name,
+            tool="agora_app_manage_entity",
+            args={
+                "action": "manage_permissions",
+                "payload": {
+                    "session_id": s_b,
+                    "target_kind": "agent",
+                    "target_id": "w-b",
+                    "action": "grant",
+                    "permissions": {"workspace_write": True},
+                },
+            },
+            conversation_id="conv-a",
+        )
+        self.assertFalse(deny_manage["ok"])
+        self.assertEqual(deny_manage["data"].get("error"), "CONVERSATION_MISMATCH")
+
+        # 2. Nested payload.session_id in agora_app_control_session MUST be blocked cross-conversation.
+        deny_ctrl = run_action(
+            self.tmp.name,
+            tool="agora_app_control_session",
+            args={"action": "pause", "payload": {"session_id": s_b}},
+            conversation_id="conv-a",
+        )
+        self.assertFalse(deny_ctrl["ok"])
+        self.assertEqual(deny_ctrl["data"].get("error"), "CONVERSATION_MISMATCH")
+
+        # 3. Conflicting top-level vs payload session_id MUST be rejected.
+        deny_conflict = run_action(
+            self.tmp.name,
+            tool="agora_app_control_session",
+            args={"action": "pause", "session_id": s_a, "payload": {"session_id": s_b}},
+            conversation_id="conv-a",
+        )
+        self.assertFalse(deny_conflict["ok"])
+        self.assertEqual(deny_conflict["data"].get("error"), "CONVERSATION_MISMATCH")
+
+        # 4. create with mismatched payload.conversation_id MUST be rejected; omitted binds to host_conv.
+        deny_create = run_action(
+            self.tmp.name,
+            tool="agora_app_control_session",
+            args={"action": "create", "payload": {"title": "Spoof", "goal": "x", "conversation_id": "conv-b"}},
+            conversation_id="conv-a",
+        )
+        self.assertFalse(deny_create["ok"])
+        self.assertEqual(deny_create["data"].get("error"), "CONVERSATION_MISMATCH")
+
+        ok_create = run_action(
+            self.tmp.name,
+            tool="agora_app_control_session",
+            args={"action": "create", "payload": {"title": "BoundToA", "goal": "ok"}},
+            conversation_id="conv-a",
+        )
+        self.assertTrue(ok_create["ok"], ok_create)
+        self.assertEqual(ok_create["data"].get("conversation_id"), "conv-a")
+
+        # 5. ID-only resolve_reset MUST block cross-conversation request_id and allow own.
+        deny_reset_res = run_action(
+            self.tmp.name,
+            tool="agora_app_resolve_reset",
+            args={"request_id": req_b, "scope": "deny"},
+            conversation_id="conv-a",
+        )
+        self.assertFalse(deny_reset_res["ok"])
+        self.assertEqual(deny_reset_res["data"].get("error"), "CONVERSATION_MISMATCH")
+
+        ok_reset_res = run_action(
+            self.tmp.name,
+            tool="agora_app_resolve_reset",
+            args={"request_id": req_b, "scope": "deny"},
+            conversation_id="conv-b",
+        )
+        self.assertTrue(ok_reset_res["ok"], ok_reset_res)
+
+        # 6. ID-only resolve_decision MUST block cross-conversation decision_id and allow own.
+        deny_dec = run_action(
+            self.tmp.name,
+            tool="agora_app_manage_entity",
+            args={
+                "action": "resolve_decision",
+                "payload": {"decision_id": dec_b, "resolution": "approved", "resolved_by": "ceo_user"},
+            },
+            conversation_id="conv-a",
+        )
+        self.assertFalse(deny_dec["ok"])
+        self.assertEqual(deny_dec["data"].get("error"), "CONVERSATION_MISMATCH")
+
+        ok_dec = run_action(
+            self.tmp.name,
+            tool="agora_app_manage_entity",
+            args={
+                "action": "resolve_decision",
+                "payload": {"decision_id": dec_b, "resolution": "approved", "resolved_by": "ceo_user"},
+            },
+            conversation_id="conv-b",
+        )
+        self.assertTrue(ok_dec["ok"], ok_dec)
+
+        # 6b. Unknown request_id and unknown decision_id MUST be denied (non-disclosing) BEFORE svc.call_tool dispatch.
+        from unittest import mock
+        from server.sidecar_api import _run_action_with_service
+
+        with mock.patch.object(svc, "call_tool", side_effect=AssertionError("call_tool must not be called")) as spy:
+            deny_unk_req = _run_action_with_service(
+                svc,
+                tool="agora_app_resolve_reset",
+                args={"request_id": "req-does-not-exist", "scope": "deny"},
+                conversation_id="conv-a",
+            )
+            deny_unk_dec = _run_action_with_service(
+                svc,
+                tool="agora_app_manage_entity",
+                args={
+                    "action": "resolve_decision",
+                    "payload": {"decision_id": "dec-does-not-exist", "resolution": "approved", "resolved_by": "ceo_user"},
+                },
+                conversation_id="conv-a",
+            )
+            self.assertEqual(spy.call_count, 0)
+        self.assertFalse(deny_unk_req["ok"])
+        self.assertEqual(deny_unk_req["data"].get("error"), "CONVERSATION_MISMATCH")
+        self.assertEqual(
+            deny_unk_req["summary"].replace("req-does-not-exist", "<ID>"),
+            deny_reset_res["summary"].replace(req_b, "<ID>"),
+        )
+        self.assertFalse(deny_unk_dec["ok"])
+        self.assertEqual(deny_unk_dec["data"].get("error"), "CONVERSATION_MISMATCH")
+        self.assertEqual(
+            deny_unk_dec["summary"].replace("dec-does-not-exist", "<ID>"),
+            deny_dec["summary"].replace(dec_b, "<ID>"),
+        )
+
+        # 7. Same-conversation control_session pause succeeds.
+        ok_ctrl = run_action(
+            self.tmp.name,
+            tool="agora_app_control_session",
+            args={"action": "pause", "payload": {"session_id": s_a}},
+            conversation_id="conv-a",
+        )
+        self.assertTrue(ok_ctrl["ok"], ok_ctrl)
+
+        # 8. provider_runs insert changes _compute_db_fingerprint (append-only receipt table).
+        conn = connect_db(svc.db_path)
+        try:
+            fp_before = _compute_db_fingerprint(conn, s_b, "conv-b", 0, "")
+            conn.execute(
+                """
+                INSERT INTO provider_runs (run_id, session_id, agent_id, provider_id, model_id, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("run-fp-1", s_b, "w-b", "agy-native", "gemini", "ok", utc_now()),
+            )
+            conn.commit()
+            fp_after = _compute_db_fingerprint(conn, s_b, "conv-b", 0, "")
+            self.assertNotEqual(fp_before, fp_after)
+        finally:
+            conn.close()
+
+    def test_ui_security_and_state_sync_regressions(self):
+        app_js = (SIDECAR_DIR / "app.js").read_text(encoding="utf-8")
+        hive_js = (SIDECAR_DIR / "hive.js").read_text(encoding="utf-8")
+        main_mjs = (SIDECAR_DIR / "main.mjs").read_text(encoding="utf-8")
+        bridge_js = (SIDECAR_DIR / "mcp_bridge.js").read_text(encoding="utf-8")
+
+        # main.mjs host conversation precedence + stdin error/write callback handling
+        self.assertIn("function resolveConversationId(data)", main_mjs)
+        self.assertIn("CONVERSATION_MISMATCH", main_mjs)
+        self.assertIn("child.stdin.on('error'", main_mjs)
+        self.assertIn("let exited = false;", main_mjs)
+
+        # app.js postMessage source check, canonical channel helper, archived guard, viewAs submit guard, reload gate
+        self.assertIn("ev.source !== window.parent", app_js)
+        self.assertIn("const entry = ensure(p.channel || '#public');", app_js)
+        self.assertIn("function openChannel(ch)", app_js)
+        self.assertIn("isSessionClosed(s.session)", app_js)
+        self.assertIn("state.transport === 'sidecar' && state.buildId", app_js)
+        self.assertIn("state.hiddenAgents.clear();", app_js)
+        self.assertIn("state.publicCat = 'all';", app_js)
+        self.assertIn("df-cat-pills", app_js)
+
+        # hive.js shared closed predicate, copyTextSafe, mixed-roster helpers
+        self.assertIn("const isSessionClosed =", hive_js)
+        self.assertIn("copyTextSafe(", hive_js)
+        self.assertIn("function _clusterTeamList(", hive_js)
+        self.assertIn("function _membersForClusterTeam(", hive_js)
+
+        # mcp_bridge.js idempotent teardown cleanup
+        self.assertIn("function teardown()", bridge_js)
+        self.assertIn("removeEventListener('message', onMessage)", bridge_js)
+        self.assertIn("ro.disconnect()", bridge_js)
+
+        # Behavioral Node smoke checks on mixed-roster helpers and canonical channel normalization.
+        node_script = """
+        const assert = require('node:assert/strict');
+        const fs = require('node:fs');
+        const hiveSrc = fs.readFileSync('sidecars/agora_board/hive.js', 'utf8');
+        const fnTeamList = hiveSrc.match(/function _clusterTeamList[\\s\\S]*?\\n  \\}/)[0];
+        const fnMembers = hiveSrc.match(/function _membersForClusterTeam[\\s\\S]*?\\n  \\}/)[0];
+        const { _clusterTeamList, _membersForClusterTeam } = new Function(`${fnTeamList}; ${fnMembers}; return { _clusterTeamList, _membersForClusterTeam };`)();
+        const isl = { teams: [{ team_id: 't1', name: 'T1' }], bees: ['lead1', 'a1', 'a2', 'ghost'] };
+        const am = new Map([
+          ['lead1', { team_id: '' }],
+          ['a1', { team_id: 't1' }],
+          ['a2', { team_id: 't1' }],
+          ['ghost', { team_id: 'deleted-team' }],
+        ]);
+        const list = _clusterTeamList(isl, am, 'Members', 'Unassigned');
+        assert.equal(list.length, 2);
+        assert.equal(list[1].team_id, '_unassigned');
+        const seen = list.flatMap((t) => _membersForClusterTeam(isl, t.team_id, am));
+        assert.deepEqual(seen.sort(), ['a1', 'a2', 'ghost', 'lead1']);
+
+        // Verify collectChannels canonical ensure() handles 'public' and '#public' together.
+        const appSrc = fs.readFileSync('sidecars/agora_board/app.js', 'utf8');
+        const fnCollect = appSrc.match(/function collectChannels\\(\\)[\\s\\S]*?\\n  \\}/)[0];
+        const collect = new Function('state', `${fnCollect}; return collectChannels();`);
+        const chans = collect({ snap: { posts: [{ channel: 'public' }, { channel: '#public' }, { channel: 'custom' }], clusters: [], teams: [] } });
+        assert.equal(chans.find((c) => c.name === '#public').count, 2);
+        assert.equal(chans.find((c) => c.name === '#custom').count, 1);
+
+        // Verify mcp_bridge.js teardown acknowledges before disposing and clears pending requests.
+        const brSrc = fs.readFileSync('sidecars/agora_board/mcp_bridge.js', 'utf8');
+        const sent = [];
+        const listenersMap = new Map();
+        const disconnected = { count: 0 };
+        const win = {
+          parent: null,
+          addEventListener: (ev, fn) => listenersMap.set(ev, fn),
+          removeEventListener: (ev, fn) => { if (listenersMap.get(ev) === fn) listenersMap.delete(ev); },
+        };
+        win.parent = { postMessage: (m) => sent.push(m) };
+        const sandbox = {
+          window: win,
+          document: { documentElement: { dataset: {}, style: { setProperty() {} }, scrollHeight: 100 }, body: {}, getElementById: () => null },
+          ResizeObserver: class { observe() {} disconnect() { disconnected.count++; } },
+          requestAnimationFrame: (cb) => cb(),
+          setTimeout, clearTimeout,
+        };
+        new Function('window', 'document', 'ResizeObserver', 'requestAnimationFrame', 'setTimeout', 'clearTimeout', brSrc)(
+          sandbox.window, sandbox.document, sandbox.ResizeObserver, sandbox.requestAnimationFrame, sandbox.setTimeout, sandbox.clearTimeout
+        );
+        const onMsg = listenersMap.get('message');
+        assert.equal(typeof onMsg, 'function');
+        const pendingCall = win.AgoraMcpBridge.callTool('agora_app_sync', {});
+        onMsg({ source: win.parent, data: { jsonrpc: '2.0', id: 99, method: 'ui/resource-teardown', params: {} } });
+        assert.equal(sent.some((m) => m.id === 99 && m.result), true);
+        assert.equal(listenersMap.has('message'), false);
+        pendingCall.then(() => { throw new Error('should reject'); }, (err) => { assert.match(err.message, /torn down/i); });
+        """
+        proc = subprocess.run(
+            ["node", "-e", node_script],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node regression check failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

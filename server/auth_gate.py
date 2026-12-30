@@ -343,6 +343,42 @@ def execute_hive_reset(
 
         conn.execute("BEGIN IMMEDIATE")
         try:
+            def _validate_request(eff_req_id: str) -> tuple[bool, str]:
+                req_row = conn.execute(
+                    "SELECT request_id, conversation_id, mode, status FROM hive_reset_requests WHERE request_id = ?",
+                    (eff_req_id,),
+                ).fetchone()
+                if not req_row:
+                    return (False, f"Hive reset blocked: reset request '{eff_req_id}' was not found.")
+                if str(req_row["conversation_id"] or "").strip() != conv:
+                    return (False, f"Hive reset blocked: reset request '{eff_req_id}' does not belong to conversation '{conv}'.")
+                if str(req_row["status"] or "") != "approved":
+                    return (False, f"Hive reset blocked: reset request '{eff_req_id}' is '{req_row['status']}', not approved.")
+                req_mode = str(req_row["mode"] or "snapshot_reset")
+                if reset_mode == "hard_purge" and req_mode != "hard_purge":
+                    return (
+                        False,
+                        f"Hive reset blocked: approved request '{eff_req_id}' authorizes '{req_mode}', not 'hard_purge'.",
+                    )
+                return (True, "")
+
+            # Validate an explicitly supplied request_id BEFORE using any session or one_time grant.
+            explicit_req_id = (request_id or "").strip()
+            rejection_reason = ""
+            validated_req_id = ""
+            if explicit_req_id:
+                ok_req, err_req = _validate_request(explicit_req_id)
+                if not ok_req:
+                    conn.execute("ROLLBACK")
+                    return {
+                        "status": "APPROVAL_REQUIRED",
+                        "request_id": "",
+                        "conversation_id": conv,
+                        "mode": reset_mode,
+                        "message": err_req,
+                    }
+                validated_req_id = explicit_req_id
+
             # Verify valid session grant OR atomically consume one_time grant.
             session_grant = conn.execute(
                 """
@@ -359,9 +395,9 @@ def execute_hive_reset(
             else:
                 params: list[Any] = [conv]
                 req_clause = ""
-                if request_id:
+                if explicit_req_id:
                     req_clause = "AND (request_id = ? OR request_id = '')"
-                    params.append(request_id)
+                    params.append(explicit_req_id)
                 candidates = conn.execute(
                     f"""
                     SELECT * FROM hive_reset_grants
@@ -375,6 +411,14 @@ def execute_hive_reset(
                 for cand in candidates:
                     if _is_expired(cand["expires_at"]):
                         continue
+                    bound_req_id = str(cand["request_id"] or "").strip()
+                    eff_req_id = explicit_req_id or bound_req_id
+                    if eff_req_id:
+                        ok_req, err_req = _validate_request(eff_req_id)
+                        if not ok_req:
+                            if not rejection_reason:
+                                rejection_reason = err_req
+                            continue
                     cur = conn.execute(
                         """
                         UPDATE hive_reset_grants
@@ -385,9 +429,19 @@ def execute_hive_reset(
                     )
                     if cur.rowcount == 1:
                         grant_used = dict(cand)
+                        validated_req_id = eff_req_id
                         break
 
             if not grant_used:
+                if rejection_reason:
+                    conn.execute("ROLLBACK")
+                    return {
+                        "status": "APPROVAL_REQUIRED",
+                        "request_id": "",
+                        "conversation_id": conv,
+                        "mode": reset_mode,
+                        "message": rejection_reason,
+                    }
                 conn.execute("COMMIT")
                 req = request_hive_reset(conn, conv, reset_mode, reason, requested_by)
                 return {
@@ -415,16 +469,13 @@ def execute_hive_reset(
             for table in RESET_CLEAR_TABLES:
                 conn.execute(f"DELETE FROM {table}")
 
-            if request_id:
-                conn.execute(
-                    "UPDATE hive_reset_requests SET status = 'executed' WHERE request_id = ? AND status = 'approved'",
-                    (request_id,),
+            if validated_req_id:
+                cur_req = conn.execute(
+                    "UPDATE hive_reset_requests SET status = 'executed' WHERE request_id = ? AND conversation_id = ? AND status = 'approved'",
+                    (validated_req_id, conv),
                 )
-            elif grant_used.get("request_id"):
-                conn.execute(
-                    "UPDATE hive_reset_requests SET status = 'executed' WHERE request_id = ? AND status = 'approved'",
-                    (grant_used["request_id"],),
-                )
+                if cur_req.rowcount != 1:
+                    raise ValueError(f"Approved reset request {validated_req_id} could not be marked executed.")
 
             new_epoch = current_epoch + 1
             set_hive_meta(conn, "reset_epoch", str(new_epoch))

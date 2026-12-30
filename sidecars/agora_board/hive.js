@@ -234,7 +234,28 @@
   };
 
   const isDeadStatus = (st) => st === 'eliminated' || st === 'retired' || st === 'killed';
+  const isSessionClosed = (session) => !session || session.status === 'closed' || session.status === 'archived';
   const isCoordAgent = (a) => Boolean(a && (a.role === 'coordinator' || a.agent_id === 'coordinator'));
+  async function copyTextSafe(text) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = Boolean(document.execCommand?.('copy'));
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
   const beeArtState = (status, closed) => {
     if (closed || isDeadStatus(status)) return 'landed';
     if (status === 'working') return 'working';
@@ -624,7 +645,7 @@
   function renderOverview(snap, el, hooks = {}) {
     if (!snap || !el) return;
     const session = snap.session;
-    const closed = !session || session.status === 'closed' || session.status === 'archived';
+    const closed = isSessionClosed(session);
     const agents = snap.agents || [];
     const clusters = snap.clusters || [];
     const teams = snap.teams || [];
@@ -1291,7 +1312,7 @@
 
   function renderMembers(snap, el, hooks = {}) {
     if (!snap || !el) return;
-    const closed = !snap.session || snap.session.status === 'closed';
+    const closed = isSessionClosed(snap.session);
     const agents = snap.agents || [];
     const clustersById = new Map((snap.clusters || []).map((c) => [c.cluster_id, c]));
     const teamsById = new Map((snap.teams || []).map((t) => [t.team_id, t]));
@@ -1449,10 +1470,12 @@
       }
       const copyBtn = e.target.closest('[data-copy-text]');
       if (copyBtn) {
-        navigator.clipboard?.writeText?.(copyBtn.dataset.copyText || '').catch(() => {});
         const orig = copyBtn.textContent;
-        copyBtn.textContent = 'Copied';
-        setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = orig; }, 1200);
+        copyTextSafe(copyBtn.dataset.copyText || '').then((ok) => {
+          if (!copyBtn.isConnected) return;
+          copyBtn.textContent = ok ? 'Copied' : 'Copy failed';
+          setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = orig; }, 1200);
+        });
         return;
       }
       const trf = e.target.closest('[data-tr-filter]');
@@ -2093,6 +2116,29 @@
     return { ceo: { pendingDecisions }, coordinator: coord, departments, independentReviewers, totalMembers: workers.length, agentById };
   }
 
+  function _clusterTeamList(isl, agentById, defaultName = 'Direct Reports', unassignedName = 'Direct Reports') {
+    const teams = isl.teams || [];
+    if (!teams.length) return [{ team_id: '_default', name: defaultName }];
+    const knownTeamIds = new Set(teams.map((t) => t.team_id));
+    const hasUnassigned = (isl.bees || []).some((aid) => {
+      const tid = agentById.get(aid)?.team_id;
+      return !tid || !knownTeamIds.has(tid);
+    });
+    return hasUnassigned ? [...teams, { team_id: '_unassigned', name: unassignedName }] : teams;
+  }
+
+  function _membersForClusterTeam(isl, teamId, agentById) {
+    if (teamId === '_default') return (isl.bees || []).slice();
+    if (teamId === '_unassigned') {
+      const knownTeamIds = new Set((isl.teams || []).map((t) => t.team_id));
+      return (isl.bees || []).filter((aid) => {
+        const tid = agentById.get(aid)?.team_id;
+        return !tid || !knownTeamIds.has(tid);
+      });
+    }
+    return (isl.bees || []).filter((aid) => agentById.get(aid)?.team_id === teamId);
+  }
+
   function resolveInspectScope(snap, rs, islands, islandById) {
     const isTeamL2 = HV.level === 'L2' && Boolean(HV.focusClusterId) && Boolean(HV.focusTeamId);
     const focusIsl = HV.focusClusterId ? islandById.get(HV.focusClusterId) : null;
@@ -2131,15 +2177,13 @@
       scopeKey = `t:${focusIsl.id}:${teamId}`;
       clusterId = focusIsl.kind === 'cluster' ? focusIsl.id : null;
       parentPath = focusIsl.name;
-      name = tm ? tm.name : (teamId === '_default' ? `${focusIsl.name} Members` : teamId);
+      name = tm ? tm.name : (teamId === '_default' ? `${focusIsl.name} Members` : teamId === '_unassigned' ? 'Direct Reports' : teamId);
       mission = tm ? `Mention policy: ${tm.mention_policy || 'all'}` : focusIsl.mission;
-      memberIds = teamId === '_default'
-        ? focusIsl.bees.slice()
-        : focusIsl.bees.filter((aid) => agentById.get(aid)?.team_id === teamId);
-      workItems = teamId === '_default'
-        ? allWork.filter((w) => w.cluster_id === clusterId)
+      memberIds = _membersForClusterTeam(focusIsl, teamId, agentById);
+      workItems = (teamId === '_default' || teamId === '_unassigned')
+        ? allWork.filter((w) => w.cluster_id === clusterId && (teamId === '_default' || !w.team_id))
         : allWork.filter((w) => w.team_id === teamId);
-      channel = (tm && tm.private_room_enabled && teamId !== '_default') ? `#team:${teamId}` : (clusterId ? `#cluster:${clusterId}` : '#public');
+      channel = (tm && tm.private_room_enabled && teamId !== '_default' && teamId !== '_unassigned') ? `#team:${teamId}` : (clusterId ? `#cluster:${clusterId}` : '#public');
     }
 
     const memberSet = new Set(memberIds);
@@ -2408,11 +2452,10 @@
             `<div class="org-body"><span class="org-title">${esc(focusIsland.name)}</span><span class="org-meta">Lead not assigned · ${focusIsland.bees.length} members</span></div>` +
             `<span class="org-chev">›</span></button>`;
 
-      const teamsList = focusIsland.teams.length ? focusIsland.teams : [{ team_id: '_default', name: 'Direct Reports' }];
+      const teamsList = _clusterTeamList(focusIsland, model.agentById, 'Direct Reports', 'Direct Reports');
       const teamNodes = teamsList.map((tm) => {
-        const tMembers = tm.team_id === '_default'
-          ? focusIsland.bees.map((id) => model.agentById.get(id)).filter(Boolean)
-          : focusIsland.bees.map((id) => model.agentById.get(id)).filter((a) => a && a.team_id === tm.team_id);
+        const tMembers = _membersForClusterTeam(focusIsland, tm.team_id, model.agentById)
+          .map((id) => model.agentById.get(id)).filter(Boolean);
         const tLead = (tm.lead_agent_id && model.agentById.get(tm.lead_agent_id))
           || tMembers.find((a) => String(a.role).toLowerCase() === 'team_lead')
           || null;
@@ -2455,9 +2498,8 @@
         `</div></div>`;
     } else if (isL2) {
       const tm = focusIsland.teams.find((t) => t.team_id === HV.focusTeamId);
-      const tMembers = HV.focusTeamId === '_default'
-        ? focusIsland.bees.map((id) => model.agentById.get(id)).filter(Boolean)
-        : focusIsland.bees.map((id) => model.agentById.get(id)).filter((a) => a && a.team_id === HV.focusTeamId);
+      const tMembers = _membersForClusterTeam(focusIsland, HV.focusTeamId, model.agentById)
+        .map((id) => model.agentById.get(id)).filter(Boolean);
       const tLead = (tm?.lead_agent_id && model.agentById.get(tm.lead_agent_id))
         || tMembers.find((a) => String(a.role).toLowerCase() === 'team_lead')
         || null;
@@ -3132,7 +3174,7 @@
       const centerCx = padSide + innerW / 2;
       const headerH = 54;
 
-      const allTeams = isl.teams.length ? isl.teams : [{ team_id: '_default', name: 'Members' }];
+      const allTeams = _clusterTeamList(isl, agentById, 'Members', 'Unassigned');
       const activeTeams = (HV.level === 'L2' && HV.focusTeamId)
         ? allTeams.filter((t) => t.team_id === HV.focusTeamId)
         : allTeams;
@@ -3146,9 +3188,7 @@
       if (HV.level === 'L2' && shownTeams.length === 1) {
         // L2: Pointy-top interlocking honeycomb grid where EVERY member occupies its own R=36 hex cell (2x pixel bees).
         const tm = shownTeams[0];
-        const tBees = tm.team_id === '_default'
-          ? isl.bees
-          : isl.bees.filter((aid) => agentById.get(aid)?.team_id === tm.team_id);
+        const tBees = _membersForClusterTeam(isl, tm.team_id, agentById);
         const cellR = W < 520 ? 28 : 36;
         const beeSize = cellR >= 32 ? 'm' : 'xs';
         const cellW = SQRT3 * cellR;
@@ -3203,9 +3243,7 @@
         placed.forEach(({ tm, px, py }) => {
           const tx = centerCx + px;
           const ty = originY + py;
-          const tBees = tm.team_id === '_default'
-            ? isl.bees
-            : isl.bees.filter((aid) => agentById.get(aid)?.team_id === tm.team_id);
+          const tBees = _membersForClusterTeam(isl, tm.team_id, agentById);
           cellsHtml += `<path class="hv-team-hex" data-isl="${esc(isl.id)}" data-team="${esc(tm.team_id)}" d="${_hexPath(tx, ty, teamR, -90)}"/>`;
           labelsSvg += `<text class="hv-t sm" x="${tx.toFixed(1)}" y="${(ty - teamR * 0.36).toFixed(1)}">${esc(_clipText(tm.name, 11))}</text>`;
           const show = dead ? [] : tBees.slice(0, 4);
@@ -3535,6 +3573,7 @@
 
   window.AgoraHive = {
     esc,
+    isSessionClosed,
     colorOf: (n, queen = false) => tcol(queen ? 'coordinator' : n),
     avatarHtml: (name, queen = false) =>
       `<span class="msg-av bee" style="${hexBG(name, queen)}" aria-hidden="true"><img src="${beeImg(name, queen)}" alt="" width="22" height="18"></span>`,

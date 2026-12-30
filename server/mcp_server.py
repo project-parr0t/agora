@@ -2241,7 +2241,7 @@ class AgoraService:
                             "provider_runs",
                         ):
                             conn.execute(f"DELETE FROM {tbl} WHERE session_id = ?", (sid,))
-                        conn.execute("UPDATE clusters SET status = 'active', verification_status = 'unverified', updated_at = ? WHERE session_id = ?", (now, sid))
+                        conn.execute("UPDATE clusters SET status = 'active', verification_status = 'unverified', tokens_used = 0, updated_at = ? WHERE session_id = ?", (now, sid))
                         conn.execute("UPDATE teams SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
                         conn.execute("UPDATE agents SET status = 'idle', lease_id = '', tokens_used = 0, updated_at = ? WHERE session_id = ?", (now, sid))
                         clmeta = json_loads(srow["metadata_json"], {})
@@ -2416,40 +2416,43 @@ class AgoraService:
                 cid = p.get("cluster_id") or None
                 tid = p.get("team_id") or None
                 srow_reg = conn.execute("SELECT preset FROM sessions WHERE session_id = ?", (sid,)).fetchone()
-                if srow_reg and str(srow_reg["preset"] or "").strip().lower() == "dogfight":
+                is_df_reg = bool(srow_reg and str(srow_reg["preset"] or "").strip().lower() == "dogfight")
+                if is_df_reg:
                     assert_role_allowed_in_dogfight("dogfight", role)
-                    if role.strip().lower() != "coordinator" and cid:
+                with write_transaction(conn):
+                    if is_df_reg and role.strip().lower() != "coordinator" and cid:
                         st_chk = ensure_dogfight_state(conn, sid)
                         if str(st_chk.get("terminal_status") or "IN_PROGRESS") != "IN_PROGRESS":
                             raise ValueError("DOGFIGHT_CONCLUDED: Cannot register fighters after conclusion.")
                         if int(st_chk.get("roster_sealed") or 0) == 1:
                             raise ValueError("DOGFIGHT_ROSTER_SEALED: Cannot add fighters after combat has started.")
-                conn.execute(
-                    """
-                    INSERT INTO agents
-                        (agent_id, session_id, cluster_id, team_id, display_name, role,
-                         provider_id, model_id, effort, brief, runtime_handle,
-                         workspace_mode, workspace_path, status, permissions_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)
-                    """,
-                    (
-                        aid, sid, cid, tid, str(p["display_name"]), role,
-                        pid, mid, str(p.get("effort") or "medium"), str(p.get("brief") or ""),
-                        str(p.get("runtime_handle") or ""), str(p.get("workspace_mode") or "inherit"),
-                        str(p.get("workspace_path") or ""), json_dumps(p.get("permissions") or {}), now, now,
-                    ),
-                )
-                if cid and role == "cluster_lead":
-                    conn.execute("UPDATE clusters SET lead_agent_id = ? WHERE session_id = ? AND cluster_id = ?", (aid, sid, cid))
-                if tid and role == "team_lead":
-                    conn.execute("UPDATE teams SET lead_agent_id = ? WHERE session_id = ? AND team_id = ?", (aid, sid, tid))
-                register_dogfight_fighter(conn, sid, aid, cid, role)
-                compiled = compile_agent_prompt(conn, aid, session_id=sid)
-                append_event(conn, sid, "agent_registered", {"agent_id": aid, "provider_id": pid, "model_id": mid, "cluster_id": cid, "team_id": tid})
+                    conn.execute(
+                        """
+                        INSERT INTO agents
+                            (agent_id, session_id, cluster_id, team_id, display_name, role,
+                             provider_id, model_id, effort, brief, runtime_handle,
+                             workspace_mode, workspace_path, status, permissions_json, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)
+                        """,
+                        (
+                            aid, sid, cid, tid, str(p["display_name"]), role,
+                            pid, mid, str(p.get("effort") or "medium"), str(p.get("brief") or ""),
+                            str(p.get("runtime_handle") or ""), str(p.get("workspace_mode") or "inherit"),
+                            str(p.get("workspace_path") or ""), json_dumps(p.get("permissions") or {}), now, now,
+                        ),
+                    )
+                    if cid and role == "cluster_lead":
+                        conn.execute("UPDATE clusters SET lead_agent_id = ? WHERE session_id = ? AND cluster_id = ?", (aid, sid, cid))
+                    if tid and role == "team_lead":
+                        conn.execute("UPDATE teams SET lead_agent_id = ? WHERE session_id = ? AND team_id = ?", (aid, sid, tid))
+                    register_dogfight_fighter(conn, sid, aid, cid, role)
+                    compiled = compile_agent_prompt(conn, aid, session_id=sid)
+                    append_event(conn, sid, "agent_registered", {"agent_id": aid, "provider_id": pid, "model_id": mid, "cluster_id": cid, "team_id": tid})
+                    agent_row_dict = dict(conn.execute("SELECT * FROM agents WHERE session_id = ? AND agent_id = ?", (sid, aid)).fetchone())
                 return _tool_result(
                     f"Registered {aid} ({p['display_name']}) on {pid}:{mid} (topology={compiled['topology_kind']}).",
                     {
-                        "agent": dict(conn.execute("SELECT * FROM agents WHERE session_id = ? AND agent_id = ?", (sid, aid)).fetchone()),
+                        "agent": agent_row_dict,
                         "compiled_prompt": compiled,
                     },
                 )
@@ -2493,6 +2496,28 @@ class AgoraService:
                         assert_role_allowed_in_dogfight("dogfight", str(upd["role"]))
                     prepared.append((aid, upd, arow_upd))
 
+                # Probe any requested provider:model pairs OUTSIDE the write transaction so
+                # external network/CLI calls never hold a SQLite BEGIN IMMEDIATE lock.
+                probed_models: dict[tuple[str, str], tuple[str, str]] = {}
+                for aid, upd, arow_upd in prepared:
+                    if "model_id" in upd or "provider_id" in upd:
+                        sid = str(arow_upd["session_id"])
+                        if arow_upd["status"] == "working":
+                            raise ValueError(f"Cannot change model while agent {aid} is working.")
+                        if conn.execute(
+                            "SELECT COUNT(*) FROM posts WHERE session_id = ? AND author_agent_id = ?",
+                            (sid, aid),
+                        ).fetchone()[0]:
+                            raise ValueError(f"Cannot change model after agent {aid} has posted.")
+                        pid = str(upd.get("provider_id", arow_upd["provider_id"]) or "").strip()
+                        mid = str(upd.get("model_id") or "").strip()
+                        if not pid or not mid:
+                            raise ValueError("Model changes require a nonempty provider and model_id.")
+                        pair_key = (pid, mid)
+                        if pair_key not in probed_models.values():
+                            self.registry.assert_model_available(conn, pid, mid)
+                        probed_models[(sid, aid)] = pair_key
+
                 now = utc_now()
                 updated_rows: list[dict[str, Any]] = []
                 with write_transaction(conn):
@@ -2514,7 +2539,8 @@ class AgoraService:
                             mid = str(upd.get("model_id") or "").strip()
                             if not pid or not mid:
                                 raise ValueError("Model changes require a nonempty provider and model_id.")
-                            self.registry.assert_model_available(conn, pid, mid)
+                            if probed_models.get((sid, aid)) != (pid, mid):
+                                raise ValueError(f"Agent {aid} provider/model changed concurrently; please retry update.")
                             upd = {**upd, "provider_id": pid, "model_id": mid}
                         cols = [f"{k} = ?" for k in upd]
                         vals = [upd[k] for k in upd]
@@ -3331,7 +3357,7 @@ class AgoraService:
                     owner_agent_id=str(p.get("owner_agent_id") or ""),
                     description=str(p.get("description") or ""),
                     acceptance_criteria=str(p.get("acceptance_criteria") or ""),
-                    priority=int(p.get("priority") or 2),
+                    priority=int(p["priority"]) if p.get("priority") is not None else 2,
                     depends_on=[str(x) for x in (p.get("depends_on") or [])],
                     requires_ceo=bool(p.get("requires_ceo", False)),
                     estimated_tokens=int(p.get("estimated_tokens") or 0),

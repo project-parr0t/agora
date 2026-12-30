@@ -389,10 +389,93 @@ class TestMcpApprovalGateAndOpenCodexSse(unittest.TestCase):
     def test_start_sensitive_permissions_override_skill(self):
         for key in ("shell_exec", "board_private_read"):
             item = {"permissions": {key: True}}
-            for args in (item, {"agents": [item]}, {"clusters": [item]}, {"clusters": [{"members": [item]}]}, {"teams": [item]}):
+            for args in (
+                item,
+                {"agents": [item]},
+                {"clusters": [item]},
+                {"clusters": [{"members": [item]}]},
+                {"clusters": [{"teams": [item]}]},
+                {"clusters": [{"teams": [{"members": [item]}]}]},
+                {"teams": [item]},
+                {"teams": [{"members": [item]}]},
+            ):
                 payload = self._lazy("agora_session_bootstrap", args)
                 payload["lastUserInput"] = "/agora-expert"
                 self.assertEqual(self.gate.evaluate(payload)["decision"], "force_ask", args)
+        # Benign nested team/member permissions still auto-approve on direct user skill invocation.
+        benign = {"clusters": [{"teams": [{"permissions": {"workspace_write": True}, "members": [{"permissions": {"workspace_read": True}}]}]}]}
+        payload_ok = self._lazy("agora_session_bootstrap", benign)
+        payload_ok["lastUserInput"] = "/agora-expert"
+        self.assertEqual(self.gate.evaluate(payload_ok)["decision"], "auto_approve")
+
+    def test_start_runner_options_and_malformed_args_and_db_error_fail_closed(self):
+        # Valid bootstrap runner_options auto-approve with direct skill invocation.
+        ok_boot = self._lazy(
+            "agora_session_bootstrap",
+            {"runner_options": {"max_concurrent": 16, "max_total_turns": 0, "max_runtime_sec": 300, "idle_nudge_sec": 15}},
+        )
+        ok_boot["lastUserInput"] = "/agora-expert"
+        self.assertEqual(self.gate.evaluate(ok_boot)["decision"], "auto_approve")
+
+        # Out-of-policy or malformed bootstrap runner_options force_ask while keeping conversation_id injection.
+        for bad_opts in (
+            "not-a-dict",
+            {"max_concurrent": 0},
+            {"max_concurrent": 17},
+            {"max_concurrent": True},
+            {"max_total_turns": -1},
+            {"max_runtime_sec": float("inf")},
+            {"idle_nudge_sec": float("nan")},
+            {"session_id": "override"},
+            {"unknown_flag": True},
+        ):
+            payload = self._lazy("agora_session_bootstrap", {"runner_options": bad_opts})
+            payload["lastUserInput"] = "/agora-expert"
+            res = self.gate.evaluate(payload)
+            self.assertEqual(res["decision"], "force_ask", repr(bad_opts))
+            self.assertEqual(res["overwrite"]["Arguments"]["conversation_id"], "root-A")
+
+        # Non-finite values in agora_autonomous_start also force_ask.
+        for bad_num in (float("inf"), float("nan"), -1):
+            res = self.gate.evaluate(
+                self._lazy("agora_autonomous_start", {"session_id": "sess-any", "max_runtime_sec": bad_num})
+            )
+            self.assertEqual(res["decision"], "force_ask", repr(bad_num))
+
+        # Malformed non-dict Arguments on call_mcp_tool fail closed without auto-approve or overwrite.
+        bad_lazy = {
+            "rootConversationId": "root-A",
+            "conversationId": "root-A-sub",
+            "lastUserInput": "/agora",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "agora_core", "ToolName": "agora_session_bootstrap", "Arguments": "bad-string"},
+            },
+        }
+        res_bad_args = self.gate.evaluate(bad_lazy)
+        self.assertEqual(res_bad_args["decision"], "force_ask")
+        self.assertNotIn("overwrite", res_bad_args)
+
+        bad_lazy_app = {
+            "rootConversationId": "root-A",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "agora_core", "ToolName": "agora_app_sync", "Arguments": "bad"},
+            },
+        }
+        self.assertEqual(self.gate.evaluate(bad_lazy_app)["decision"], "deny")
+
+        # DB failure during ownership check downgrades START auto_approve -> force_ask (absent DB still allowed).
+        boot = self._lazy("agora_session_bootstrap", {"title": "New"})
+        boot["lastUserInput"] = "/agora"
+        with patch.object(self.gate, "_open_readonly_db", side_effect=RuntimeError("db locked")):
+            res_db_err = self.gate.evaluate(boot)
+        self.assertEqual(res_db_err["decision"], "force_ask")
+        self.assertEqual(res_db_err["overwrite"]["Arguments"]["conversation_id"], "root-A")
+
+        missing_dir = str(Path(self.tmp.name) / "absent_db_dir")
+        with patch.dict(os.environ, {"AGORA_DATA_DIR": missing_dir, "PLUGIN_DATA": missing_dir}):
+            self.assertEqual(self.gate.evaluate(boot)["decision"], "auto_approve")
 
     def test_session_control_approval(self):
         for action in ("close", "archive", "clear", "update"):
@@ -642,6 +725,27 @@ class TestMcpApprovalGateAndOpenCodexSse(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(proc.stdout)["decision"], "deny")
+
+    def test_sync_refuses_self_and_ancestor_destinations(self):
+        from scripts import sync_local_plugin
+
+        fake_repo = Path(self.tmp.name) / "parent_dir" / "fake_repo"
+        fake_repo.mkdir(parents=True)
+        sentinel = fake_repo / "sentinel.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        sibling = fake_repo.parent / "sibling.txt"
+        sibling.write_text("keep", encoding="utf-8")
+
+        with patch.object(sync_local_plugin, "REPO_ROOT", fake_repo):
+            with self.assertRaises(ValueError):
+                sync_local_plugin.sync(fake_repo)
+            with self.assertRaises(ValueError):
+                sync_local_plugin.sync(fake_repo.parent)
+            with self.assertRaises(ValueError):
+                sync_local_plugin.sync(fake_repo.parent.parent)
+
+        self.assertTrue(sentinel.is_file())
+        self.assertTrue(sibling.is_file())
 
     def test_opencodex_adapter_sse_resilience_and_cancellation(self):
         adapter = OpenCodexAdapter()

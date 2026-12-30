@@ -45,6 +45,24 @@ def _opencodex_models_match(
 DEFAULT_OPENCODEX_BASE = "http://127.0.0.1:10100"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_TOOL_TURNS = 6
+MAX_TOOL_TURNS_UPPER = 20
+_TOOL_SYNTHESIS_PROMPT = (
+    "Tool turn limit reached. Do NOT request any more tools. "
+    "Provide a concise final synthesis of what you found so far and explicitly note any unfinished work."
+)
+
+
+def _resolve_max_tool_turns(config: dict[str, Any]) -> int:
+    raw = config.get("max_tool_turns")
+    if raw is None or isinstance(raw, bool):
+        return MAX_TOOL_TURNS
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return MAX_TOOL_TURNS
+    if val < 1:
+        return MAX_TOOL_TURNS
+    return min(MAX_TOOL_TURNS_UPPER, val)
 MAX_FILE_BYTES = 32_000
 MAX_TOOL_OUTPUT_BYTES = 4096
 MAX_BOARD_OUTPUT_BYTES = 3072
@@ -952,6 +970,7 @@ class OpenCodexAdapter(ProviderAdapter):
             )
 
         timeout = float(config.get("timeout_sec") or 180)
+        max_tool_turns = _resolve_max_tool_turns(config)
         api_mode = str(config.get("api_mode") or "auto").lower()
         use_stream = bool(config.get("stream", True))
         root = None if not (workspace_root or "").strip() else Path(workspace_root).resolve() if workspace_root else Path.cwd()
@@ -1082,7 +1101,7 @@ class OpenCodexAdapter(ProviderAdapter):
                 payload["tools"] = tools_spec
             return _http_checked("POST", f"{base}/v1/responses", body=payload, api_kind="responses")
 
-        def _call_chat(messages: list[dict[str, Any]]) -> tuple[int, dict[str, Any]]:
+        def _call_chat(messages: list[dict[str, Any]], *, allow_tools: bool = True) -> tuple[int, dict[str, Any]]:
             payload: dict[str, Any] = {
                 "model": model_id,
                 "stream": use_stream,
@@ -1092,7 +1111,7 @@ class OpenCodexAdapter(ProviderAdapter):
                 payload["stream_options"] = {"include_usage": True}
             if effort:
                 payload["reasoning_effort"] = effort
-            if chat_tools_spec:
+            if allow_tools and chat_tools_spec:
                 payload["tools"] = chat_tools_spec
             return _http_checked("POST", f"{base}/v1/chat/completions", body=payload, api_kind="chat")
 
@@ -1160,11 +1179,24 @@ class OpenCodexAdapter(ProviderAdapter):
             def _payload_size_bytes(items: list[dict[str, Any]]) -> int:
                 return len(json.dumps(items, ensure_ascii=False).encode("utf-8", errors="replace"))
 
-            def _run_chat_tool_loop(messages: list[dict[str, Any]], cur_fb: dict[str, Any], start_turns: int) -> tuple[str, int, str]:
+            def _run_chat_tool_loop(
+                messages: list[dict[str, Any]],
+                cur_fb: dict[str, Any],
+                start_turns: int,
+                *,
+                synthesis_mode: bool = False,
+                prior_rounds: deque[list[dict[str, Any]]] | None = None,
+                base_msgs: list[dict[str, Any]] | None = None,
+            ) -> tuple[str, int, str]:
                 nonlocal tool_calls_executed
                 turns = start_turns
-                base_messages = list(messages)
-                chat_rounds: deque[list[dict[str, Any]]] = deque(maxlen=MAX_HISTORY_ROUNDS)
+                base_messages = list(base_msgs if base_msgs is not None else messages)
+                chat_rounds: deque[list[dict[str, Any]]] = (
+                    deque(prior_rounds, maxlen=MAX_HISTORY_ROUNDS)
+                    if prior_rounds is not None
+                    else deque(maxlen=MAX_HISTORY_ROUNDS)
+                )
+                in_synthesis = synthesis_mode
                 out_text = ""
                 while True:
                     abort_err = _check_abort()
@@ -1176,11 +1208,18 @@ class OpenCodexAdapter(ProviderAdapter):
                     choices = cur_fb.get("choices") or []
                     msg = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
                     tcalls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
+                    if in_synthesis:
+                        if tcalls:
+                            return "", turns, f"TOOL_DEPTH_EXHAUSTED: exceeded MAX_TOOL_TURNS={max_tool_turns} (synthesis still requested tools)."
+                        out_text = str(msg.get("content") or "").strip()
+                        if not out_text:
+                            return "", turns, f"TOOL_DEPTH_EXHAUSTED: synthesis returned empty response after MAX_TOOL_TURNS={max_tool_turns}."
+                        return out_text, turns, ""
                     if not tcalls:
                         out_text = str(msg.get("content") or "").strip()
                         return out_text, turns, ""
-                    if turns >= MAX_TOOL_TURNS:
-                        return "", turns, f"TOOL_DEPTH_EXHAUSTED: exceeded MAX_TOOL_TURNS={MAX_TOOL_TURNS}."
+                    if turns >= max_tool_turns:
+                        return "", turns, f"TOOL_DEPTH_EXHAUSTED: exceeded MAX_TOOL_TURNS={max_tool_turns}."
                     turns += 1
                     round_msgs: list[dict[str, Any]] = [msg]
                     per_call_cap = max(512, MAX_HISTORY_BYTES // max(1, len(tcalls)))
@@ -1209,12 +1248,16 @@ class OpenCodexAdapter(ProviderAdapter):
                             }
                         )
                     chat_rounds.append(round_msgs)
+                    next_is_synthesis = turns >= max_tool_turns
+                    synth_tail: list[dict[str, Any]] = (
+                        [{"role": "user", "content": _TOOL_SYNTHESIS_PROMPT}] if next_is_synthesis else []
+                    )
                     while len(chat_rounds) > 1 and sum(_payload_size_bytes(r) for r in chat_rounds) > MAX_HISTORY_BYTES:
                         chat_rounds.popleft()
-                    req_messages = base_messages + [m for r in chat_rounds for m in r]
+                    req_messages = base_messages + [m for r in chat_rounds for m in r] + synth_tail
                     while len(chat_rounds) > 1 and len(json.dumps(req_messages, ensure_ascii=False)) > MAX_REQUEST_INPUT_CHARS:
                         chat_rounds.popleft()
-                        req_messages = base_messages + [m for r in chat_rounds for m in r]
+                        req_messages = base_messages + [m for r in chat_rounds for m in r] + synth_tail
                     if len(json.dumps(req_messages, ensure_ascii=False)) > MAX_REQUEST_INPUT_CHARS:
                         return "", turns, "CONTEXT_BUDGET_EXCEEDED: tool request exceeded MAX_REQUEST_INPUT_CHARS."
                     messages.clear()
@@ -1222,7 +1265,8 @@ class OpenCodexAdapter(ProviderAdapter):
                     abort_err = _check_abort()
                     if abort_err:
                         return "", turns, abort_err
-                    sc_next, cur_fb = _call_chat(messages)
+                    in_synthesis = next_is_synthesis
+                    sc_next, cur_fb = _call_chat(messages, allow_tools=not in_synthesis)
                     if sc_next == 0 and isinstance(cur_fb.get("_abort"), str):
                         return "", turns, str(cur_fb["_abort"])
                     if sc_next != 200:
@@ -1267,6 +1311,7 @@ class OpenCodexAdapter(ProviderAdapter):
                     _accumulate_usage(cur_data)
                     new_handle = str(data.get("id") or cache_key)
                     turns = 0
+                    resp_synthesis = False
                     while True:
                         abort_err = _check_abort()
                         if abort_err:
@@ -1280,10 +1325,21 @@ class OpenCodexAdapter(ProviderAdapter):
                             break
                         out_items = [it for it in (cur_data.get("output") or []) if isinstance(it, dict)]
                         calls = [it for it in out_items if it.get("type") == "function_call"]
+                        if resp_synthesis:
+                            if calls:
+                                loop_err = f"TOOL_DEPTH_EXHAUSTED: exceeded MAX_TOOL_TURNS={max_tool_turns} (synthesis still requested tools)."
+                                cur_data = {}
+                                break
+                            synth_txt = _extract_responses_text(cur_data).strip()
+                            if not synth_txt:
+                                loop_err = f"TOOL_DEPTH_EXHAUSTED: synthesis returned empty response after MAX_TOOL_TURNS={max_tool_turns}."
+                                cur_data = {}
+                                break
+                            break
                         if not calls:
                             break
-                        if turns >= MAX_TOOL_TURNS:
-                            loop_err = f"TOOL_DEPTH_EXHAUSTED: exceeded MAX_TOOL_TURNS={MAX_TOOL_TURNS}."
+                        if turns >= max_tool_turns:
+                            loop_err = f"TOOL_DEPTH_EXHAUSTED: exceeded MAX_TOOL_TURNS={max_tool_turns}."
                             cur_data = {}
                             break
                         turns += 1
@@ -1321,13 +1377,17 @@ class OpenCodexAdapter(ProviderAdapter):
                         if loop_err:
                             cur_data = {}
                             break
+                        next_is_synthesis = turns >= max_tool_turns
+                        synth_tail_resp: list[dict[str, Any]] = (
+                            [{"role": "user", "content": _TOOL_SYNTHESIS_PROMPT}] if next_is_synthesis else []
+                        )
                         resp_rounds.append(round_items)
                         while len(resp_rounds) > 1 and sum(_payload_size_bytes(r) for r in resp_rounds) > MAX_HISTORY_BYTES:
                             resp_rounds.popleft()
-                        resp_input = base_input + [item for r in resp_rounds for item in r]
+                        resp_input = base_input + [item for r in resp_rounds for item in r] + synth_tail_resp
                         while len(resp_rounds) > 1 and (len(system_prompt) + len(json.dumps(resp_input, ensure_ascii=False))) > MAX_REQUEST_INPUT_CHARS:
                             resp_rounds.popleft()
-                            resp_input = base_input + [item for r in resp_rounds for item in r]
+                            resp_input = base_input + [item for r in resp_rounds for item in r] + synth_tail_resp
                         if (len(system_prompt) + len(json.dumps(resp_input, ensure_ascii=False))) > MAX_REQUEST_INPUT_CHARS:
                             loop_err = "CONTEXT_BUDGET_EXCEEDED: tool request exceeded MAX_REQUEST_INPUT_CHARS."
                             cur_data = {}
@@ -1342,7 +1402,13 @@ class OpenCodexAdapter(ProviderAdapter):
                                 *chat_tool_results,
                             ]
                         )
-                        chat_fallback_msgs = chat_base_msgs + [m for r in chat_rounds_fb for m in r]
+                        while len(chat_rounds_fb) > 1 and sum(_payload_size_bytes(r) for r in chat_rounds_fb) > MAX_HISTORY_BYTES:
+                            chat_rounds_fb.popleft()
+                        chat_fallback_msgs = chat_base_msgs + [m for r in chat_rounds_fb for m in r] + synth_tail_resp
+                        while len(chat_rounds_fb) > 1 and len(json.dumps(chat_fallback_msgs, ensure_ascii=False)) > MAX_REQUEST_INPUT_CHARS:
+                            chat_rounds_fb.popleft()
+                            chat_fallback_msgs = chat_base_msgs + [m for r in chat_rounds_fb for m in r] + synth_tail_resp
+                        resp_synthesis = next_is_synthesis
                         follow_payload: dict[str, Any] = {
                             "model": model_id,
                             "instructions": system_prompt,
@@ -1352,7 +1418,7 @@ class OpenCodexAdapter(ProviderAdapter):
                         }
                         if effort:
                             follow_payload["reasoning"] = {"effort": effort}
-                        if tools_spec:
+                        if not resp_synthesis and tools_spec:
                             follow_payload["tools"] = tools_spec
                         abort_err = _check_abort()
                         if abort_err:
@@ -1367,14 +1433,25 @@ class OpenCodexAdapter(ProviderAdapter):
                         if sc2 != 200:
                             loop_err = f"OpenCodex /v1/responses follow-up HTTP {sc2}: {redact_diagnostic_text(cur_data, 300)}"
                             if api_mode == "auto":
-                                sc_fb, fb_data = _call_chat(chat_fallback_msgs)
+                                if len(json.dumps(chat_fallback_msgs, ensure_ascii=False)) > MAX_REQUEST_INPUT_CHARS:
+                                    loop_err = f"{loop_err}; fallback CONTEXT_BUDGET_EXCEEDED"
+                                    cur_data = {}
+                                    break
+                                sc_fb, fb_data = _call_chat(chat_fallback_msgs, allow_tools=not resp_synthesis)
                                 if sc_fb == 0 and isinstance(fb_data.get("_abort"), str):
                                     loop_err = str(fb_data["_abort"])
                                     cur_data = {}
                                     break
                                 if sc_fb == 200:
                                     _accumulate_usage(fb_data)
-                                    text, turns, loop_err = _run_chat_tool_loop(chat_fallback_msgs, fb_data, turns)
+                                    text, turns, loop_err = _run_chat_tool_loop(
+                                        chat_fallback_msgs,
+                                        fb_data,
+                                        turns,
+                                        synthesis_mode=resp_synthesis,
+                                        prior_rounds=chat_rounds_fb,
+                                        base_msgs=chat_base_msgs,
+                                    )
                                     cur_data = {}
                                 else:
                                     loop_err = (

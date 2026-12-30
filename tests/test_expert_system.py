@@ -1269,6 +1269,62 @@ console.log('MULTI_HIVE_VM_OK');
         self.assertGreaterEqual(wake_count["n"], 1)
         self.assertLessEqual(wake_count["n"], 2, f"Expected bounded recovery wakeups (<=2), got {wake_count['n']}")
 
+    def test_work_create_preserves_priority_zero_and_readonly_plan(self):
+        from server.providers.registry import _build_agora_board_tools
+        from server.topology import compute_wakeup_plan
+
+        sid, c_eng, _c_qa, _lead, dev, rev = self._setup_expert_session()
+        r0 = self.svc.call_tool("agora_expert_work_create", {"session_id": sid, "title": "P0 Urgent", "priority": 0})
+        self.assertFalse(r0["isError"], r0["content"][0]["text"])
+        self.assertEqual(r0["structuredContent"]["priority"], 0)
+
+        r_def = self.svc.call_tool("agora_expert_work_create", {"session_id": sid, "title": "Default P"})
+        self.assertEqual(r_def["structuredContent"]["priority"], 2)
+
+        r_none = self.svc.call_tool("agora_expert_work_create", {"session_id": sid, "title": "None P", "priority": None})
+        self.assertEqual(r_none["structuredContent"]["priority"], 2)
+
+        # Read-only agora_expert_dispatch_plan succeeds under concurrent write lock (no BEGIN IMMEDIATE).
+        _, dev_exec, _ = _build_agora_board_tools(self.svc.db_path, sid, dev, c_eng, False, is_expert=True, agent_role="implementer")
+        writer = connect_db(self.svc.db_path)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            plan_raw = dev_exec("agora_expert_dispatch_plan", {})
+            self.assertTrue(json.loads(plan_raw)["ok"], plan_raw)
+            writer.execute("ROLLBACK")
+        finally:
+            writer.close()
+
+        # Foreign-session artifact_id cannot satisfy author lookup in compute_wakeup_plan.
+        sid2, c2, _cq2, _l2, dev2, _r2 = self._setup_expert_session()
+        conn = connect_db(self.svc.db_path)
+        try:
+            w_a = create_work_item(conn, sid, "W_A", cluster_id=c_eng, owner_agent_id=dev)
+            w_b = create_work_item(conn, sid2, "W_B", cluster_id=c2, owner_agent_id=dev2)
+            # Insert artifact in session 2 authored by rev (who is the reviewer in session 1).
+            conn.execute(
+                "INSERT INTO artifacts (artifact_id, session_id, work_id, cluster_id, author_agent_id, title, revision, created_at) "
+                "VALUES ('art_foreign', ?, ?, ?, ?, 'F', 'r1', '2026-12-30T00:00:00Z')",
+                (sid2, w_b["work_id"], c2, rev),
+            )
+            conn.execute(
+                "UPDATE work_items SET status='in_review', current_artifact_id='art_foreign' WHERE work_id=?",
+                (w_a["work_id"],),
+            )
+            conn.execute(
+                "UPDATE agents SET status='working' WHERE session_id=? AND agent_id!=?",
+                (sid, rev),
+            )
+            conn.execute(
+                "UPDATE agents SET provider_id='agy-native', status='idle', runtime_handle='h-rev' WHERE session_id=? AND agent_id=?",
+                (sid, rev),
+            )
+            plan = compute_wakeup_plan(conn, sid)
+            # Because art_foreign belongs to sid2 (not sid), rev is NOT treated as art_author of w_a in sid.
+            self.assertTrue(any(w["target_agent_id"] == rev and w.get("reason") == "work_in_review" for w in plan["agy_native_wakeups"]))
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

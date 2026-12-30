@@ -519,7 +519,7 @@ function makeFakeChild(name) {
   c.stdout.setEncoding = function(enc) { this.encoding = enc; };
   c.stderr = new EventEmitter();
   c.stderr.setEncoding = function(enc) { this.encoding = enc; };
-  c.stdin = { writes: [], write(s) { this.writes.push(s); } };
+  c.stdin = { writes: [], write(s) { this.writes.push(s); }, on() {} };
   c.kill = () => { c.killed = true; };
   return c;
 }

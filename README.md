@@ -35,7 +35,11 @@ git clone https://github.com/project-parr0t/agora.git ~/.gemini/config/plugins/a
 
 설치 후 AGY에서 `/agora`를 호출하거나 보조 패인의 **Agora** 사이드카를 열면 됩니다.
 
-별도의 Settings 수동 Allowlist 입력 없이도, `agora-mcp-gate`(`scripts/mcp_approval_gate.py`)가 **`start` / `close` / `reset` 경계 및 고권한 예외(외부 디스패치, 프로바이더/권한/예산 변경, CEO 결정)에만 1회 확인(`force_ask`)**을 요청하고, 승인된 활성 세션 내부 호출(코디네이터 및 서브에이전트)은 자동으로 통과시킵니다(`agora_app_*` 내부 UI 도구와 타 대화 세션 접근은 즉시 `deny`).
+별도의 Settings 수동 Allowlist 입력 없이도(선택형 `agora-mcp-gate` 설치 시: `python -B scripts/sync_local_plugin.py --install-mcp-gate`), `scripts/mcp_approval_gate.py`가 아래 정책으로 동작합니다.
+- **자동 승인(`auto_approve`):** 사전 조회 도구(`agora_open`, `agora_list_models`, `agora_probe_providers`, `agora_reset_status`), 직접 사용자 스킬 호출(`/agora*`)이 있고 민감 권한(`shell_exec`, `board_private_read`)·정책 외 `runner_options`가 없는 `agora_session_bootstrap`/`agora_session_create`, 그리고 소유권이 검증된 활성 세션의 허용 내부 작업(`agora_post`, `agora_read_board`, `agora_dispatch_external` 등)
+- **세션 허용 확인(`ask`):** `agora_session_close`, `agora_session_clear`, `agora_hive_reset`, `agora_session_control(close/archive/clear)` (Hive 초기화는 서버 `auth_gate.py`에서 별도 사용자 승인을 다시 검증)
+- **항상 확인(`force_ask`):** 스킬 호출 없는 시작·민감 권한/정책 외 `runner_options`, `agora_annihilate_cluster`, `agora_vote_eliminate`, `agora_session_control(update)`, `agora_expert_decision_resolve`, `agora_configure_provider`, `agora_manage_permissions`, 예산 신설·증액·무제한 전환, 역할/권한 변경 및 게이트 무력화
+- **즉시 차단(`deny`):** `agora_app_*` 내부 UI 전용 도구와 다른 대화/세션 교차 접근
 
 로컬 개발 복사본 동기화는 아래 스크립트로 실행합니다.
 

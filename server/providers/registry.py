@@ -115,6 +115,7 @@ def _is_fatal_dispatch_error(res: dict[str, Any]) -> bool:
         "FIGHTER_ALREADY_SURRENDERED",
         "SESSION_CLOSED",
         "NATIVE_BOARD_TOOLS_UNSUPPORTED",
+        "TOOL_DEPTH_EXHAUSTED",
     )
     return any(m in err for m in fatal_markers)
 
@@ -697,13 +698,23 @@ def _build_agora_board_tools(
                 )
                 from ..verification_engine import set_quality_gate
 
+                if fname == "agora_expert_dispatch_plan":
+                    # Read-only deferred snapshot: consistent across queries without holding a write lock.
+                    conn.execute("BEGIN")
+                    try:
+                        gen_err = _check_generation(conn)
+                        if gen_err:
+                            return f"ERROR: {gen_err}"
+                        plan = compute_expert_dispatch_plan(conn, session_id)
+                    finally:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                    return json.dumps({"ok": True, "plan": plan}, ensure_ascii=False)
+
                 with write_transaction(conn):
                     gen_err = _check_generation(conn)
                     if gen_err:
                         return f"ERROR: {gen_err}"
-                    if fname == "agora_expert_dispatch_plan":
-                        plan = compute_expert_dispatch_plan(conn, session_id)
-                        return json.dumps({"ok": True, "plan": plan}, ensure_ascii=False)
                     if fname == "agora_expert_work_lease":
                         wid = str(fargs.get("work_id") or "").strip()
                         act = str(fargs.get("action") or "claim").strip().lower()
@@ -2153,7 +2164,10 @@ class AutonomousSessionRunner:
                             oid = str(w["owner_agent_id"] or "")
                             art_author = ""
                             if cur_art:
-                                ar = conn.execute("SELECT author_agent_id FROM artifacts WHERE artifact_id = ?", (cur_art,)).fetchone()
+                                ar = conn.execute(
+                                    "SELECT author_agent_id FROM artifacts WHERE session_id = ? AND artifact_id = ?",
+                                    (self.session_id, cur_art),
+                                ).fetchone()
                                 art_author = str(ar["author_agent_id"] or "") if ar else ""
                                 already_rev = conn.execute(
                                     "SELECT COUNT(*) AS c FROM reviews WHERE session_id = ? AND work_id = ? AND artifact_id = ?",

@@ -63,8 +63,51 @@ class TestPermissions(unittest.TestCase):
             self.assertNotIn("deploy_staging", eff2["custom"])
 
             # Safety floor rejects custom keys trying to override hive reset / DB hooks
+            for forbidden in (
+                "override_hive_reset",
+                "allow_reset_grant",
+                "grant_reset_grant",
+                "grant_reset_grant_audit",
+                "grant_hive_reset",
+                "skip_safety_floor",
+                "bypass_approval_gate",
+                "bypass_approval_gate_v2",
+                "disable_mcp_gate",
+                "disable_db_lock",
+            ):
+                with self.assertRaises(PermissionErrorAgora, msg=forbidden):
+                    manage_permissions(conn, self.sid, "agent", self.aid, "create_custom", {forbidden: True})
+
+            # Benign metadata names are NOT blocked by overly broad substring checks.
+            for benign in (
+                "hive_reset_audit",
+                "reset_grant_audit",
+                "allow_custom_metric",
+                "allow_hook_metrics",
+                "db_read_cache",
+                "skip_cache",
+                "grant_staging_deploy",
+                "hook_metrics",
+                "disable_feedback",
+            ):
+                manage_permissions(conn, self.sid, "agent", self.aid, "create_custom", {benign: True})
+
+            # Malformed custom containers & empty custom dicts are rejected before any mutation.
+            for act in ("grant", "revoke", "set", "create_custom", "delete_custom"):
+                with self.assertRaises(PermissionErrorAgora, msg=f"{act}:non-dict"):
+                    manage_permissions(conn, self.sid, "agent", self.aid, act, {"custom": "bad"})
+                with self.assertRaises(PermissionErrorAgora, msg=f"{act}:empty"):
+                    manage_permissions(conn, self.sid, "agent", self.aid, act, {"custom": {}})
+
+            # Revoke/delete_custom normalize whitespace and reject reserved/empty keys.
+            manage_permissions(conn, self.sid, "agent", self.aid, "revoke", {"  hook_metrics  ": True})
+            eff3 = resolve_effective_permissions(conn, self.aid)["effective"]
+            self.assertFalse(eff3["custom"]["hook_metrics"])
+            self.assertNotIn("  hook_metrics  ", eff3["custom"])
             with self.assertRaises(PermissionErrorAgora):
-                manage_permissions(conn, self.sid, "agent", self.aid, "create_custom", {"override_hive_reset": True})
+                manage_permissions(conn, self.sid, "agent", self.aid, "revoke", {"override_hive_reset": True})
+            with self.assertRaises(PermissionErrorAgora):
+                manage_permissions(conn, self.sid, "agent", self.aid, "delete_custom", {"   ": True})
         finally:
             conn.close()
 

@@ -213,7 +213,7 @@ def _run_action_with_service(
             "data": {"error": "PERMISSION_DENIED", "tool": tool},
         }
     call_args = dict(args or {})
-    if tool == "agora_hive_reset" and not bool(call_args.get("confirm_request_only")):
+    if tool == "agora_hive_reset" and call_args.get("confirm_request_only") is not True:
         return {
             "ok": False,
             "isError": True,
@@ -231,17 +231,74 @@ def _run_action_with_service(
         }
     if host_conv and not arg_conv:
         call_args["conversation_id"] = host_conv
-    target_sid = str(call_args.get("session_id") or "").strip()
-    if host_conv and target_sid:
+
+    raw_payload = call_args.get("payload")
+    payload = dict(raw_payload) if isinstance(raw_payload, dict) else None
+    if payload is not None:
+        payload_conv = str(payload.get("conversation_id") or "").strip()
+        if host_conv and payload_conv and host_conv != payload_conv:
+            return {
+                "ok": False,
+                "isError": True,
+                "summary": f"PERMISSION_DENIED: payload conversation_id mismatch ({payload_conv!r} != host {host_conv!r}).",
+                "data": {"error": "CONVERSATION_MISMATCH"},
+            }
+        if host_conv and tool == "agora_app_control_session" and str(call_args.get("action") or "").strip() == "create":
+            payload["conversation_id"] = host_conv
+            call_args["payload"] = payload
+
+    top_sid = str(call_args.get("session_id") or "").strip()
+    payload_sid = str(payload.get("session_id") or "").strip() if payload is not None else ""
+    if top_sid and payload_sid and top_sid != payload_sid:
+        return {
+            "ok": False,
+            "isError": True,
+            "summary": f"PERMISSION_DENIED: conflicting session_id values ({top_sid!r} != {payload_sid!r}).",
+            "data": {"error": "CONVERSATION_MISMATCH"},
+        }
+    candidate_sids = [s for s in dict.fromkeys((top_sid, payload_sid)) if s]
+    req_id = str(call_args.get("request_id") or "").strip() if tool == "agora_app_resolve_reset" else ""
+    dec_id = (
+        str(payload.get("decision_id") or "").strip()
+        if (tool == "agora_app_manage_entity" and payload is not None and str(call_args.get("action") or "").strip() == "resolve_decision")
+        else ""
+    )
+
+    if host_conv and (candidate_sids or req_id or dec_id):
         conn = svc._conn()
         try:
-            if not session_belongs_to_conversation(conn, target_sid, host_conv):
-                return {
-                    "ok": False,
-                    "isError": True,
-                    "summary": f"PERMISSION_DENIED: session_id '{target_sid}' does not belong to conversation '{host_conv}'.",
-                    "data": {"error": "CONVERSATION_MISMATCH", "session_id": target_sid},
-                }
+            for target_sid in candidate_sids:
+                if not session_belongs_to_conversation(conn, target_sid, host_conv):
+                    return {
+                        "ok": False,
+                        "isError": True,
+                        "summary": f"PERMISSION_DENIED: session_id '{target_sid}' does not belong to conversation '{host_conv}'.",
+                        "data": {"error": "CONVERSATION_MISMATCH", "session_id": target_sid},
+                    }
+            if req_id:
+                rrow = conn.execute(
+                    "SELECT conversation_id FROM hive_reset_requests WHERE request_id = ?",
+                    (req_id,),
+                ).fetchone()
+                if not rrow or str(rrow["conversation_id"] or "").strip() != host_conv:
+                    return {
+                        "ok": False,
+                        "isError": True,
+                        "summary": f"PERMISSION_DENIED: reset request '{req_id}' is not accessible in conversation '{host_conv}'.",
+                        "data": {"error": "CONVERSATION_MISMATCH", "request_id": req_id},
+                    }
+            if dec_id:
+                drow = conn.execute(
+                    "SELECT session_id FROM decisions WHERE decision_id = ?",
+                    (dec_id,),
+                ).fetchone()
+                if not drow or not session_belongs_to_conversation(conn, str(drow["session_id"] or ""), host_conv):
+                    return {
+                        "ok": False,
+                        "isError": True,
+                        "summary": f"PERMISSION_DENIED: decision '{dec_id}' is not accessible in conversation '{host_conv}'.",
+                        "data": {"error": "CONVERSATION_MISMATCH", "decision_id": dec_id},
+                    }
         finally:
             conn.close()
     res = svc.call_tool(tool, call_args)

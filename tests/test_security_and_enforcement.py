@@ -1,7 +1,4 @@
-import json
 import os
-import sqlite3
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,8 +10,14 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from server.auth_gate import get_active_grant_status, request_hive_reset, resolve_reset_request
-from server.hive_db import connect_db, get_hive_meta
+from server.auth_gate import (
+    execute_hive_reset,
+    get_active_grant_status,
+    grant_direct_scope,
+    request_hive_reset,
+    resolve_reset_request,
+)
+from server.hive_db import connect_db
 from server.mcp_server import AgoraService
 from server.permissions import manage_permissions, resolve_effective_permissions
 from server.providers.base import ProviderTurnResult
@@ -32,18 +35,7 @@ class TestSecurityAndEnforcement(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run_hook(self, payload: dict, env: dict | None = None) -> dict:
-        proc = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "hooks" / "enforce_agora.py")],
-            input=json.dumps(payload).encode("utf-8"),
-            capture_output=True,
-            env=env if env is not None else self.env,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
-        return json.loads(proc.stdout.decode("utf-8"))
-
-    # --- B1: conversation_id sync across hook, AgoraService, and auth_gate ---
+    # --- B1: conversation_id sync across AgoraService and auth_gate ---
 
     def test_b1_conversation_id_sync_and_strict_request_binding(self):
         # Global hive_meta.active_conversation_id MUST NOT leak across conversations.
@@ -88,6 +80,124 @@ class TestSecurityAndEnforcement(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 resolve_reset_request(conn, "rst_empty_conv", "one_time", granted_via="app_ui")
+        finally:
+            conn.close()
+
+    def test_b1_reset_request_mode_and_grant_integrity(self):
+        # Create a dogfight session so dogfight_* and session_conversations tables are populated.
+        boot = self.svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "sess-rst-df",
+                "title": "ResetDF",
+                "preset": "dogfight",
+                "conversation_id": "conv-rst-A",
+                "skip_model_check": True,
+                "clusters": [
+                    {
+                        "cluster_id": "rc1",
+                        "name": "Alpha",
+                        "posture_mode": "adversarial",
+                        "members": [{"agent_id": "ra1", "display_name": "A1", "role": "worker", "provider_id": "agy-native", "model_id": "gemini-helium-high"}],
+                    },
+                    {
+                        "cluster_id": "rc2",
+                        "name": "Beta",
+                        "posture_mode": "adversarial",
+                        "members": [{"agent_id": "rb1", "display_name": "B1", "role": "worker", "provider_id": "agy-native", "model_id": "gemini-helium-high"}],
+                    },
+                ],
+            },
+        )
+        self.assertFalse(boot["isError"], boot["content"][0]["text"])
+
+        conn = connect_db(self.svc.db_path)
+        try:
+            req_snap = request_hive_reset(conn, "conv-rst-A", mode="snapshot_reset", reason="snap")
+            grt_snap = resolve_reset_request(conn, req_snap["request_id"], "one_time", granted_via="app_ui")
+            req_other = request_hive_reset(conn, "conv-rst-B", mode="hard_purge", reason="other")
+            resolve_reset_request(conn, req_other["request_id"], "one_time", granted_via="app_ui")
+        finally:
+            conn.close()
+
+        # 1. Mode mismatch WITH and WITHOUT explicit request_id must fail without consuming grant or mutating data.
+        for req_arg in (req_snap["request_id"], ""):
+            res = execute_hive_reset(
+                self.svc.db_path, self.svc.backup_dir, conversation_id="conv-rst-A", request_id=req_arg, mode="hard_purge"
+            )
+            self.assertEqual(res["status"], "APPROVAL_REQUIRED")
+            conn = connect_db(self.svc.db_path)
+            try:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 1)
+                self.assertEqual(conn.execute("SELECT value FROM hive_meta WHERE key='reset_epoch'").fetchone()[0], "1")
+                g = conn.execute("SELECT consumed_at FROM hive_reset_grants WHERE grant_id = ?", (grt_snap["grant_id"],)).fetchone()
+                self.assertIsNone(g["consumed_at"])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM hive_reset_requests").fetchone()[0], 2)
+            finally:
+                conn.close()
+
+        # 2. Valid snapshot_reset succeeds, creates backup, marks request executed, and clears dogfight/conv tables via cascade.
+        ok_snap = execute_hive_reset(
+            self.svc.db_path, self.svc.backup_dir, conversation_id="conv-rst-A", request_id=req_snap["request_id"], mode="snapshot_reset"
+        )
+        self.assertEqual(ok_snap["status"], "RESET_COMPLETE")
+        self.assertTrue(Path(ok_snap["snapshot_path"]).is_file())
+        conn = connect_db(self.svc.db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT status FROM hive_reset_requests WHERE request_id = ?", (req_snap["request_id"],)).fetchone()[0],
+                "executed",
+            )
+            for tbl in ("sessions", "dogfight_state", "dogfight_fighters", "dogfight_agreements", "session_conversations"):
+                self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0], 0, tbl)
+        finally:
+            conn.close()
+
+        # 3. Session grant rejects unrelated cross-conv request_id, yet allows unbound snapshot_reset and hard_purge.
+        conn = connect_db(self.svc.db_path)
+        try:
+            grant_direct_scope(conn, "conv-rst-A", "session", granted_via="app_ui")
+        finally:
+            conn.close()
+        cross = execute_hive_reset(
+            self.svc.db_path, self.svc.backup_dir, conversation_id="conv-rst-A", request_id=req_other["request_id"], mode="hard_purge"
+        )
+        self.assertEqual(cross["status"], "APPROVAL_REQUIRED")
+        conn = connect_db(self.svc.db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT status FROM hive_reset_requests WHERE request_id = ?", (req_other["request_id"],)).fetchone()[0],
+                "approved",
+            )
+        finally:
+            conn.close()
+        ok_sess_snap = execute_hive_reset(self.svc.db_path, self.svc.backup_dir, conversation_id="conv-rst-A", mode="snapshot_reset")
+        self.assertEqual(ok_sess_snap["status"], "RESET_COMPLETE")
+        self.assertTrue(Path(ok_sess_snap["snapshot_path"]).is_file())
+        ok_sess_purge = execute_hive_reset(self.svc.db_path, self.svc.backup_dir, conversation_id="conv-rst-A", mode="hard_purge")
+        self.assertEqual(ok_sess_purge["status"], "RESET_COMPLETE")
+        self.assertEqual(ok_sess_purge["snapshot_path"], "")
+
+        # 4. Intentionally unbound direct one_time grant still works for hard_purge, and approved hard_purge request marks executed.
+        conn = connect_db(self.svc.db_path)
+        try:
+            grant_direct_scope(conn, "conv-rst-C", "one_time", granted_via="app_ui")
+        finally:
+            conn.close()
+        ok_unbound = execute_hive_reset(self.svc.db_path, self.svc.backup_dir, conversation_id="conv-rst-C", mode="hard_purge")
+        self.assertEqual(ok_unbound["status"], "RESET_COMPLETE")
+        self.assertEqual(ok_unbound["snapshot_path"], "")
+
+        ok_other = execute_hive_reset(
+            self.svc.db_path, self.svc.backup_dir, conversation_id="conv-rst-B", request_id=req_other["request_id"], mode="hard_purge"
+        )
+        self.assertEqual(ok_other["status"], "RESET_COMPLETE")
+        conn = connect_db(self.svc.db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT status FROM hive_reset_requests WHERE request_id = ?", (req_other["request_id"],)).fetchone()[0],
+                "executed",
+            )
         finally:
             conn.close()
 

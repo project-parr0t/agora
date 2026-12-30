@@ -935,11 +935,13 @@ def create_hive_backup(db_path: str | Path, backup_dir: str | Path, reset_epoch:
     ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     dest = bdir / f"hive-epoch-{reset_epoch}-{ts}-{secrets.token_hex(2)}.sqlite3"
     src = sqlite3.connect(str(src_path), timeout=10.0)
-    dst = sqlite3.connect(str(dest), timeout=10.0)
+    dst: sqlite3.Connection | None = None
     try:
+        dst = sqlite3.connect(str(dest), timeout=10.0)
         src.backup(dst)
     finally:
-        dst.close()
+        if dst is not None:
+            dst.close()
         src.close()
     return str(dest)
 

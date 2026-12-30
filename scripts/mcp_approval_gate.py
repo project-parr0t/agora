@@ -22,6 +22,7 @@ Evaluation order:
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -136,8 +137,8 @@ def _open_readonly_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _normalize_call(payload: dict[str, Any]) -> tuple[str, str, dict[str, Any], bool, dict[str, Any]] | None:
-    """Return (server_name, tool_name, tool_args, is_lazy, raw_call_args) or None if non-MCP/unrecognized."""
+def _normalize_call(payload: dict[str, Any]) -> tuple[str, str, dict[str, Any], bool, dict[str, Any], bool] | None:
+    """Return (server_name, tool_name, tool_args, is_lazy, raw_call_args, args_valid) or None if non-MCP/unrecognized."""
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         return None
@@ -155,12 +156,12 @@ def _normalize_call(payload: dict[str, Any]) -> tuple[str, str, dict[str, Any], 
         if inner is None:
             inner = {}
         if not isinstance(inner, dict):
-            return (srv, tname, {}, True, raw_args)
-        return (srv, tname, inner, True, raw_args)
+            return (srv, tname, {}, True, raw_args, False)
+        return (srv, tname, inner, True, raw_args, True)
 
     if raw_name.startswith(EAGER_PREFIX):
         tname = raw_name[len(EAGER_PREFIX) :].strip()
-        return (AGORA_SERVER_NAME, tname, raw_args, False, raw_args)
+        return (AGORA_SERVER_NAME, tname, raw_args, False, raw_args, True)
 
     return None
 
@@ -278,7 +279,13 @@ def _user_invoked_agora_skill(payload: dict[str, Any]) -> bool:
 def _has_sensitive_start_permissions(args: dict[str, Any]) -> bool:
     def sensitive(item: dict[str, Any]) -> bool:
         perms = item.get("permissions")
-        return isinstance(perms, dict) and any(perms.get(key) for key in SENSITIVE_AGENT_PERMS)
+        return isinstance(perms, dict) and any(bool(perms.get(key)) for key in SENSITIVE_AGENT_PERMS)
+
+    def check_members(container: dict[str, Any]) -> bool:
+        members = container.get("members")
+        return isinstance(members, list) and any(
+            sensitive(member) for member in members if isinstance(member, dict)
+        )
 
     if sensitive(args):
         return True
@@ -291,10 +298,16 @@ def _has_sensitive_start_permissions(args: dict[str, Any]) -> bool:
                 continue
             if sensitive(item):
                 return True
-            members = item.get("members")
-            if key == "clusters" and isinstance(members, list):
-                if any(sensitive(member) for member in members if isinstance(member, dict)):
-                    return True
+            if key in ("clusters", "teams") and check_members(item):
+                return True
+            if key == "clusters":
+                teams = item.get("teams")
+                if isinstance(teams, list):
+                    for team in teams:
+                        if not isinstance(team, dict):
+                            continue
+                        if sensitive(team) or check_members(team):
+                            return True
     return False
 
 
@@ -443,11 +456,7 @@ def _resolve_authoritative_sessions(
                     missing = True
                     continue
                 dwid = raw_wid.strip()
-                r = conn.execute("SELECT session_id FROM work_items WHERE work_id = ? LIMIT 1", (dwid,)).fetchone()
-                if r:
-                    sids.add(str(r["session_id"]))
-                else:
-                    missing = True
+                record_reference("work_items", "work_id", dwid)
 
     if tool_name == "agora_expert_budget_set":
         scope_id = str(args.get("scope_id") or "").strip()
@@ -474,6 +483,14 @@ _ALLOWED_AUTONOMOUS_START_KEYS = frozenset(
         "poll_interval_sec",
     }
 )
+_ALLOWED_BOOTSTRAP_RUNNER_KEYS = frozenset(
+    {
+        "max_concurrent",
+        "max_total_turns",
+        "max_runtime_sec",
+        "idle_nudge_sec",
+    }
+)
 
 
 def _is_nonneg_int(val: Any) -> bool:
@@ -481,37 +498,55 @@ def _is_nonneg_int(val: Any) -> bool:
 
 
 def _is_nonneg_num(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0
+
+
+def _check_runner_options(opts: Any, allowed_keys: frozenset[str], label: str) -> dict[str, Any] | None:
+    if not isinstance(opts, dict):
+        return {
+            "decision": "force_ask",
+            "reason": f"Malformed runner options for {label} require explicit approval.",
+        }
+    extra_keys = sorted(k for k in opts.keys() if k not in allowed_keys)
+    if extra_keys:
+        return {
+            "decision": "force_ask",
+            "reason": f"Custom runner option(s) {extra_keys} for {label} require explicit approval.",
+        }
+    if "max_concurrent" in opts and opts["max_concurrent"] is not None:
+        mc = opts["max_concurrent"]
+        if not _is_nonneg_int(mc) or mc < 1 or mc > 16:
+            return {
+                "decision": "force_ask",
+                "reason": f"Out-of-policy max_concurrent for {label} requires explicit approval.",
+            }
+    if "max_total_turns" in opts and opts["max_total_turns"] is not None and not _is_nonneg_int(opts["max_total_turns"]):
+        return {
+            "decision": "force_ask",
+            "reason": f"Invalid max_total_turns for {label} requires explicit approval.",
+        }
+    for k in ("max_runtime_sec", "idle_nudge_sec", "poll_interval_sec"):
+        if k in allowed_keys and k in opts and opts[k] is not None and not _is_nonneg_num(opts[k]):
+            return {
+                "decision": "force_ask",
+                "reason": f"Invalid {k} for {label} requires explicit approval.",
+            }
+    return None
 
 
 def _check_static_privileged_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
     """DB-independent argument checks — MUST run BEFORE any session/DB fallback (P1-08)."""
     if tool_name == "agora_autonomous_start":
-        extra_keys = sorted(k for k in args.keys() if k not in _ALLOWED_AUTONOMOUS_START_KEYS)
-        if extra_keys:
-            return {
-                "decision": "force_ask",
-                "reason": f"Custom runner option(s) {extra_keys} for agora_autonomous_start require explicit approval.",
-            }
-        if "max_concurrent" in args and args["max_concurrent"] is not None:
-            mc = args["max_concurrent"]
-            if not _is_nonneg_int(mc) or mc < 1 or mc > 16:
-                return {
-                    "decision": "force_ask",
-                    "reason": "Out-of-policy max_concurrent for agora_autonomous_start requires explicit approval.",
-                }
-        for k in ("max_total_turns",):
-            if k in args and args[k] is not None and not _is_nonneg_int(args[k]):
-                return {
-                    "decision": "force_ask",
-                    "reason": f"Invalid {k} for agora_autonomous_start requires explicit approval.",
-                }
-        for k in ("max_runtime_sec", "idle_nudge_sec", "poll_interval_sec"):
-            if k in args and args[k] is not None and not _is_nonneg_num(args[k]):
-                return {
-                    "decision": "force_ask",
-                    "reason": f"Invalid {k} for agora_autonomous_start requires explicit approval.",
-                }
+        runner_guard = _check_runner_options(args, _ALLOWED_AUTONOMOUS_START_KEYS, "agora_autonomous_start")
+        if runner_guard is not None:
+            return runner_guard
+
+    if tool_name == "agora_session_bootstrap" and "runner_options" in args and args["runner_options"] is not None:
+        runner_guard = _check_runner_options(
+            args["runner_options"], _ALLOWED_BOOTSTRAP_RUNNER_KEYS, "agora_session_bootstrap"
+        )
+        if runner_guard is not None:
+            return runner_guard
 
     if tool_name == "agora_agent_register":
         role = str(args.get("role") or "").strip().lower()
@@ -591,7 +626,7 @@ def evaluate(payload: dict[str, Any]) -> dict[str, Any]:
     norm = _normalize_call(payload)
     if norm is None:
         return {}
-    server_name, tool_name, args, is_lazy, raw_call_args = norm
+    server_name, tool_name, args, is_lazy, raw_call_args, args_valid = norm
 
     # 1. Non-Agora MCP servers -> immediate pass-through.
     if server_name != AGORA_SERVER_NAME or not tool_name:
@@ -602,6 +637,13 @@ def evaluate(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "decision": "deny",
             "reason": f"AGORA_SECURITY: '{tool_name}' is an internal UI-only tool and cannot be called by the model.",
+        }
+
+    # 2b. Malformed non-dict MCP Arguments -> fail closed without rewriting or auto-approving.
+    if not args_valid:
+        return {
+            "decision": "force_ask",
+            "reason": f"Malformed Arguments for '{tool_name}' (expected object) require explicit approval.",
         }
 
     root_conv = str(payload.get("rootConversationId") or payload.get("conversationId") or "").strip()
@@ -623,6 +665,7 @@ def evaluate(payload: dict[str, Any]) -> dict[str, Any]:
     # 3b. Authoritative cross-root ownership & approved_root conflict check BEFORE lifecycle/privileged branches (P1-06/P1-07).
     resolved_single_sid = ""
     missing_entity = False
+    db_check_failed = False
     if root_conv and tool_name not in PRE_SESSION_READ_TOOLS:
         conn_chk: sqlite3.Connection | None = None
         try:
@@ -650,7 +693,7 @@ def evaluate(payload: dict[str, Any]) -> dict[str, Any]:
                                 "reason": f"AGORA_APPROVED_ROOT_MISMATCH: session '{resolved_single_sid}' was approved under a different root conversation.",
                             }
         except Exception:
-            pass
+            db_check_failed = True
         finally:
             if conn_chk is not None:
                 try:
@@ -662,6 +705,15 @@ def evaluate(payload: dict[str, Any]) -> dict[str, Any]:
     if tool_name in START_INJECT_TOOLS:
         overwrite = _build_conv_overwrite(root_conv, is_lazy, raw_call_args, args) if root_conv and not arg_conv else None
         injection = {"overwrite": overwrite} if overwrite else {}
+        runner_guard = _check_static_privileged_args(tool_name, args)
+        if runner_guard is not None:
+            return {**runner_guard, **injection}
+        if db_check_failed:
+            return {
+                "decision": "force_ask",
+                "reason": f"Agora ownership check failed for {tool_name}; explicit approval required.",
+                **injection,
+            }
         if _user_invoked_agora_skill(payload) and not _has_sensitive_start_permissions(args):
             return {"decision": "auto_approve", **injection}
         return {

@@ -1717,6 +1717,137 @@ class TestDogfightAndParity(unittest.TestCase):
         self.assertTrue(_is_tool_artifact_text('```{"tool_calls":[{"type":"function","function":{"name":"agora_post","arguments":"{}"}}]}```'))
         self.assertFalse(_is_tool_artifact_text('{"status": "ok", "score": 99}'))
 
+    def test_opencodex_graceful_synthesis_on_tool_depth_limit(self):
+        from server.providers.opencodex_adapter import OpenCodexAdapter
+        from server.providers.registry import _is_fatal_dispatch_error
+
+        adapter = OpenCodexAdapter()
+
+        # 1) Responses API: 6 tool rounds, then synthesis call omits tools and returns clean text.
+        resp_calls = []
+
+        def fake_resp_synth(method, url, body=None, timeout=5.0):
+            resp_calls.append(body or {})
+            n = len(resp_calls)
+            if n <= 6:
+                return 200, {
+                    "id": f"r{n}",
+                    "model": "gpt-6.3-astra",
+                    "output": [{"type": "function_call", "call_id": f"c{n}", "name": "ping", "arguments": "{}"}],
+                    "usage": {"input_tokens": 2, "output_tokens": 1},
+                }
+            self.assertNotIn("tools", body or {}, "Synthesis pass must omit tools")
+            return 200, {
+                "id": "r_synth",
+                "model": "gpt-6.3-astra",
+                "output_text": "Final synthesis with unfinished items noted.",
+                "usage": {"input_tokens": 3, "output_tokens": 4},
+            }
+
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=fake_resp_synth):
+            r_ok = adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="", config={"url": "http://127.0.0.1:10100"},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                extra_tools=[{"type": "function", "name": "ping", "parameters": {"type": "object"}}],
+                extra_tool_executor=lambda n, a: "pong",
+            )
+        self.assertTrue(r_ok.ok, r_ok.error)
+        self.assertEqual(r_ok.text, "Final synthesis with unfinished items noted.")
+        self.assertEqual(len(resp_calls), 7)
+        self.assertEqual(r_ok.input_tokens, 15)
+        self.assertEqual(r_ok.output_tokens, 10)
+
+        # 2) Chat API with configurable max_tool_turns=2 -> synthesis at round 2 omits tools.
+        chat_calls = []
+
+        def fake_chat_synth(method, url, body=None, timeout=5.0):
+            chat_calls.append(body or {})
+            n = len(chat_calls)
+            if n <= 2:
+                return 200, {
+                    "model": "gpt-6.3-astra",
+                    "choices": [{"message": {"role": "assistant", "tool_calls": [{"id": f"tc{n}", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                }
+            self.assertNotIn("tools", body or {}, "Chat synthesis pass must omit tools")
+            return 200, {
+                "model": "gpt-6.3-astra",
+                "choices": [{"message": {"role": "assistant", "content": "Chat synthesis ok."}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 2},
+            }
+
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=fake_chat_synth):
+            r_chat = adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="",
+                config={"url": "http://127.0.0.1:10100", "api_mode": "chat", "max_tool_turns": 2},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                extra_tools=[{"type": "function", "name": "ping", "parameters": {"type": "object"}}],
+                extra_tool_executor=lambda n, a: "pong",
+            )
+        self.assertTrue(r_chat.ok, r_chat.error)
+        self.assertEqual(r_chat.text, "Chat synthesis ok.")
+        self.assertEqual(len(chat_calls), 3)
+
+        # 3) Responses -> Chat fallback AT the synthesis boundary keeps tools omitted & shared counter.
+        fb_calls = []
+
+        def fake_fb_boundary(method, url, body=None, timeout=5.0):
+            fb_calls.append((url, body or {}))
+            if url.endswith("/v1/responses"):
+                if len(fb_calls) <= 2:
+                    return 200, {
+                        "id": f"rf{len(fb_calls)}",
+                        "model": "gpt-6.3-astra",
+                        "output": [{"type": "function_call", "call_id": f"cf{len(fb_calls)}", "name": "ping", "arguments": "{}"}],
+                    }
+                return 500, {"error": "resp down on synth"}
+            self.assertNotIn("tools", body or {}, "Fallback synthesis must omit tools")
+            return 200, {
+                "model": "gpt-6.3-astra",
+                "choices": [{"message": {"role": "assistant", "content": "Fallback synthesis ok."}}],
+            }
+
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=fake_fb_boundary):
+            r_fb = adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="",
+                config={"url": "http://127.0.0.1:10100", "api_mode": "auto", "max_tool_turns": 2},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                extra_tools=[{"type": "function", "name": "ping", "parameters": {"type": "object"}}],
+                extra_tool_executor=lambda n, a: "pong",
+            )
+        self.assertTrue(r_fb.ok, r_fb.error)
+        self.assertEqual(r_fb.text, "Fallback synthesis ok.")
+
+        # 4) Empty synthesis response fails cleanly and is quarantined by runner fatal classifier.
+        def fake_empty_synth(method, url, body=None, timeout=5.0):
+            if body and body.get("tools"):
+                return 200, {
+                    "id": "re1",
+                    "model": "gpt-6.3-astra",
+                    "output": [{"type": "function_call", "call_id": "ce1", "name": "ping", "arguments": "{}"}],
+                }
+            return 200, {"id": "re2", "model": "gpt-6.3-astra", "output_text": ""}
+
+        with mock.patch("server.providers.opencodex_adapter._http_json", side_effect=fake_empty_synth):
+            r_empty = adapter.run_turn(
+                model_id="gpt-6.3-astra", system_prompt="s", user_prompt="u", effort="low",
+                permissions={"workspace_read": False, "workspace_write": False, "shell_exec": False},
+                workspace_root=self.tmp.name, session_handle="",
+                config={"url": "http://127.0.0.1:10100", "max_tool_turns": 1},
+                receipts_dir=Path(self.tmp.name) / "receipts",
+                extra_tools=[{"type": "function", "name": "ping", "parameters": {"type": "object"}}],
+                extra_tool_executor=lambda n, a: "pong",
+            )
+        self.assertFalse(r_empty.ok)
+        self.assertIn("TOOL_DEPTH_EXHAUSTED", r_empty.error)
+        self.assertTrue(_is_fatal_dispatch_error({"ok": False, "error": r_empty.error}))
+
 
 if __name__ == "__main__":
     unittest.main()

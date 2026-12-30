@@ -194,7 +194,10 @@ class PersistentBridge {
       }
     });
 
+    let exited = false;
     const onExit = (reason) => {
+      if (exited) return;
+      exited = true;
       if (this.child === child) this.child = null;
       const tail = redactSecrets(stderrTail.trim());
       const fullReason = redactSecrets(tail ? `${reason}: ${tail}` : reason);
@@ -205,6 +208,7 @@ class PersistentBridge {
         entry.reject(new Error(fullReason));
       }
     };
+    child.stdin.on('error', (err) => onExit(`sidecar_api.py bridge stdin error: ${err?.message || err}`));
     child.on('error', (err) => onExit(`Failed to spawn ${pyBin}: ${err.message}`));
     child.on('close', (code) => onExit(`sidecar_api.py bridge exited (${code})`));
   }
@@ -244,7 +248,14 @@ class PersistentBridge {
       }, BRIDGE_TIMEOUT_MS);
       this.pending.set(id, { child, resolve: resolvePromise, reject: rejectPromise, timer });
       try {
-        child.stdin.write(JSON.stringify({ id, cmd, params }) + '\n');
+        child.stdin.write(JSON.stringify({ id, cmd, params }) + '\n', 'utf8', (err) => {
+          if (!err) return;
+          const cur = this.pending.get(id);
+          if (!cur || cur.child !== child) return;
+          this.pending.delete(id);
+          clearTimeout(cur.timer);
+          rejectPromise(err);
+        });
       } catch (err) {
         this.pending.delete(id);
         clearTimeout(timer);
@@ -288,11 +299,33 @@ for (const [route, [file, contentType]] of Object.entries(STATIC)) {
   );
 }
 
+function resolveConversationId(data) {
+  const hostConv = String(app.config.conversationId || '').trim();
+  const reqConv = String(data.conversation_id || data.conversationId || '').trim();
+  if (hostConv && reqConv && hostConv !== reqConv) {
+    return { ok: false, hostConv, reqConv };
+  }
+  return { ok: true, conv: hostConv || reqConv };
+}
+
 app.api(
   '/api/agora',
   async (data) => {
     try {
-      const conv = String(data.conversationId || data.conversation_id || app.config.conversationId || '').trim();
+      const convCheck = resolveConversationId(data);
+      if (!convCheck.ok) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            isError: true,
+            code: 'CONVERSATION_MISMATCH',
+            summary: `PERMISSION_DENIED: conversation_id mismatch (${convCheck.reqConv} != host ${convCheck.hostConv}).`,
+            data: { error: 'CONVERSATION_MISMATCH' },
+          }),
+          { contentType: 'application/json', status: 403, headers: NO_CACHE_HEADERS },
+        );
+      }
+      const conv = convCheck.conv;
       const sessionId = String(data.sessionId || data.session_id || '').trim();
       const sinceEventSeq = Number.parseInt(String(data.sinceEventSeq || data.since_event_seq || '0'), 10) || 0;
       const refreshProviders = data.refreshProviders === '1' || data.refreshProviders === 'true' || data.refreshProviders === true;
@@ -340,8 +373,21 @@ app.api(
           { contentType: 'application/json', status: 400, headers: NO_CACHE_HEADERS },
         );
       }
+      const convCheck = resolveConversationId(data);
+      if (!convCheck.ok) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            isError: true,
+            code: 'CONVERSATION_MISMATCH',
+            summary: `PERMISSION_DENIED: conversation_id mismatch (${convCheck.reqConv} != host ${convCheck.hostConv}).`,
+            data: { error: 'CONVERSATION_MISMATCH' },
+          }),
+          { contentType: 'application/json', status: 403, headers: NO_CACHE_HEADERS },
+        );
+      }
       const toolArgs = data.args && typeof data.args === 'object' && !Array.isArray(data.args) ? data.args : {};
-      const conv = String(data.conversation_id || data.conversationId || app.config.conversationId || '').trim();
+      const conv = convCheck.conv;
       const dataDir = resolveDataDir();
       return await bridge.request('action', { tool, args: toolArgs, conversation_id: conv }, dataDir);
     } catch (err) {

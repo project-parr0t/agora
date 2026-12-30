@@ -121,6 +121,16 @@ class _WorkerHandle:
                     p.kill()
                 except Exception:
                     pass
+                try:
+                    p.wait(timeout=2.0)
+                except Exception:
+                    pass
+        finally:
+            try:
+                if p.stdout:
+                    p.stdout.close()
+            except OSError:
+                pass
 
     def ensure_ready(self, init_msg: dict[str, Any] | None, *, allow_recycle: bool = True) -> None:
         if self.proc is None or self.proc.poll() is not None:

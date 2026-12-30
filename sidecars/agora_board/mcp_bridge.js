@@ -25,9 +25,25 @@
     ['--font-mono', '--editor-font-family'],
   ];
 
-  let nextId = 1, connected = false, hostCaps = null, hostContext = null, ro = null;
+  let nextId = 1, connected = false, tornDown = false, hostCaps = null, hostContext = null, ro = null;
   const pending = new Map();
   const listeners = { toolResult: [], toolInput: [], hostContext: [], teardown: [] };
+
+  function teardown() {
+    if (tornDown) return;
+    tornDown = true;
+    connected = false;
+    if (ro) {
+      try { ro.disconnect(); } catch {}
+      ro = null;
+    }
+    window.removeEventListener('message', onMessage);
+    for (const [id, slot] of pending.entries()) {
+      clearTimeout(slot.timer);
+      pending.delete(id);
+      slot.reject(new Error('MCP App resource torn down'));
+    }
+  }
 
   const post = (msg) => {
     if (window.parent && window.parent !== window) window.parent.postMessage(msg, '*');
@@ -92,8 +108,11 @@
     if (d.id !== undefined && typeof d.method === 'string') {
       if (d.method === 'ping') { post({ jsonrpc: '2.0', id: d.id, result: {} }); return; }
       if (d.method === 'ui/resource-teardown') {
-        listeners.teardown.forEach((fn) => { try { fn(d.params); } catch {} });
+        if (!tornDown) {
+          listeners.teardown.forEach((fn) => { try { fn(d.params); } catch {} });
+        }
         post({ jsonrpc: '2.0', id: d.id, result: {} });
+        teardown();
         return;
       }
       post({ jsonrpc: '2.0', id: d.id, error: { code: -32601, message: `Method not found: ${d.method}` } });

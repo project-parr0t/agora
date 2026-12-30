@@ -365,8 +365,26 @@ class TestRecoveryAndIsolation(unittest.TestCase):
             self.assertTrue(r3["result"]["unchanged"])
             self.assertEqual(r3["result"]["build_id"], r2["result"]["build_id"])
         finally:
-            proc.stdin.close()
-            proc.wait(timeout=5)
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                if proc.stderr:
+                    proc.stderr.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
 
     def test_mcp_launcher_hot_recycles_on_server_file_change(self):
         # Copy server/ into a temp plugin dir so we never touch tracked repo files.
@@ -411,7 +429,13 @@ class TestRecoveryAndIsolation(unittest.TestCase):
                     self.assertNotEqual(bid1, bid2, "Launcher must recycle worker and serve new build_id after server file change")
                 finally:
                     try:
-                        proc.stdin.close()
+                        if proc.stdin:
+                            proc.stdin.close()
+                    except OSError:
+                        pass
+                    try:
+                        if proc.stdout:
+                            proc.stdout.close()
                     except OSError:
                         pass
                     try:
@@ -569,6 +593,132 @@ class TestRecoveryAndIsolation(unittest.TestCase):
         handle._roundtrip = lambda msg: {"result": {"can_recycle": True}}
         handle.ensure_ready(None, allow_recycle=True)
         self.assertEqual(stopped, [True, "spawn"])
+
+    def test_mcp_launcher_stop_closes_stdout_and_reaps_after_kill(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("mcp_launcher_stop_mod", ROOT / "server" / "mcp_launcher.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Normal exit closes both stdin and stdout.
+        handle = mod._WorkerHandle([])
+        proc_ok = unittest.mock.MagicMock()
+        proc_ok.stdin = unittest.mock.MagicMock()
+        proc_ok.stdout = unittest.mock.MagicMock()
+        handle.proc = proc_ok
+        handle._stop()
+        proc_ok.stdin.close.assert_called_once()
+        proc_ok.stdout.close.assert_called_once()
+
+        # Timeout -> terminate -> timeout -> kill -> wait -> stdout still closed.
+        proc_hang = unittest.mock.MagicMock()
+        proc_hang.stdin = unittest.mock.MagicMock()
+        proc_hang.stdout = unittest.mock.MagicMock()
+        proc_hang.wait.side_effect = [subprocess.TimeoutExpired("x", 3.0), subprocess.TimeoutExpired("x", 2.0), 0]
+        handle.proc = proc_hang
+        handle._stop()
+        proc_hang.terminate.assert_called_once()
+        proc_hang.kill.assert_called_once()
+        self.assertEqual(proc_hang.wait.call_count, 3)
+        proc_hang.stdout.close.assert_called_once()
+
+    def test_full_session_clear_resets_cluster_tokens_used(self):
+        self.svc.call_tool("agora_session_create", {"session_id": "s-clr-1", "title": "Clr1"})
+        self.svc.call_tool("agora_cluster_create", {"session_id": "s-clr-1", "cluster_id": "c-clr-1", "name": "C1", "token_budget": 100})
+        self.svc.call_tool("agora_session_create", {"session_id": "s-clr-2", "title": "Clr2"})
+        self.svc.call_tool("agora_cluster_create", {"session_id": "s-clr-2", "cluster_id": "c-clr-2", "name": "C2", "token_budget": 100})
+        conn = connect_db(self.svc.db_path)
+        try:
+            conn.execute("UPDATE clusters SET tokens_used = 150 WHERE session_id = 's-clr-1' AND cluster_id = 'c-clr-1'")
+            conn.execute("UPDATE clusters SET tokens_used = 120 WHERE session_id = 's-clr-2' AND cluster_id = 'c-clr-2'")
+        finally:
+            conn.close()
+
+        # Narrower clear (board_only) preserves cluster tokens_used.
+        self.svc.call_tool("agora_session_clear", {"session_id": "s-clr-1", "scope": "board_only"})
+        conn = connect_db(self.svc.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT tokens_used FROM clusters WHERE session_id='s-clr-1' AND cluster_id='c-clr-1'").fetchone()[0], 150)
+        finally:
+            conn.close()
+
+        # Full clear resets target session's cluster tokens_used ONLY; other session untouched.
+        self.svc.call_tool("agora_session_clear", {"session_id": "s-clr-1", "scope": "full_session"})
+        conn = connect_db(self.svc.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT tokens_used FROM clusters WHERE session_id='s-clr-1' AND cluster_id='c-clr-1'").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT tokens_used FROM clusters WHERE session_id='s-clr-2' AND cluster_id='c-clr-2'").fetchone()[0], 120)
+            from server.providers.registry import _check_token_budget
+            self.assertIsNone(_check_token_budget(conn, "s-clr-1", "c-clr-1", "opencodex", {}))
+            self.assertIsNotNone(_check_token_budget(conn, "s-clr-2", "c-clr-2", "opencodex", {}))
+        finally:
+            conn.close()
+
+    def test_agent_register_atomic_rollback_on_late_failure(self):
+        self.svc.call_tool("agora_session_create", {"session_id": "s-reg-atom", "title": "Atom", "preset": "dogfight"})
+        self.svc.call_tool("agora_cluster_create", {"session_id": "s-reg-atom", "cluster_id": "c-atom", "name": "AtomCls"})
+        self.svc.call_tool("agora_team_create", {"session_id": "s-reg-atom", "team_id": "t-atom", "cluster_id": "c-atom", "name": "AtomTm"})
+
+        # Inject failure during compile_agent_prompt -> agent row and lead updates must roll back.
+        with unittest.mock.patch("server.mcp_server.compile_agent_prompt", side_effect=RuntimeError("compile boom")):
+            res = self.svc.call_tool(
+                "agora_agent_register",
+                {
+                    "session_id": "s-reg-atom",
+                    "agent_id": "ag-fail",
+                    "display_name": "FailLead",
+                    "cluster_id": "c-atom",
+                    "team_id": "t-atom",
+                    "role": "cluster_lead",
+                    "provider_id": "agy-native",
+                    "model_id": "gemini-helium-high",
+                    "skip_model_check": True,
+                },
+            )
+        self.assertTrue(res["isError"])
+        conn = connect_db(self.svc.db_path)
+        try:
+            self.assertIsNone(conn.execute("SELECT 1 FROM agents WHERE session_id='s-reg-atom' AND agent_id='ag-fail'").fetchone())
+            self.assertEqual(conn.execute("SELECT lead_agent_id FROM clusters WHERE session_id='s-reg-atom' AND cluster_id='c-atom'").fetchone()[0], "")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM dogfight_fighters WHERE session_id='s-reg-atom' AND agent_id='ag-fail'").fetchone()[0], 0)
+        finally:
+            conn.close()
+
+    def test_agent_update_probes_outside_write_lock_and_rejects_concurrent_provider_swap(self):
+        self.svc.call_tool("agora_session_create", {"session_id": "s-upd-lock", "title": "UpdLock"})
+        self.svc.call_tool(
+            "agora_agent_register",
+            {
+                "session_id": "s-upd-lock",
+                "agent_id": "ag-u1",
+                "display_name": "U1",
+                "provider_id": "agy-native",
+                "model_id": "gemini-helium-high",
+                "skip_model_check": True,
+            },
+        )
+        writer_succeeded = []
+
+        def fake_probe(conn_arg, pid, mid, **kwargs):
+            # Must NOT hold SQLite write lock during probe: another connection writes immediately!
+            self.assertFalse(conn_arg.in_transaction)
+            other = connect_db(self.svc.db_path)
+            try:
+                other.execute("UPDATE agents SET provider_id = 'opencodex' WHERE session_id = 's-upd-lock' AND agent_id = 'ag-u1'")
+                writer_succeeded.append(True)
+            finally:
+                other.close()
+            return {}
+
+        with unittest.mock.patch.object(self.svc.registry, "assert_model_available", side_effect=fake_probe):
+            res = self.svc.call_tool(
+                "agora_agent_update",
+                {"session_id": "s-upd-lock", "agent_id": "ag-u1", "updates": {"model_id": "gemini-4-neon-high"}},
+            )
+        self.assertEqual(writer_succeeded, [True])
+        self.assertTrue(res["isError"])
+        self.assertIn("concurrently", res["content"][0]["text"])
 
 
 if __name__ == "__main__":

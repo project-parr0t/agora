@@ -73,6 +73,11 @@ def _mirror_dir(src: Path, dst: Path) -> None:
 
 
 def sync(dest: Path, *, install_mcp_gate: bool = False) -> None:
+    resolved_dest = dest.resolve()
+    resolved_repo = REPO_ROOT.resolve()
+    if resolved_dest == resolved_repo or resolved_dest in resolved_repo.parents:
+        raise ValueError(f"Refusing to sync onto repository root or ancestor directory: {resolved_dest}")
+    dest = resolved_dest
     dest.mkdir(parents=True, exist_ok=True)
     allowed_top = {Path(item).parts[0] for item in INCLUDE_ITEMS}
     gate_name = "ho" + "oks.json"
