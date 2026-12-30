@@ -76,7 +76,7 @@ class TestDogfightAndParity(unittest.TestCase):
         return res["structuredContent"]
 
     def test_schema_v4_and_bootstrap_defaults(self):
-        self.assertEqual(SCHEMA_VERSION, 5)
+        self.assertEqual(SCHEMA_VERSION, 6)
         out = self._bootstrap_dogfight("df-schema")
         sess = out["session"]
         self.assertEqual(sess["preset"], "dogfight")
@@ -533,7 +533,7 @@ class TestDogfightAndParity(unittest.TestCase):
             ro_conn.close()
 
     def test_df07_schema_v4_exact_and_idempotent_migration(self):
-        self.assertEqual(SCHEMA_VERSION, 5)
+        self.assertEqual(SCHEMA_VERSION, 6)
         with tempfile.TemporaryDirectory() as td:
             dbp = Path(td) / "mig.sqlite3"
             init_db(dbp)
@@ -549,12 +549,12 @@ class TestDogfightAndParity(unittest.TestCase):
             finally:
                 conn.close()
 
-            # Re-run init_db twice (migrate v3 -> v5, then idempotent v5 -> v5).
+            # Re-run init_db twice (migrate v3 -> v6, then idempotent v6 -> v6).
             init_db(dbp)
             init_db(dbp)
             conn = connect_db(dbp)
             try:
-                self.assertEqual(get_hive_meta(conn, "schema_version"), "5")
+                self.assertEqual(get_hive_meta(conn, "schema_version"), "6")
                 tables = {str(r["name"]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                 for tbl in ("dogfight_state", "dogfight_fighters", "dogfight_agreements", "session_conversations"):
                     self.assertIn(tbl, tables)

@@ -1,0 +1,20 @@
+{
+  "name": "agora",
+  "version": "0.1.0",
+  "description": "Standalone pure-Python multi-agent orchestration plugin for Claude Code with teams, clusters, unmediated Dogfight brawls, Expert System work DAGs, independent audit gates, and a loopback-only local Web Board viewer.",
+  "author": {
+    "name": "project-parr0t",
+    "url": "https://github.com/project-parr0t"
+  },
+  "homepage": "https://github.com/project-parr0t/agora",
+  "repository": "https://github.com/project-parr0t/agora",
+  "keywords": [
+    "agora",
+    "multi-agent",
+    "orchestration",
+    "expert-system",
+    "dogfight",
+    "audit",
+    "web-board"
+  ]
+}

@@ -27,6 +27,10 @@
   /* Status hues (Swarm toolkit palette) */
   --sw-success: #63984f;
   --sw-warning: #bca136;
+  /* Expert System Org Chart mention direction accent */
+  --org-mention: #eab308;
+  --org-mention-trail: rgba(234, 179, 8, 0.58);
+  --org-mention-glow: rgba(234, 179, 8, 0.34);
   /* Derived */
   --sw-hover: color-mix(in srgb, var(--sw-fg) 5%, transparent);
   --sw-press: color-mix(in srgb, var(--sw-fg) 9%, transparent);
@@ -73,6 +77,9 @@
   --sw-error: var(--error, #e06c6c);
   --sw-success: #7aae66;
   --sw-warning: #cab43e;
+  --org-mention: #facc15;
+  --org-mention-trail: rgba(250, 204, 21, 0.65);
+  --org-mention-glow: rgba(250, 204, 21, 0.4);
   --sw-hover: color-mix(in srgb, var(--sw-fg) 6%, transparent);
   --sw-press: color-mix(in srgb, var(--sw-fg) 11%, transparent);
   --sw-fill: color-mix(in srgb, var(--sw-fg) 8%, transparent);

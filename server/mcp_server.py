@@ -33,16 +33,20 @@ from server.expert_system import (  # noqa: E402
     VALID_BUDGET_SCOPES,
     VALID_DECISION_RESOLUTIONS,
     VALID_REVIEW_VERDICTS,
+    VALID_WORK_KINDS,
     add_work_dependency,
     assign_role,
     claim_work_lease,
     compute_expert_dispatch_plan,
     create_work_item,
     escalate_decision,
+    get_plan_approval_status,
     release_work_lease,
     resolve_decision,
+    review_plan,
     set_budget_allocation,
     submit_artifact,
+    submit_plan,
     submit_review,
 )
 from server.verification_engine import (  # noqa: E402
@@ -638,6 +642,8 @@ class AgoraService:
                     {
                         "session_id": {"type": "string", "description": "Optional session ID to focus."},
                         "refresh_providers": {"type": "boolean", "description": "Probe connected providers before rendering."},
+                        "open_web_board": {"type": "boolean", "default": False, "description": "Optionally start the loopback-only standalone Web Board (127.0.0.1) and return its URL."},
+                        "web_board_port": {"type": "integer", "default": 0, "description": "Optional loopback port for the standalone Web Board (0 = ephemeral)."},
                     }
                 ),
                 "_meta": PANE_META,
@@ -722,6 +728,8 @@ class AgoraService:
                         },
                         "runner_options": {"type": "object"},
                         "skip_model_check": {"type": "boolean", "default": False},
+                        "open_web_board": {"type": "boolean", "default": False, "description": "Optionally start the loopback-only standalone Web Board (127.0.0.1) and return its URL."},
+                        "web_board_port": {"type": "integer", "default": 0, "description": "Optional loopback port for the standalone Web Board (0 = ephemeral)."},
                     },
                     ["title"],
                 ),
@@ -1207,8 +1215,43 @@ class AgoraService:
                         "depends_on": {"type": "array", "items": {"type": "string"}},
                         "requires_ceo": {"type": "boolean", "default": False},
                         "estimated_tokens": {"type": "integer", "default": 0},
+                        "work_kind": {"type": "string", "enum": list(VALID_WORK_KINDS), "default": "task"},
+                        "requires_audit_approval": {"type": "boolean"},
+                        "plan_revision": {"type": "string", "default": ""},
                     },
                     ["session_id", "title"],
+                ),
+            },
+            {
+                "name": "agora_expert_plan_submit",
+                "description": "Submit a Management plan artifact (work_kind='plan') for independent Audit approval. Pass supersede=true to revise a previously approved plan and re-gate downstream items.",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "work_id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "author_agent_id": {"type": "string"},
+                        "revision": {"type": "string", "default": "r1"},
+                        "ref_path": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "supersede": {"type": "boolean", "default": False},
+                    },
+                    ["session_id", "work_id", "title", "author_agent_id"],
+                ),
+            },
+            {
+                "name": "agora_expert_plan_review",
+                "description": "Submit an independent Audit decision on a plan/audit work item (requires explicit artifact_id; rejects self-approval, non-audit roles, and stale revisions).",
+                "inputSchema": _schema(
+                    {
+                        "session_id": {"type": "string"},
+                        "work_id": {"type": "string"},
+                        "reviewer_agent_id": {"type": "string"},
+                        "verdict": {"type": "string", "enum": list(VALID_REVIEW_VERDICTS)},
+                        "artifact_id": {"type": "string"},
+                        "notes": {"type": "string"},
+                    },
+                    ["session_id", "work_id", "reviewer_agent_id", "verdict", "artifact_id"],
                 ),
             },
             {
@@ -1436,10 +1479,22 @@ class AgoraService:
                 refresh_providers=bool(p.get("refresh_providers", False)),
             )
             active = snap["active_session_id"] or "none"
-            return _tool_result(
-                f"Agora Sidecar: [Agora](sidecar://agora/agora_board/) (session={active}, epoch={snap['hive']['reset_epoch']}, active_models={len(snap['active_models'])}).",
-                snap,
-            )
+            msg = f"Agora Sidecar: [Agora](sidecar://agora/agora_board/) (session={active}, epoch={snap['hive']['reset_epoch']}, active_models={len(snap['active_models'])})."
+            if bool(p.get("open_web_board", False)):
+                from server.web_board import ensure_web_board_running
+
+                conv_wb = self._default_conversation_id(str(p.get("conversation_id") or ""))
+                wb_info = ensure_web_board_running(
+                    str(self.data_dir),
+                    session_id=str(snap["active_session_id"] or p.get("session_id") or ""),
+                    conversation_id=conv_wb,
+                    port=int(p.get("web_board_port") or 0),
+                    service=self,
+                )
+                snap["web_board"] = wb_info
+                if wb_info.get("url"):
+                    msg += f"\nWeb Board: {wb_info['url']}"
+            return _tool_result(msg, snap)
 
         if name == "agora_app_sync":
             snap = self.build_hive_snapshot(
@@ -1779,7 +1834,7 @@ class AgoraService:
                         entry: dict[str, Any] = {
                             "agent": dict(conn.execute("SELECT * FROM agents WHERE session_id = ? AND agent_id = ?", (sid, aid)).fetchone())
                         }
-                        if compile_prompts:
+                        if compile_prompts and not is_expert:
                             entry["compiled_prompt"] = compile_agent_prompt(
                                 conn, aid, provider_capabilities=probed_map.get(pid, {}).get("capabilities"), session_id=sid
                             )
@@ -1866,6 +1921,13 @@ class AgoraService:
                                 requires_ceo=bool(w_in.get("requires_ceo", False)),
                                 estimated_tokens=int(w_in.get("estimated_tokens") or 0),
                                 work_id=str(w_in.get("work_id") or ""),
+                                work_kind=str(w_in.get("work_kind") or "task"),
+                                requires_audit_approval=(
+                                    bool(w_in["requires_audit_approval"])
+                                    if w_in.get("requires_audit_approval") is not None
+                                    else None
+                                ),
+                                plan_revision=str(w_in.get("plan_revision") or ""),
                             )
                         )
 
@@ -1885,8 +1947,8 @@ class AgoraService:
                             )
                         )
 
-                    if is_expert and compile_prompts and created_role_assignments:
-                        # Re-compile prompts after role/player-coach assignments are persisted.
+                    if is_expert and compile_prompts:
+                        # Compile prompts once after role/player-coach assignments are persisted (B1).
                         for ca in created_agents:
                             aid_c = str(ca["agent"]["agent_id"])
                             pid_c = str(ca["agent"]["provider_id"])
@@ -2002,6 +2064,19 @@ class AgoraService:
                 }
                 if runner_out is not None:
                     out_payload["autonomous_runner"] = runner_out
+                if bool(p.get("open_web_board", False)):
+                    from server.web_board import ensure_web_board_running
+
+                    wb_info = ensure_web_board_running(
+                        str(self.data_dir),
+                        session_id=sid,
+                        conversation_id=str(sdict.get("conversation_id") or ""),
+                        port=int(p.get("web_board_port") or 0),
+                        service=self,
+                    )
+                    out_payload["web_board"] = wb_info
+                    if wb_info.get("url"):
+                        summary_lines.append(f"Web Board: {wb_info['url']}")
                 return _tool_result("\n".join(summary_lines), out_payload)
             finally:
                 conn.close()
@@ -2176,7 +2251,16 @@ class AgoraService:
                         with self._lock:
                             if self._autonomous_runners.get(sid) is runner:
                                 self._autonomous_runners.pop(sid, None)
-                append_event(conn, sid, "session_closed", {"session_id": sid, "summary": summary, "workers_alive": workers_alive})
+                wb_stopped = False
+                if "server.web_board" in sys.modules or (self.data_dir / "web_board.json").is_file():
+                    try:
+                        from server import web_board as wb_mod
+
+                        wb_res = wb_mod.stop_web_board_for_session(sid, data_dir=str(self.data_dir))
+                        wb_stopped = bool(isinstance(wb_res, dict) and wb_res.get("stopped"))
+                    except Exception:
+                        wb_stopped = False
+                append_event(conn, sid, "session_closed", {"session_id": sid, "summary": summary, "workers_alive": workers_alive, "web_board_stopped": wb_stopped})
                 close_lines = [
                     f"Session {sid} closed. {len(agy_handles)} AGY handle(s) to stop; {len(ext_ids)} external agent(s) "
                     + ("stopped" if runner_drained else f"stopping ({workers_alive} worker(s) still draining)")
@@ -2195,6 +2279,7 @@ class AgoraService:
                         "runner_drained": runner_drained,
                         "workers_alive": workers_alive,
                         "revoked_reset_grants": revoked["revoked_count"],
+                        "web_board_stopped": wb_stopped,
                     },
                 )
             finally:
@@ -3361,8 +3446,51 @@ class AgoraService:
                     depends_on=[str(x) for x in (p.get("depends_on") or [])],
                     requires_ceo=bool(p.get("requires_ceo", False)),
                     estimated_tokens=int(p.get("estimated_tokens") or 0),
+                    work_kind=str(p.get("work_kind") or "task"),
+                    requires_audit_approval=(
+                        bool(p["requires_audit_approval"])
+                        if p.get("requires_audit_approval") is not None
+                        else None
+                    ),
+                    plan_revision=str(p.get("plan_revision") or ""),
                 )
                 return _tool_result(f"Work item {res['work_id']} created ({res['status']}).", res)
+            finally:
+                conn.close()
+
+        if name == "agora_expert_plan_submit":
+            conn = self._conn()
+            try:
+                res = submit_plan(
+                    conn,
+                    str(p["session_id"]),
+                    str(p["work_id"]),
+                    str(p["title"]),
+                    author_agent_id=str(p.get("author_agent_id") or ""),
+                    revision=str(p.get("revision") or "r1"),
+                    ref_path=str(p.get("ref_path") or ""),
+                    summary=str(p.get("summary") or ""),
+                    supersede=bool(p.get("supersede", False)),
+                )
+                return _tool_result(f"Plan artifact {res['artifact_id']} ({res['revision']}) submitted for {res['work_id']}.", res)
+            finally:
+                conn.close()
+
+        if name == "agora_expert_plan_review":
+            conn = self._conn()
+            try:
+                res = review_plan(
+                    conn,
+                    str(p["session_id"]),
+                    str(p["work_id"]),
+                    str(p["reviewer_agent_id"]),
+                    str(p["verdict"]),
+                    artifact_id=str(p.get("artifact_id") or ""),
+                    notes=str(p.get("notes") or ""),
+                )
+                status_info = get_plan_approval_status(conn, str(p["session_id"]), str(p["work_id"]))
+                res["plan_approval"] = status_info
+                return _tool_result(f"Plan review {res['review_id']} ({res['verdict']}) recorded for {res['work_id']}.", res)
             finally:
                 conn.close()
 
@@ -3694,28 +3822,35 @@ class McpStdioServer:
             self._error(req_id, -32601, f"Method not found: {method}")
 
     def run_forever(self) -> int:
-        while True:
-            line = sys.stdin.buffer.readline()
-            if not line:
-                break
-            text = line.decode("utf-8", errors="replace").strip()
-            if not text:
-                continue
-            try:
-                msg = json.loads(text)
-            except ValueError:
-                sys.stderr.write("agora-mcp: ignored malformed JSON line\n")
-                sys.stderr.flush()
-                continue
-            if not isinstance(msg, dict):
-                continue
-            try:
-                self.handle_message(msg)
-            except Exception:
-                traceback.print_exc(file=sys.stderr)
-                sys.stderr.flush()
-                if "id" in msg:
-                    self._error(msg.get("id"), -32603, "Internal server error")
+        try:
+            while True:
+                line = sys.stdin.buffer.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    msg = json.loads(text)
+                except ValueError:
+                    sys.stderr.write("agora-mcp: ignored malformed JSON line\n")
+                    sys.stderr.flush()
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                try:
+                    self.handle_message(msg)
+                except Exception:
+                    traceback.print_exc(file=sys.stderr)
+                    sys.stderr.flush()
+                    if "id" in msg:
+                        self._error(msg.get("id"), -32603, "Internal server error")
+        finally:
+            if "server.web_board" in sys.modules:
+                try:
+                    sys.modules["server.web_board"].stop_all_web_boards()
+                except Exception:
+                    pass
         return 0
 
 

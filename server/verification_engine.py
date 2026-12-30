@@ -739,21 +739,47 @@ def set_quality_gate(
             )
         effective_producer = stored_producer or supplied_producer
         if st == "passed":
-            if effective_producer and supplied_verifier and effective_producer == supplied_verifier:
+            if not supplied_verifier:
+                raise PermissionError(
+                    f"PERMISSION_DENIED: verifier_agent_id is required to mark quality gate '{gname}' passed."
+                )
+            if effective_producer and effective_producer == supplied_verifier:
                 raise PermissionError(
                     f"PERMISSION_DENIED: self-approval forbidden for quality gate '{gname}' ({supplied_verifier})."
                 )
-            if supplied_verifier:
-                vrow = conn.execute(
-                    "SELECT role FROM agents WHERE session_id = ? AND agent_id = ?",
+            vrow = conn.execute(
+                "SELECT role, status FROM agents WHERE session_id = ? AND agent_id = ?",
+                (session_id, supplied_verifier),
+            ).fetchone()
+            if not vrow:
+                raise PermissionError(
+                    f"PERMISSION_DENIED: verifier '{supplied_verifier}' is not registered in session '{session_id}'."
+                )
+            vstatus = str(vrow["status"] or "").strip().lower()
+            if vstatus in ("eliminated", "retired", "killed"):
+                raise PermissionError(
+                    f"PERMISSION_DENIED: inactive verifier '{supplied_verifier}' ({vstatus}) cannot mark quality gate '{gname}' passed."
+                )
+            vrole = str(vrow["role"] or "").strip().lower()
+            is_pc = False
+            try:
+                ra_row = conn.execute(
+                    "SELECT role, is_player_coach FROM role_assignments WHERE session_id = ? AND agent_id = ?",
                     (session_id, supplied_verifier),
                 ).fetchone()
-                if vrow:
-                    vrole = str(vrow["role"] or "").strip().lower()
-                    if vrole in ("worker", "implementer", "specialist"):
-                        raise PermissionError(
-                            f"PERMISSION_DENIED: coding role '{vrole}' ('{supplied_verifier}') cannot mark quality gate '{gname}' passed."
-                        )
+                if ra_row:
+                    if ra_row["role"]:
+                        vrole = str(ra_row["role"]).strip().lower()
+                    is_pc = bool(int(ra_row["is_player_coach"] or 0))
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower():
+                    raise
+            allowed_gate_roles = frozenset({"reviewer", "verifier", "arbiter", "auditor", "audit_lead", "audit_reviewer"})
+            if is_pc or vrole not in allowed_gate_roles:
+                raise PermissionError(
+                    f"PERMISSION_DENIED: role '{vrole or 'unknown'}'{' (player-coach)' if is_pc else ''} "
+                    f"('{supplied_verifier}') is not authorized to mark quality gate '{gname}' passed."
+                )
         gid = str(existing["gate_id"]) if existing else new_id("gate")
         conn.execute(
             """

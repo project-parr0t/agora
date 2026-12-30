@@ -1615,6 +1615,623 @@
   };
   const _dfFactionColorMap=_dfCM,_dfExtractEvent=_dfEx,_dfCancelAnim=_dfCancel,_dfDrawEffects=_dfDrawFx,_dfEnqueueEvent=_dfEnqueue;
 
+  /* ================= Expert System Org Mention Choreography ================= */
+  const ORG_MAX_ARCS = 4;
+  const ORG_MAX_QUEUE = 6;
+  const ORG = {
+    sessionId: null,
+    seenSeq: -1,
+    activeEvent: null,
+    queue: [],
+    generation: 0,
+    timerId: 0,
+    structSig: '',
+    layoutSig: '',
+    contentHtml: '',
+    renderedLiveKey: '',
+    renderedHistKey: '',
+    hoverNodeKey: '',
+  };
+  const _orgStill = () => typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const _orgCancelAnim = () => {
+    ORG.generation++;
+    if (ORG.timerId) { clearTimeout(ORG.timerId); ORG.timerId = 0; }
+    ORG.queue.length = 0;
+  };
+  const _orgGet = (mapOrObj, key) => {
+    if (!mapOrObj || !key) return undefined;
+    if (typeof mapOrObj.get === 'function') return mapOrObj.get(key);
+    return Object.prototype.hasOwnProperty.call(mapOrObj, key) ? mapOrObj[key] : undefined;
+  };
+
+  function _orgExtractMentionEvent(post, agentById, teams) {
+    if (!post || String(post.post_type || 'message').toLowerCase() === 'system' || post.author_kind === 'system') return null;
+    const mentions = Array.isArray(post.mentions) ? post.mentions : [];
+    if (!mentions.length) return null;
+
+    const channel = String(post.channel || '#public');
+    const isInternal = channel.startsWith('#cluster:') || channel.startsWith('#team:');
+    const teamList = Array.isArray(teams) ? teams : (teams && typeof teams.values === 'function' ? [...teams.values()] : []);
+    const teamById = new Map(teamList.map((t) => [t.team_id, t]));
+
+    let srcKind = 'agent';
+    let srcAgent = '';
+    let srcCluster = '';
+    let srcTeam = '';
+    if (post.author_kind === 'user') {
+      srcKind = 'ceo';
+    } else if (post.author_agent_id) {
+      srcAgent = String(post.author_agent_id);
+      const sa = _orgGet(agentById, srcAgent);
+      if (sa && isCoordAgent(sa)) srcKind = 'coordinator';
+      else if (srcAgent === 'coordinator') srcKind = 'coordinator';
+      srcCluster = String(sa?.cluster_id || '');
+      srcTeam = String(sa?.team_id || '');
+    } else {
+      return null;
+    }
+
+    let isBroadcast = false;
+    const targets = [];
+    const seenTargetKeys = new Set();
+    for (const m of mentions) {
+      if (!m) continue;
+      const mKind = String(m.mention_kind || '').toLowerCase();
+      const raw = String(m.raw_token || '');
+      if (mKind === 'all' || raw.toLowerCase() === '@all') isBroadcast = true;
+      let tAgent = String(m.target_agent_id || '');
+      let tCluster = '';
+      let tTeam = '';
+      let kind = 'agent';
+      if (tAgent) {
+        const ta = _orgGet(agentById, tAgent);
+        tCluster = String(ta?.cluster_id || '');
+        tTeam = String(ta?.team_id || '');
+        if ((ta && isCoordAgent(ta)) || tAgent === 'coordinator') kind = 'coordinator';
+      } else if (raw.startsWith('@cluster:') || mKind === 'cluster') {
+        tCluster = String(m.target_cluster_id || raw.slice(9)).trim();
+        kind = 'cluster';
+      } else if (raw.startsWith('@team:') || mKind === 'team') {
+        tTeam = String(m.target_team_id || raw.slice(6)).trim();
+        tCluster = String(teamById.get(tTeam)?.cluster_id || '');
+        kind = 'team';
+      } else {
+        continue;
+      }
+      if (!tAgent && !tCluster && !tTeam) continue;
+      if (srcKind === 'agent' && tAgent && tAgent === srcAgent) continue;
+      if (srcKind === 'coordinator' && kind === 'coordinator') continue;
+      const tk = `${kind}|${tAgent}|${tCluster}|${tTeam}`;
+      if (seenTargetKeys.has(tk)) continue;
+      seenTargetKeys.add(tk);
+      targets.push({ agentId: tAgent, clusterId: tCluster, teamId: tTeam, kind, rawToken: raw, isBroadcast: mKind === 'all' || raw.toLowerCase() === '@all' });
+    }
+    if (!targets.length) return null;
+
+    return {
+      seq: Number(post.seq) || 0,
+      channel,
+      isInternal,
+      postType: String(post.post_type || 'message').toLowerCase(),
+      srcKind,
+      srcAgent,
+      srcCluster,
+      srcTeam,
+      targets,
+      isBroadcast,
+      excerpt: String(post.body || '').replace(/\s+/g, ' ').trim().slice(0, 140),
+      createdAt: String(post.created_at || ''),
+    };
+  }
+
+  function _orgNodeRefForActor(kind, agentId, clusterId, teamId, level, focusClusterId, focusTeamId) {
+    if (level === 'L0') {
+      if (kind === 'ceo') return { key: 'ceo', attr: 'ceo', id: '1', label: 'CEO' };
+      if (kind === 'coordinator') return { key: 'coord', attr: 'root', id: 'coord', label: 'Coordinator' };
+      if (clusterId) return { key: `dept:${clusterId}`, attr: 'dept', id: clusterId, label: clusterId };
+      if (agentId) return { key: `member:${agentId}`, attr: 'member', id: agentId, label: agentId };
+      return null;
+    }
+    if (level === 'L1') {
+      if (focusClusterId && clusterId === focusClusterId) {
+        if (teamId) return { key: `team:${teamId}`, attr: 'team', id: teamId, label: teamId };
+        return { key: 'root', attr: 'root', id: 'root', label: focusClusterId };
+      }
+      if (kind === 'ceo' || kind === 'coordinator') return { key: 'root', attr: 'root', id: 'root', label: kind === 'ceo' ? 'CEO' : 'Coordinator' };
+      return null;
+    }
+    if (level === 'L2') {
+      if (agentId && (!focusClusterId || !clusterId || clusterId === focusClusterId) && (!focusTeamId || !teamId || teamId === focusTeamId || focusTeamId === '_default' || focusTeamId === '_unassigned')) {
+        return { key: `member:${agentId}`, attr: 'member', id: agentId, label: agentId };
+      }
+      return null;
+    }
+    return null;
+  }
+
+  function _orgResolveRoutes(ev, level = 'L0', focusClusterId = null, focusTeamId = null, maxArcs = ORG_MAX_ARCS) {
+    if (!ev) return [];
+    const src = _orgNodeRefForActor(ev.srcKind, ev.srcAgent, ev.srcCluster, ev.srcTeam, level, focusClusterId, focusTeamId);
+    if (!src) return [];
+
+    // Board isolation: internal #cluster:* / #team:* rooms NEVER draw cross-department arcs on L0.
+    if (ev.isInternal && level === 'L0') {
+      return [{ kind: 'intra', from: src, to: src, isBroadcast: false, targetAgentIds: [], isInternal: true }];
+    }
+
+    // Prioritize direct mentions ahead of @all fan-out targets.
+    const ordered = ev.targets.slice().sort((a, b) => (a.isBroadcast ? 1 : 0) - (b.isBroadcast ? 1 : 0));
+    const arcsByPair = new Map();
+    let hasIntra = false;
+    for (const t of ordered) {
+      const dst = _orgNodeRefForActor(t.kind, t.agentId, t.clusterId, t.teamId, level, focusClusterId, focusTeamId);
+      if (!dst) continue;
+      if (dst.key === src.key) {
+        hasIntra = true;
+        continue;
+      }
+      const pk = `${src.key}->${dst.key}`;
+      const existing = arcsByPair.get(pk);
+      if (existing) {
+        if (t.agentId && !existing.targetAgentIds.includes(t.agentId)) existing.targetAgentIds.push(t.agentId);
+        if (!t.isBroadcast) existing.isBroadcast = false;
+      } else {
+        arcsByPair.set(pk, {
+          kind: 'arc',
+          from: src,
+          to: dst,
+          isBroadcast: Boolean(t.isBroadcast),
+          targetAgentIds: t.agentId ? [t.agentId] : [],
+          isInternal: Boolean(ev.isInternal),
+        });
+      }
+    }
+    const routes = [...arcsByPair.values()].slice(0, Math.max(1, maxArcs));
+    if (!routes.length && hasIntra) {
+      routes.push({ kind: 'intra', from: src, to: src, isBroadcast: false, targetAgentIds: [], isInternal: Boolean(ev.isInternal) });
+    }
+    return routes;
+  }
+
+  function _orgComputeArcPath(fromBox, toBox, opts = {}) {
+    if (!fromBox || !toBox) return null;
+    const stageW = Number(opts.stageW) || 600;
+    const compact = Boolean(opts.compact);
+    const idx = Number(opts.edgeIndex) || 0;
+    const bowExtra = Math.min(24, idx * 7);
+
+    let sx, sy, ex, ey, cx, cy;
+    if (compact) {
+      // Mobile/narrow stacked layout: route cleanly along the right outer gutter.
+      sx = fromBox.right;
+      sy = fromBox.cy;
+      ex = toBox.right;
+      ey = toBox.cy;
+      const gutterX = Math.max(sx, ex, stageW - 22) + 14 + bowExtra * 0.6;
+      cx = Math.min(stageW + 18, gutterX);
+      cy = (sy + ey) / 2;
+    } else {
+      const dx = toBox.cx - fromBox.cx;
+      const dy = toBox.cy - fromBox.cy;
+      const sameCol = Math.abs(dx) < Math.min(fromBox.right - fromBox.left, toBox.right - toBox.left) * 0.45;
+      const midX = stageW / 2;
+      if (sameCol && Math.abs(dy) > 40) {
+        // Same-column vertical hop: curve gently outside the outer margin so intermediate cards stay legible.
+        const useLeft = fromBox.cx < midX;
+        sx = useLeft ? fromBox.left : fromBox.right;
+        sy = fromBox.cy;
+        ex = useLeft ? toBox.left : toBox.right;
+        ey = toBox.cy;
+        const pad = 22 + Math.min(34, Math.abs(dy) * 0.14) + bowExtra;
+        cx = useLeft ? Math.max(-14, Math.min(sx, ex) - pad) : Math.min(stageW + 14, Math.max(sx, ex) + pad);
+        cy = (sy + ey) / 2;
+      } else if (Math.abs(dx) >= 40) {
+        // Cross-column hop: inner edge to inner edge with gentle vertical bow off the spine.
+        const leftToRight = dx > 0;
+        sx = leftToRight ? fromBox.right : fromBox.left;
+        sy = fromBox.cy + (dy > 16 ? 8 : dy < -16 ? -8 : -5);
+        ex = leftToRight ? toBox.left : toBox.right;
+        ey = toBox.cy + (dy > 16 ? -8 : dy < -16 ? 8 : 5);
+        const bowDir = opts.bowSign != null ? Number(opts.bowSign) : (leftToRight ? -1 : 1);
+        const bowAmt = Math.max(18, Math.min(44, Math.hypot(ex - sx, ey - sy) * 0.18)) + bowExtra;
+        cx = (sx + ex) / 2;
+        cy = (sy + ey) / 2 + bowDir * bowAmt;
+      } else {
+        // CEO/Coordinator vertical handoff.
+        const goingDown = dy >= 0;
+        sx = fromBox.cx;
+        sy = goingDown ? fromBox.bottom : fromBox.top;
+        ex = toBox.cx;
+        ey = goingDown ? toBox.top : toBox.bottom;
+        const sideSign = opts.bowSign != null ? Number(opts.bowSign) : 1;
+        cx = (sx + ex) / 2 + sideSign * (24 + bowExtra);
+        cy = (sy + ey) / 2;
+      }
+    }
+
+    const num = (v) => (Number.isFinite(v) ? v : 0).toFixed(1);
+    const tx = ex - cx;
+    const ty = ey - cy;
+    const tl = Math.hypot(tx, ty) || 1;
+    const ux = tx / tl;
+    const uy = ty / tl;
+    const bx = ex - ux * 8.5;
+    const by = ey - uy * 8.5;
+    const headD = `M${num(ex)} ${num(ey)} L${num(bx - uy * 4)} ${num(by + ux * 4)} L${num(bx + uy * 4)} ${num(by - ux * 4)} Z`;
+    const mx = 0.25 * sx + 0.5 * cx + 0.25 * ex;
+    const my = 0.25 * sy + 0.5 * cy + 0.25 * ey;
+    return {
+      d: `M${num(sx)} ${num(sy)} Q${num(cx)} ${num(cy)} ${num(ex)} ${num(ey)}`,
+      headD,
+      start: { x: sx, y: sy },
+      ctrl: { x: cx, y: cy },
+      end: { x: ex, y: ey },
+      mid: { x: mx, y: my },
+    };
+  }
+
+  function _orgAggregateHistory(posts, upToSeq, agentById, teams, level, focusClusterId, focusTeamId) {
+    const counts = new Map();
+    for (const p of posts || []) {
+      const pSeq = Number(p.seq) || 0;
+      if (pSeq > upToSeq) continue;
+      const ev = _orgExtractMentionEvent(p, agentById, teams);
+      if (!ev || (ev.isInternal && level === 'L0')) continue;
+      for (const rt of _orgResolveRoutes(ev, level, focusClusterId, focusTeamId, 8)) {
+        if (rt.kind !== 'arc') continue;
+        const pk = `${rt.from.key}->${rt.to.key}`;
+        const cur = counts.get(pk) || { from: rt.from, to: rt.to, count: 0, lastSeq: 0 };
+        cur.count += 1;
+        if (pSeq > cur.lastSeq) cur.lastSeq = pSeq;
+        counts.set(pk, cur);
+      }
+    }
+    return [...counts.values()].sort((a, b) => b.count - a.count || b.lastSeq - a.lastSeq).slice(0, 14);
+  }
+
+  function _orgFindNodeEl(stage, ref) {
+    if (!stage || !ref) return null;
+    if (ref.attr === 'ceo') return stage.querySelector('[data-org-ceo="1"]');
+    if (ref.attr === 'root') return stage.querySelector('[data-org-role="root"]');
+    if (ref.attr === 'dept') {
+      for (const el of stage.querySelectorAll('[data-org-dept]')) {
+        if (el.dataset.orgDept === ref.id) return el;
+      }
+      return null;
+    }
+    if (ref.attr === 'team') {
+      for (const el of stage.querySelectorAll('[data-org-team]')) {
+        if (el.dataset.orgTeam === ref.id) return el;
+      }
+      return null;
+    }
+    if (ref.attr === 'member') {
+      for (const el of stage.querySelectorAll('[data-org-member]')) {
+        if (el.dataset.orgMember === ref.id) return el;
+      }
+      return null;
+    }
+    return null;
+  }
+
+  function _orgMeasureBox(el, sr) {
+    if (!el || !sr) return null;
+    const r = el.getBoundingClientRect();
+    return {
+      left: r.left - sr.left,
+      right: r.right - sr.left,
+      top: r.top - sr.top,
+      bottom: r.bottom - sr.top,
+      cx: r.left - sr.left + r.width / 2,
+      cy: r.top - sr.top + r.height / 2,
+    };
+  }
+
+  function _orgDisplayActor(ref, snap, agentById) {
+    if (!ref) return '';
+    if (ref.key === 'ceo') return 'CEO';
+    if (ref.key === 'coord') return findCoordinator(snap).display_name || 'Coordinator';
+    if (ref.attr === 'dept') return (snap.clusters || []).find((c) => c.cluster_id === ref.id)?.name || ref.id;
+    if (ref.attr === 'team') return (snap.teams || []).find((t) => t.team_id === ref.id)?.name || ref.id;
+    if (ref.attr === 'member') return `@${agentById.get(ref.id)?.display_name || ref.id}`;
+    return ref.label || ref.id;
+  }
+
+  function _orgRenderMentionBar(bar, ev, routes, snap, agentById, isReplay) {
+    if (!bar) return;
+    if (!ev) {
+      bar.hidden = true;
+      bar.innerHTML = '';
+      return;
+    }
+    const srcRef = routes[0]?.from || _orgNodeRefForActor(ev.srcKind, ev.srcAgent, ev.srcCluster, ev.srcTeam, HV.level, HV.focusClusterId, HV.focusTeamId);
+    const srcLbl = _orgDisplayActor(srcRef, snap, agentById) || (ev.srcAgent ? `@${ev.srcAgent}` : 'Sender');
+    const arcTargets = routes.filter((r) => r.kind === 'arc').map((r) => _orgDisplayActor(r.to, snap, agentById)).filter(Boolean);
+    const dstLbl = arcTargets.length === 1
+      ? arcTargets[0]
+      : arcTargets.length > 1
+        ? `${arcTargets[0]} +${arcTargets.length - 1}`
+        : (ev.isInternal ? `${ev.channel}` : 'team');
+    const routeTxt = ev.isInternal && !arcTargets.length ? `${srcLbl} · internal` : `${srcLbl} → ${dstLbl}`;
+    const tagTxt = isReplay ? 'REPLAY' : (ev.isInternal ? 'INTERNAL' : (ev.isBroadcast ? '@ALL' : ''));
+    bar.hidden = false;
+    bar.classList.toggle('internal', Boolean(ev.isInternal && !arcTargets.length));
+    bar.innerHTML =
+      `<span class="org-mb-dot" aria-hidden="true"></span>` +
+      `<span class="org-mb-route">${esc(routeTxt)}</span>` +
+      (tagTxt ? `<span class="org-mb-tag">${esc(tagTxt)}</span>` : '') +
+      (ev.excerpt ? `<span class="org-mb-ex">${esc(ev.excerpt)}</span>` : `<span class="org-mb-ex"></span>`) +
+      (ev.seq ? `<button type="button" class="org-mb-jump" data-jump-seq="${ev.seq}" title="Open #${ev.seq} in Board">#${ev.seq} ↗</button>` : '');
+  }
+
+  function _orgApplyHoverHighlight(orgHost) {
+    if (!orgHost) return;
+    const key = ORG.hoverNodeKey || '';
+    orgHost.classList.toggle('has-hover', Boolean(key));
+    orgHost.querySelectorAll('.org-edge-item').forEach((g) => {
+      const match = Boolean(key && (g.dataset.from === key || g.dataset.to === key));
+      g.classList.toggle('is-hl', match);
+    });
+  }
+
+  function _orgDrawFx(orgHost, opts = {}) {
+    if (!orgHost || orgHost.hidden || !HV.args?.snap) return;
+    const stage = orgHost.querySelector('.org-stage');
+    const svg = orgHost.querySelector('.org-fx');
+    if (!stage || !svg) return;
+    const sr = stage.getBoundingClientRect();
+    if (sr.width < 10) return;
+
+    const { snap, replayIdx, posts } = HV.args;
+    const compact = orgHost.classList.contains('is-compact');
+    const agentById = new Map((snap.agents || []).map((a) => [a.agent_id, a]));
+    const teams = snap.teams || [];
+    const rs = computeReplayState(snap, replayIdx, posts);
+    const upToSeq = replayIdx != null ? (rs.currentPost ? Number(rs.currentPost.seq) || 0 : -1) : Infinity;
+    const still = _orgStill();
+    svg.setAttribute('viewBox', `0 0 ${sr.width.toFixed(0)} ${sr.height.toFixed(0)}`);
+
+    // Ensure separated layer groups exist so poll redraws never restart in-flight live comet animations.
+    let gDeps = svg.querySelector('.org-fx-deps');
+    let gRels = svg.querySelector('.org-fx-rels');
+    let gHist = svg.querySelector('.org-fx-history');
+    let gLive = svg.querySelector('.org-fx-live');
+    if (!gDeps || !gRels || !gHist || !gLive) {
+      svg.innerHTML =
+        `<g class="org-fx-layer org-fx-deps"></g>` +
+        `<g class="org-fx-layer org-fx-rels"></g>` +
+        `<g class="org-fx-layer org-fx-history"></g>` +
+        `<g class="org-fx-layer org-fx-live"></g>`;
+      gDeps = svg.querySelector('.org-fx-deps');
+      gRels = svg.querySelector('.org-fx-rels');
+      gHist = svg.querySelector('.org-fx-history');
+      gLive = svg.querySelector('.org-fx-live');
+      ORG.renderedHistKey = '';
+      ORG.renderedLiveKey = '';
+    }
+
+    // 1. Toggleable persistent layers (Deps / Relations / Mentions history)
+    const histKey = [
+      HV.showDeps ? 1 : 0,
+      HV.showRelations ? 1 : 0,
+      HV.showMentions ? 1 : 0,
+      HV.level,
+      HV.focusClusterId || '',
+      HV.focusTeamId || '',
+      upToSeq,
+      (posts || []).length,
+      ORG.layoutSig,
+    ].join('|');
+    if (histKey !== ORG.renderedHistKey || opts.forceStatic) {
+      ORG.renderedHistKey = histKey;
+      // Deps arcs on L0
+      let depsHtml = '';
+      if (HV.showDeps && HV.level === 'L0') {
+        const workById = new Map((snap.work_items || []).map((w) => [w.work_id, w]));
+        const seen = new Set();
+        let di = 0;
+        for (const d of snap.work_dependencies || []) {
+          const w1 = workById.get(d.depends_on_work_id);
+          const w2 = workById.get(d.work_id);
+          if (!w1?.cluster_id || !w2?.cluster_id || w1.cluster_id === w2.cluster_id) continue;
+          const pk = `${w1.cluster_id}->${w2.cluster_id}`;
+          if (seen.has(pk)) continue;
+          seen.add(pk);
+          const b1 = _orgMeasureBox(_orgFindNodeEl(stage, { attr: 'dept', id: w1.cluster_id }), sr);
+          const b2 = _orgMeasureBox(_orgFindNodeEl(stage, { attr: 'dept', id: w2.cluster_id }), sr);
+          const geo = _orgComputeArcPath(b1, b2, { stageW: sr.width, compact, edgeIndex: di++, bowSign: 1 });
+          if (!geo) continue;
+          depsHtml += `<g class="org-edge-item" data-from="dept:${esc(w1.cluster_id)}" data-to="dept:${esc(w2.cluster_id)}">` +
+            `<path class="org-dep-edge" d="${geo.d}"/><path class="org-dep-head" d="${geo.headD}"/></g>`;
+        }
+      }
+      gDeps.innerHTML = depsHtml;
+
+      // Relations arcs on L0
+      let relsHtml = '';
+      if (HV.showRelations && HV.level === 'L0') {
+        const seen = new Set();
+        let ri = 0;
+        for (const r of snap.relations || []) {
+          if (!r.source_cluster_id || !r.target_cluster_id || r.source_cluster_id === r.target_cluster_id) continue;
+          const pk = [r.source_cluster_id, r.target_cluster_id].sort().join('|');
+          if (seen.has(pk)) continue;
+          seen.add(pk);
+          const b1 = _orgMeasureBox(_orgFindNodeEl(stage, { attr: 'dept', id: r.source_cluster_id }), sr);
+          const b2 = _orgMeasureBox(_orgFindNodeEl(stage, { attr: 'dept', id: r.target_cluster_id }), sr);
+          const geo = _orgComputeArcPath(b1, b2, { stageW: sr.width, compact, edgeIndex: ri++, bowSign: -1 });
+          if (!geo) continue;
+          relsHtml += `<g class="org-edge-item" data-from="dept:${esc(r.source_cluster_id)}" data-to="dept:${esc(r.target_cluster_id)}">` +
+            `<path class="org-rel-edge ${esc(r.relation)}" d="${geo.d}"/></g>`;
+        }
+      }
+      gRels.innerHTML = relsHtml;
+
+      // Weighted historical mention arcs (strictly <= upToSeq for replay fidelity)
+      let histHtml = '';
+      if (HV.showMentions) {
+        const aggs = _orgAggregateHistory(posts, upToSeq, agentById, teams, HV.level, HV.focusClusterId, HV.focusTeamId);
+        const maxCnt = aggs.reduce((m, x) => Math.max(m, x.count), 1);
+        aggs.forEach((h, hi) => {
+          const b1 = _orgMeasureBox(_orgFindNodeEl(stage, h.from), sr);
+          const b2 = _orgMeasureBox(_orgFindNodeEl(stage, h.to), sr);
+          const revExists = aggs.some((o) => o.from.key === h.to.key && o.to.key === h.from.key);
+          const geo = _orgComputeArcPath(b1, b2, { stageW: sr.width, compact, edgeIndex: hi, bowSign: revExists ? (h.from.key < h.to.key ? -1 : 1) : undefined });
+          if (!geo) return;
+          const sw = 1.2 + (1.6 * h.count) / maxCnt;
+          const cntPill = h.count > 1
+            ? `<circle class="org-hist-cnt-bg" cx="${geo.mid.x.toFixed(1)}" cy="${geo.mid.y.toFixed(1)}" r="7.5"/>` +
+              `<text class="org-hist-cnt-tx" x="${geo.mid.x.toFixed(1)}" y="${geo.mid.y.toFixed(1)}">${h.count}</text>`
+            : '';
+          histHtml += `<g class="org-edge-item" data-from="${esc(h.from.key)}" data-to="${esc(h.to.key)}">` +
+            `<path class="org-hist-arc" d="${geo.d}" stroke-width="${sw.toFixed(2)}"/>` +
+            `<path class="org-hist-head" d="${geo.headD}"/>${cntPill}</g>`;
+        });
+      }
+      gHist.innerHTML = histHtml;
+      _orgApplyHoverHighlight(orgHost);
+    }
+
+    // 2. Live / Replay Directed Yellow Mention Comet
+    const ev = ORG.activeEvent;
+    const isReplay = replayIdx != null;
+    const liveKey = `${ev ? ev.seq : 'none'}|${isReplay ? 'R' : 'L'}|${ORG.layoutSig}|${still ? 1 : 0}`;
+    if (liveKey === ORG.renderedLiveKey && !opts.forceLive) return;
+    ORG.renderedLiveKey = liveKey;
+
+    stage.querySelectorAll('.org-flash-out, .org-flash-in').forEach((n) => n.classList.remove('org-flash-out', 'org-flash-in'));
+    const routes = ev ? _orgResolveRoutes(ev, HV.level, HV.focusClusterId, HV.focusTeamId, ORG_MAX_ARCS) : [];
+    _orgRenderMentionBar(orgHost.querySelector('.org-mention-bar'), ev, routes, snap, agentById, isReplay);
+
+    if (!ev || !routes.length) {
+      gLive.innerHTML = '';
+      return;
+    }
+
+    let liveHtml = '';
+    const pairSeen = new Set();
+    let arcIdx = 0;
+    for (const rt of routes) {
+      const fromEl = _orgFindNodeEl(stage, rt.from);
+      const fromBox = _orgMeasureBox(fromEl, sr);
+      if (!fromBox) continue;
+      if (fromEl && !still) fromEl.classList.add('org-flash-out');
+
+      if (rt.kind === 'intra') {
+        if (!still) {
+          liveHtml += `<rect class="org-intra-ring" x="${(fromBox.left - 3).toFixed(1)}" y="${(fromBox.top - 3).toFixed(1)}" width="${(fromBox.right - fromBox.left + 6).toFixed(1)}" height="${(fromBox.bottom - fromBox.top + 6).toFixed(1)}" rx="12"/>`;
+        }
+        continue;
+      }
+
+      const toEl = _orgFindNodeEl(stage, rt.to);
+      const toBox = _orgMeasureBox(toEl, sr);
+      if (!toBox) continue;
+      const revKey = `${rt.to.key}->${rt.from.key}`;
+      const bowSign = pairSeen.has(revKey) ? 1 : (fromBox.cx > toBox.cx ? 1 : -1);
+      pairSeen.add(`${rt.from.key}->${rt.to.key}`);
+      const geo = _orgComputeArcPath(fromBox, toBox, { stageW: sr.width, compact, edgeIndex: arcIdx, bowSign });
+      if (!geo) continue;
+
+      const delayMs = still ? 0 : arcIdx * 90;
+      const headDelayMs = still ? 0 : delayMs + 640;
+      const pathId = `org-live-arc-${ev.seq}-${arcIdx}`;
+      const bcastCls = rt.isBroadcast ? ' broadcast' : '';
+      const styleVars = `style="--org-delay:${delayMs}ms;--org-head-delay:${headDelayMs}ms"`;
+
+      liveHtml += `<path id="${esc(pathId)}" class="org-arc-live${bcastCls}" pathLength="1" ${styleVars} d="${geo.d}"/>`;
+      if (!still) {
+        liveHtml += `<path class="org-comet-trail" pathLength="1" ${styleVars} d="${geo.d}"/>`;
+        liveHtml += `<circle class="org-target-ping" cx="${geo.end.x.toFixed(1)}" cy="${geo.end.y.toFixed(1)}" r="5" ${styleVars}/>`;
+      }
+      liveHtml += `<path class="org-arc-head" ${styleVars} d="${geo.headD}"/>`;
+      if (still) {
+        liveHtml += `<circle class="org-comet-dot" cx="${geo.end.x.toFixed(1)}" cy="${geo.end.y.toFixed(1)}" r="5"/>`;
+      } else {
+        const dotStyle = delayMs > 0 ? ` style="--org-delay:${delayMs}ms;opacity:0;animation:org-head-pop 100ms ease-out ${delayMs}ms forwards"` : '';
+        liveHtml += `<circle class="org-comet-dot" r="5"${dotStyle}><animateMotion class="org-dot-anim" data-delay="${delayMs}" dur="760ms" begin="indefinite" fill="freeze" keySplines="0.25 0.65 0.25 1" keyTimes="0;1" calcMode="spline"><mpath href="#${esc(pathId)}"/></animateMotion></circle>`;
+      }
+      if (toEl && !still) {
+        toEl.style.setProperty('--org-head-delay', `${headDelayMs}ms`);
+        toEl.classList.add('org-flash-in');
+      }
+      arcIdx++;
+    }
+    gLive.innerHTML = liveHtml;
+    if (!still) {
+      const gen = ORG.generation;
+      gLive.querySelectorAll('.org-dot-anim').forEach((anim) => {
+        const dl = Number(anim.dataset?.delay || anim.getAttribute?.('data-delay') || 0);
+        if (dl > 0) {
+          setTimeout(() => {
+            if (gen === ORG.generation) anim.beginElement?.();
+          }, dl);
+        } else {
+          anim.beginElement?.();
+        }
+      });
+    }
+  }
+
+  function _orgDrainQueue() {
+    ORG.timerId = 0;
+    if (!ORG.queue.length) return;
+    const ev = ORG.queue.shift();
+    const gen = ORG.generation;
+    ORG.activeEvent = ev;
+    ORG.renderedLiveKey = '';
+    const oh = HV.root?.querySelector('.hv-org');
+    if (oh && !oh.hidden) _orgDrawFx(oh, { forceLive: true });
+    const dur = _orgStill() ? 240 : 1550;
+    ORG.timerId = setTimeout(() => {
+      ORG.timerId = 0;
+      if (gen === ORG.generation) _orgDrainQueue();
+    }, dur);
+  }
+
+  function _orgEnqueueEvent(ev, immediate = false) {
+    if (!ev) return;
+    if (immediate) {
+      _orgCancelAnim();
+      ORG.activeEvent = ev;
+      ORG.renderedLiveKey = '';
+      const oh = HV.root?.querySelector('.hv-org');
+      if (oh && !oh.hidden) _orgDrawFx(oh, { forceLive: true });
+      return;
+    }
+    if (ORG.queue.length >= ORG_MAX_QUEUE) ORG.queue.shift();
+    ORG.queue.push(ev);
+    if (!ORG.timerId) _orgDrainQueue();
+  }
+
+  function _orgSyncReplay(post) {
+    _orgCancelAnim();
+    const snap = HV.args?.snap;
+    const am = new Map((snap?.agents || []).map((a) => [a.agent_id, a]));
+    ORG.activeEvent = post ? _orgExtractMentionEvent(post, am, snap?.teams || []) : null;
+    ORG.renderedLiveKey = '';
+    ORG.renderedHistKey = '';
+    const oh = HV.root?.querySelector('.hv-org');
+    if (oh && !oh.hidden) _orgDrawFx(oh, { forceStatic: true, forceLive: true });
+  }
+
+  function _orgResetLive() {
+    _orgCancelAnim();
+    const snap = HV.args?.snap;
+    const allP = HV.args?.posts || snap?.posts || [];
+    const am = new Map((snap?.agents || []).map((a) => [a.agent_id, a]));
+    let latest = null;
+    for (let i = allP.length - 1; i >= 0; i--) {
+      const ev = _orgExtractMentionEvent(allP[i], am, snap?.teams || []);
+      if (ev && !ev.isInternal) { latest = ev; break; }
+    }
+    ORG.activeEvent = latest;
+    ORG.renderedLiveKey = '';
+    ORG.renderedHistKey = '';
+    const oh = HV.root?.querySelector('.hv-org');
+    if (oh && !oh.hidden) _orgDrawFx(oh, { forceStatic: true, forceLive: true });
+  }
+
   const SQRT3 = Math.sqrt(3);
   // Pointy-top edge k connects vertex k -> (k+1)%6 clockwise; neighbor HEX_DIRS[k] shares edge k.
   const HEX_DIRS = [[1, -1], [1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1]];
@@ -2326,8 +2943,8 @@
               for (const cb of pBoxes) {
                 const portX = cb.cx < spineX ? cb.right : cb.left;
                 branches.push(`<path d="M${spineX.toFixed(1)} ${cb.cy.toFixed(1)} H${portX.toFixed(1)}"/>`);
+                branches.push(`<circle cx="${spineX.toFixed(1)}" cy="${cb.cy.toFixed(1)}" r="2.2"/>`);
               }
-              branches.push(`<circle cx="${spineX.toFixed(1)}" cy="${cyRow.toFixed(1)}" r="2.2"/>`);
             }
             parts.push(`<path d="M${rb.cx.toFixed(1)} ${rb.bottom.toFixed(1)} H${spineX.toFixed(1)} V${lastY.toFixed(1)}"/>`);
             parts.push(...branches);
@@ -2375,7 +2992,7 @@
       }
     }
 
-    let html = '';
+    let contentHtml = '';
     if (isL0) {
       const ceoNode =
         `<button type="button" class="org-node exec ceo" data-org-role="ceo" data-org-ceo="1">` +
@@ -2435,10 +3052,10 @@
           }).join('')}</div></div>`
         : '';
 
-      html = `<div class="org-stage"><svg class="org-lines" aria-hidden="true"></svg><div class="org-content">` +
+      contentHtml =
         `<div class="org-top">${ceoNode}${coordNode}</div>` +
         `<div class="org-sec-lbl">Departments · ${model.departments.length}</div>` +
-        deptLayout + qaHtml + `</div></div>`;
+        deptLayout + qaHtml;
     } else if (isL1) {
       const dept = model.departments.find((d) => d.id === focusIsland.id);
       const lead = dept?.lead || null;
@@ -2490,12 +3107,11 @@
       const teamLayout = (!compact && teamNodes.length >= 1 && teamNodes.length <= 3)
         ? `<div class="org-split" style="grid-template-columns:repeat(${teamNodes.length},minmax(0,320px));justify-content:center">${teamNodes.join('')}</div>`
         : _pairNodesHtml(teamNodes);
-      html = `<div class="org-stage"><svg class="org-lines" aria-hidden="true"></svg><div class="org-content">` +
+      contentHtml =
         `<div class="org-top">${rootNode}</div>` +
         `<div class="org-sec-lbl">Teams · ${teamsList.length}</div>` +
         teamLayout + qaHtml +
-        (depChips.length ? `<div class="hv-focus-conns"><span class="o2-mts">Dependencies:</span>${depChips.join('')}</div>` : '') +
-        `</div></div>`;
+        (depChips.length ? `<div class="hv-focus-conns"><span class="o2-mts">Dependencies:</span>${depChips.join('')}</div>` : '');
     } else if (isL2) {
       const tm = focusIsland.teams.find((t) => t.team_id === HV.focusTeamId);
       const tMembers = _membersForClusterTeam(focusIsland, HV.focusTeamId, model.agentById)
@@ -2528,15 +3144,43 @@
           `<span class="hv-rs ${mst === 'working' ? 'working' : mst === 'waiting' ? 'wait' : ''}">${esc(mst)}</span></button>`;
       });
 
-      html = `<div class="org-stage"><svg class="org-lines" aria-hidden="true"></svg><div class="org-content">` +
+      contentHtml =
         `<div class="org-top">${rootNode}</div>` +
         `<div class="org-sec-lbl">Members · ${childMembers.length}</div>` +
-        _pairNodesHtml(memNodes) + `</div></div>`;
+        _pairNodesHtml(memNodes);
     }
 
-    orgHost.innerHTML = html;
-    paintSprites(orgHost);
+    // Keep .org-stage and .org-fx attached across 2s poll redraws so in-flight yellow comet animations never restart!
+    const structSig = `${snap.active_session_id || ''}|${HV.level}|${HV.focusClusterId || ''}|${HV.focusTeamId || ''}|${compact ? 1 : 0}|${model.departments.map((d) => d.id).join(',')}|${model.totalMembers}|${HV.showDeps ? 1 : 0}`;
+    const nextLayoutSig = `${structSig}|${Math.round(W / 4) * 4}`;
+    let stageEl = orgHost.querySelector('.org-stage');
+    let contentEl = orgHost.querySelector('.org-content');
+    let fxEl = orgHost.querySelector('.org-fx');
+    if (!stageEl || !contentEl || !fxEl || ORG.structSig !== structSig) {
+      orgHost.innerHTML =
+        `<div class="org-mention-bar" data-testid="agora-org-mention-bar" hidden></div>` +
+        `<div class="org-stage">` +
+          `<svg class="org-lines" aria-hidden="true"></svg>` +
+          `<div class="org-content">${contentHtml}</div>` +
+          `<svg class="org-fx" aria-hidden="true"></svg>` +
+        `</div>`;
+      ORG.structSig = structSig;
+      ORG.contentHtml = contentHtml;
+      ORG.layoutSig = nextLayoutSig;
+      ORG.renderedHistKey = '';
+      ORG.renderedLiveKey = '';
+      paintSprites(orgHost);
+    } else if (ORG.contentHtml !== contentHtml) {
+      // Only update content HTML when badges/selection/text changed; .org-fx stays connected!
+      contentEl.innerHTML = contentHtml;
+      ORG.contentHtml = contentHtml;
+      ORG.layoutSig = nextLayoutSig;
+      paintSprites(contentEl);
+    } else {
+      ORG.layoutSig = nextLayoutSig;
+    }
     _drawOrgLines(orgHost);
+    _orgDrawFx(orgHost);
   }
 
   function _renderInspectDrawer(card, scope, snap, rs) {
@@ -2867,7 +3511,7 @@
 
     // Legend adapts to mode.
     keyEl.innerHTML = isExpert
-      ? `<span><i class="hv-kline"></i>Reporting</span><span><i class="hv-kd"></i>Verified</span><span><i class="hv-kpend"></i>Approval</span>` +
+      ? `<span><i class="hv-kline"></i>Reporting</span><span><i class="hv-kmention"></i>@Mention</span><span><i class="hv-kd"></i>Verified</span><span><i class="hv-kpend"></i>Approval</span>` +
         (HV.showDeps ? `<span><i class="hv-kpatch"></i>Dependency</span>` : '')
       : isDf
         ? `<span><i class="hv-ka" style="border-top-color:var(--df-atk)"></i>Attack</span><span><i class="hv-kshield" style="border-color:var(--df-def)"></i>Defense</span><span><i class="hv-ka" style="border-top-color:var(--df-cnt)"></i>Counter</span><span><i class="hv-kpend" style="border-color:var(--df-ko)"></i>Eliminated</span>`
@@ -3413,6 +4057,11 @@
         cardHtml: null, dragged: false,
       });
       _dfCancelAnim();
+      _orgCancelAnim();
+      Object.assign(ORG, {
+        sessionId: sid, seenSeq: -1, activeEvent: null, structSig: '', layoutSig: '',
+        contentHtml: '', renderedLiveKey: '', renderedHistKey: '', hoverNodeKey: '',
+      });
       DF.sessionId = sid;
       DF.seenSeq = -1;
       DF.activeEvent = null;
@@ -3522,11 +4171,42 @@
           }
         }
       });
+      HV.root.addEventListener('pointerover', (e) => {
+        const oh = e.target.closest('.hv-org');
+        if (!oh) return;
+        const node = e.target.closest('[data-org-dept],[data-org-team],[data-org-member],[data-org-ceo],[data-org-role="root"]');
+        let key = '';
+        if (node) {
+          if (node.dataset.orgCeo) key = 'ceo';
+          else if (node.dataset.orgRole === 'root') key = HV.level === 'L0' ? 'coord' : 'root';
+          else if (node.dataset.orgDept && HV.level === 'L0') key = `dept:${node.dataset.orgDept}`;
+          else if (node.dataset.orgTeam && HV.level === 'L1') key = `team:${node.dataset.orgTeam}`;
+          else if (node.dataset.orgMember) key = `member:${node.dataset.orgMember}`;
+        }
+        if (key && key !== ORG.hoverNodeKey) {
+          ORG.hoverNodeKey = key;
+          _orgApplyHoverHighlight(oh);
+        }
+      });
+      HV.root.addEventListener('pointerout', (e) => {
+        const oh = e.target.closest('.hv-org');
+        if (!oh || !ORG.hoverNodeKey) return;
+        const to = e.relatedTarget?.closest?.('[data-org-dept],[data-org-team],[data-org-member],[data-org-ceo],[data-org-role="root"]');
+        if (!to) {
+          ORG.hoverNodeKey = '';
+          _orgApplyHoverHighlight(oh);
+        }
+      });
       if (HV.ro) HV.ro.disconnect();
       HV.ro = new ResizeObserver(() => {
         hiveDraw();
         const oh = HV.root?.querySelector('.hv-org');
-        if (oh && !oh.hidden) _drawOrgLines(oh);
+        if (oh && !oh.hidden) {
+          _drawOrgLines(oh);
+          ORG.renderedHistKey = '';
+          ORG.renderedLiveKey = '';
+          _orgDrawFx(oh, { forceStatic: true, forceLive: true });
+        }
       });
       HV.ro.observe(HV.root);
     }
@@ -3564,6 +4244,50 @@
         if (fresh.length) {
           hiveDraw();
           for (const ev of fresh) _dfEnqueueEvent(ev, false);
+          return;
+        }
+      }
+    }
+    if (String(snap.session?.preset || '').toLowerCase() === 'expert_system') {
+      const allP = opts.posts || snap.posts || [];
+      const am = new Map((snap.agents || []).map((a) => [a.agent_id, a]));
+      const teams = snap.teams || [];
+      if (ORG.seenSeq < 0) {
+        // Initial load: seed cursor and spotlight the latest #public mention event once cleanly (no storm).
+        ORG.seenSeq = allP.length ? Math.max(...allP.map((p) => Number(p.seq) || 0)) : 0;
+        let latestEv = null;
+        for (let i = allP.length - 1; i >= 0; i--) {
+          const ev = _orgExtractMentionEvent(allP[i], am, teams);
+          if (ev && !ev.isInternal) { latestEv = ev; break; }
+        }
+        if (opts.replayIdx != null) {
+          const idx = Math.max(0, Math.min(Number(opts.replayIdx) || 0, allP.length));
+          const curP = idx > 0 ? allP[idx - 1] : null;
+          ORG.activeEvent = curP ? _orgExtractMentionEvent(curP, am, teams) : null;
+        } else {
+          ORG.activeEvent = latestEv;
+        }
+        ORG.renderedLiveKey = '';
+      } else if (opts.replayIdx != null) {
+        const idx = Math.max(0, Math.min(Number(opts.replayIdx) || 0, allP.length));
+        const curP = idx > 0 ? allP[idx - 1] : null;
+        _orgCancelAnim();
+        ORG.activeEvent = curP ? _orgExtractMentionEvent(curP, am, teams) : null;
+      } else {
+        const fresh = [];
+        let maxSeq = ORG.seenSeq;
+        for (const p of allP) {
+          const seq = Number(p.seq) || 0;
+          if (seq > ORG.seenSeq) {
+            if (seq > maxSeq) maxSeq = seq;
+            const ev = _orgExtractMentionEvent(p, am, teams);
+            if (ev) fresh.push(ev);
+          }
+        }
+        ORG.seenSeq = maxSeq;
+        if (fresh.length) {
+          hiveDraw();
+          for (const ev of fresh) _orgEnqueueEvent(ev, false);
           return;
         }
       }
@@ -3632,5 +4356,18 @@
     isLive:_dfIsLive,
     dfFactionColor:_dfFC,
     dfExtractEvent:_dfEx,
+    extractOrgMentionEvent: _orgExtractMentionEvent,
+    resolveOrgRoutes: _orgResolveRoutes,
+    computeOrgArcPath: _orgComputeArcPath,
+    aggregateOrgMentionHistory: _orgAggregateHistory,
+    syncOrgReplay: _orgSyncReplay,
+    resetOrgLive: _orgResetLive,
+    triggerOrgMentionPost: (post) => {
+      const snap = HV.args?.snap;
+      const am = new Map((snap?.agents || []).map((a) => [a.agent_id, a]));
+      const ev = _orgExtractMentionEvent(post, am, snap?.teams || []);
+      if (!ev) return;
+      _orgEnqueueEvent(ev, true);
+    },
   };
 })();

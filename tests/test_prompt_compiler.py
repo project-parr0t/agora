@@ -77,6 +77,38 @@ class TestPromptCompiler(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_expert_system_pure_orchestration_role_overlays(self):
+        sid = self.svc.call_tool(
+            "agora_session_create",
+            {"title": "PureOrch", "preset": "expert_system", "goal": "Plan-Audit-Exec"},
+        )["structuredContent"]["session_id"]
+        c_mgmt = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Management"})["structuredContent"]["cluster_id"]
+        c_audit = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Audit"})["structuredContent"]["cluster_id"]
+        coord = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "display_name": "Coord", "role": "coordinator", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+        pm = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_mgmt, "display_name": "PM", "role": "pm", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+        aud = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_audit, "display_name": "Auditor", "role": "auditor", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+        conn = connect_db(self.svc.db_path)
+        try:
+            p_coord = compile_agent_prompt(conn, coord)
+            p_pm = compile_agent_prompt(conn, pm)
+            p_aud = compile_agent_prompt(conn, aud)
+            self.assertIn("Pure Orchestration", p_coord["layers"]["L2"])
+            self.assertIn("NEVER author/override Management plans", p_coord["layers"]["L2"])
+            self.assertIn("agora_expert_plan_submit", p_pm["layers"]["L2"])
+            self.assertIn("explicit artifact_id", p_aud["layers"]["L2"])
+            self.assertIn("Pure-Orchestration Governance", p_aud["layers"]["L2"])
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

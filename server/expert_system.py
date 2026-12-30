@@ -22,12 +22,105 @@ from .topology import post_message
 sys.dont_write_bytecode = True
 
 VALID_WORK_STATUSES = ("queued", "ready", "in_progress", "in_review", "needs_ceo", "done", "blocked", "cancelled")
+VALID_WORK_KINDS = ("task", "plan", "audit", "qa")
 VALID_REVIEW_VERDICTS = ("approved", "changes_requested", "rejected")
 VALID_DECISION_RESOLUTIONS = ("approved", "rejected")
 VALID_BUDGET_SCOPES = ("session", "cluster", "team")
 NON_CODING_ROLES = frozenset(
-    {"reviewer", "verifier", "arbiter", "researcher", "monitor", "coordinator", "cluster_lead", "team_lead"}
+    {"reviewer", "verifier", "arbiter", "auditor", "audit_lead", "audit_reviewer", "researcher", "monitor", "coordinator", "cluster_lead", "team_lead", "pm", "manager"}
 )
+CODING_ROLES = frozenset({"worker", "implementer", "specialist"})
+AUDIT_AUTHORITY_ROLES = frozenset({"reviewer", "verifier", "arbiter", "auditor", "audit_lead", "audit_reviewer"})
+
+
+def _row_get(row: Any, key: str, default: Any = None) -> Any:
+    if row is None:
+        return default
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key] if key in row.keys() else default
+    except (IndexError, KeyError, AttributeError):
+        return default
+
+
+def _is_plan_or_audit_row(wrow: Any) -> bool:
+    wkind = str(_row_get(wrow, "work_kind", "task") or "task").strip().lower()
+    req_audit = bool(int(_row_get(wrow, "requires_audit_approval", 0) or 0))
+    return wkind in ("plan", "audit") or req_audit
+
+
+def _is_audit_cluster_info(cluster_id: str, name: str = "") -> bool:
+    blob = f"{cluster_id or ''} {name or ''}".lower()
+    return ("audit" in blob) or ("감사" in blob)
+
+
+def _session_has_audit_cluster(conn: sqlite3.Connection, session_id: str) -> bool:
+    rows = conn.execute(
+        "SELECT cluster_id, name FROM clusters WHERE session_id = ? AND status != 'annihilated'",
+        (session_id,),
+    ).fetchall()
+    return any(_is_audit_cluster_info(str(r["cluster_id"] or ""), str(r["name"] or "")) for r in rows)
+
+
+def _agent_effective_role_cluster(
+    conn: sqlite3.Connection, session_id: str, agent_id: str
+) -> tuple[str, str, bool]:
+    arow = conn.execute(
+        "SELECT role, cluster_id FROM agents WHERE session_id = ? AND agent_id = ?",
+        (session_id, agent_id),
+    ).fetchone()
+    role = str(arow["role"] or "").strip().lower() if arow else ""
+    cid = str(arow["cluster_id"] or "").strip() if arow else ""
+    is_pc = False
+    try:
+        ra = conn.execute(
+            "SELECT role, department_cluster_id, is_player_coach FROM role_assignments WHERE session_id = ? AND agent_id = ?",
+            (session_id, agent_id),
+        ).fetchone()
+        if ra:
+            if ra["role"]:
+                role = str(ra["role"]).strip().lower()
+            if ra["department_cluster_id"]:
+                cid = str(ra["department_cluster_id"]).strip()
+            is_pc = bool(int(ra["is_player_coach"] or 0))
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+    return role, cid, is_pc
+
+
+def _check_audit_approval_authority(
+    conn: sqlite3.Connection, session_id: str, reviewer_agent_id: str, wrow: Any
+) -> None:
+    role, rev_cid, is_pc = _agent_effective_role_cluster(conn, session_id, reviewer_agent_id)
+    wid = str(_row_get(wrow, "work_id", ""))
+    if is_pc or role not in AUDIT_AUTHORITY_ROLES:
+        raise PermissionError(
+            f"PERMISSION_DENIED: role '{role or 'unknown'}'{' (player-coach)' if is_pc else ''} "
+            f"lacks audit authority to approve plan/audit item '{wid}'."
+        )
+    work_cid = str(_row_get(wrow, "cluster_id", "") or "").strip()
+    if work_cid and rev_cid and rev_cid == work_cid:
+        raise PermissionError(
+            f"PERMISSION_DENIED: same-cluster reviewer '{reviewer_agent_id}' ({rev_cid}) "
+            f"cannot approve plan/audit item '{wid}'."
+        )
+    if _session_has_audit_cluster(conn, session_id):
+        crow = (
+            conn.execute(
+                "SELECT cluster_id, name FROM clusters WHERE session_id = ? AND cluster_id = ?",
+                (session_id, rev_cid),
+            ).fetchone()
+            if rev_cid
+            else None
+        )
+        cname = str(crow["name"] or "") if crow else ""
+        if not rev_cid or not _is_audit_cluster_info(rev_cid, cname):
+            raise PermissionError(
+                f"PERMISSION_DENIED: reviewer '{reviewer_agent_id}' (cluster='{rev_cid or 'none'}') "
+                f"is not in an Audit cluster and cannot approve plan/audit item '{wid}'."
+            )
 
 
 def _expires_at(ttl_sec: int) -> str:
@@ -71,17 +164,120 @@ def _expire_stale_leases(conn: sqlite3.Connection, session_id: str) -> int:
     return expired
 
 
-def _unfinished_blockers(conn: sqlite3.Connection, session_id: str, work_id: str) -> list[str]:
+def _plan_revision_blocker(cur_rev: str, dep_row: Any) -> str:
+    """Return blocker token when downstream item's pinned plan_revision does not match approved upstream plan/audit revision."""
+    req_rev = str(cur_rev or "").strip()
+    if not req_rev or not _is_plan_or_audit_row(dep_row):
+        return ""
+    dep_rev = str(_row_get(dep_row, "plan_revision", "") or "").strip()
+    dep_id = str(_row_get(dep_row, "depends_on_work_id", None) or _row_get(dep_row, "work_id", ""))
+    if dep_rev != req_rev:
+        return f"{dep_id}@plan_revision:{req_rev}!={dep_rev or 'unapproved'}"
+    return ""
+
+
+def _transitive_downstream_ids(conn: sqlite3.Connection, session_id: str, root_work_id: str) -> list[str]:
+    """Return all transitive downstream dependent work_ids via BFS (cycle-safe)."""
     rows = conn.execute(
-        """
-        SELECT d.depends_on_work_id, w.status
-        FROM work_dependencies d
-        JOIN work_items w ON w.work_id = d.depends_on_work_id AND w.session_id = d.session_id
-        WHERE d.session_id = ? AND d.work_id = ?
-        """,
-        (session_id, work_id),
+        "SELECT work_id, depends_on_work_id FROM work_dependencies WHERE session_id = ? "
+        "ORDER BY depends_on_work_id ASC, work_id ASC",
+        (session_id,),
     ).fetchall()
-    return [str(r["depends_on_work_id"]) for r in rows if str(r["status"]) != "done"]
+    children: dict[str, list[str]] = {}
+    for r in rows:
+        children.setdefault(str(r["depends_on_work_id"]), []).append(str(r["work_id"]))
+    seen: set[str] = {root_work_id}
+    queue: list[str] = list(children.get(root_work_id, ()))
+    out: list[str] = []
+    idx = 0
+    while idx < len(queue):
+        cur = queue[idx]
+        idx += 1
+        if cur in seen:
+            continue
+        seen.add(cur)
+        out.append(cur)
+        queue.extend(children.get(cur, ()))
+    return out
+
+
+def _unfinished_blockers(conn: sqlite3.Connection, session_id: str, work_id: str) -> list[str]:
+    cur_row = conn.execute(
+        "SELECT plan_revision FROM work_items WHERE session_id = ? AND work_id = ?",
+        (session_id, work_id),
+    ).fetchone()
+    cur_rev = str(_row_get(cur_row, "plan_revision", "") or "").strip()
+    dep_rows = conn.execute(
+        "SELECT work_id, depends_on_work_id FROM work_dependencies WHERE session_id = ? "
+        "ORDER BY work_id ASC, depends_on_work_id ASC",
+        (session_id,),
+    ).fetchall()
+    dep_map: dict[str, list[str]] = {}
+    for r in dep_rows:
+        dep_map.setdefault(str(r["work_id"]), []).append(str(r["depends_on_work_id"]))
+    direct_deps = dep_map.get(work_id, [])
+    if not direct_deps:
+        return []
+    item_rows = conn.execute(
+        "SELECT work_id, status, work_kind, requires_audit_approval, plan_revision "
+        "FROM work_items WHERE session_id = ?",
+        (session_id,),
+    ).fetchall()
+    item_map = {str(r["work_id"]): r for r in item_rows}
+    blockers: list[str] = []
+    seen_blockers: set[str] = set()
+
+    def _add_blk(tok: str) -> None:
+        if tok and tok not in seen_blockers:
+            seen_blockers.add(tok)
+            blockers.append(tok)
+
+    for dep_id in direct_deps:
+        r = item_map.get(dep_id)
+        if not r or str(r["status"]) != "done":
+            _add_blk(dep_id)
+            continue
+        rev_blk = _plan_revision_blocker(cur_rev, r)
+        if rev_blk:
+            _add_blk(rev_blk)
+
+    # Also enforce transitive upstream plan/audit approval & plan_revision match (cycle-safe BFS).
+    seen_anc: set[str] = {work_id}
+    queue: list[str] = list(direct_deps)
+    direct_set = set(direct_deps)
+    idx = 0
+    while idx < len(queue):
+        anc_id = queue[idx]
+        idx += 1
+        if anc_id in seen_anc:
+            continue
+        seen_anc.add(anc_id)
+        anc = item_map.get(anc_id)
+        if anc and anc_id not in direct_set and _is_plan_or_audit_row(anc):
+            if str(anc["status"]) != "done":
+                _add_blk(anc_id)
+            else:
+                rev_blk = _plan_revision_blocker(cur_rev, anc)
+                if rev_blk:
+                    _add_blk(rev_blk)
+        queue.extend(dep_map.get(anc_id, ()))
+    return blockers
+
+
+def _regate_downstream_items(conn: sqlite3.Connection, session_id: str, plan_work_id: str) -> list[str]:
+    """Re-gate all transitive ready downstream items back to queued when an upstream plan/audit is rejected or superseded."""
+    now = utc_now()
+    descendants = _transitive_downstream_ids(conn, session_id, plan_work_id)
+    regated: list[str] = []
+    for wid in descendants:
+        cur = conn.execute(
+            "UPDATE work_items SET status = 'queued', updated_at = ? "
+            "WHERE work_id = ? AND session_id = ? AND status = 'ready'",
+            (now, wid, session_id),
+        )
+        if cur.rowcount > 0:
+            regated.append(wid)
+    return regated
 
 
 def _would_create_cycle(conn: sqlite3.Connection, session_id: str, work_id: str, depends_on_work_id: str) -> bool:
@@ -110,13 +306,9 @@ def _would_create_cycle(conn: sqlite3.Connection, session_id: str, work_id: str,
 
 def _promote_ready_downstream(conn: sqlite3.Connection, session_id: str, completed_work_id: str) -> list[str]:
     now = utc_now()
-    rows = conn.execute(
-        "SELECT work_id FROM work_dependencies WHERE session_id = ? AND depends_on_work_id = ?",
-        (session_id, completed_work_id),
-    ).fetchall()
+    descendants = _transitive_downstream_ids(conn, session_id, completed_work_id)
     promoted: list[str] = []
-    for r in rows:
-        wid = str(r["work_id"])
+    for wid in descendants:
         wrow = conn.execute(
             "SELECT status FROM work_items WHERE work_id = ? AND session_id = ?",
             (wid, session_id),
@@ -208,9 +400,17 @@ def create_work_item(
     requires_ceo: bool = False,
     estimated_tokens: int = 0,
     work_id: str = "",
+    work_kind: str = "task",
+    requires_audit_approval: bool | None = None,
+    plan_revision: str = "",
 ) -> dict[str, Any]:
     if not (title or "").strip():
         raise ValueError("Work item title is required.")
+    wkind = (work_kind or "task").strip().lower()
+    if wkind not in VALID_WORK_KINDS:
+        raise ValueError(f"work_kind must be one of {VALID_WORK_KINDS}")
+    req_audit = (wkind in ("plan", "audit")) if requires_audit_approval is None else bool(requires_audit_approval)
+    prev = (plan_revision or "").strip()
     wid = (work_id or "").strip() or new_id("wrk")
     deps = [str(d).strip() for d in (depends_on or []) if str(d).strip()]
     now = utc_now()
@@ -223,8 +423,8 @@ def create_work_item(
             INSERT INTO work_items
                 (work_id, session_id, cluster_id, team_id, owner_agent_id, title, description,
                  acceptance_criteria, priority, status, requires_ceo, estimated_tokens, actual_tokens,
-                 created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, 0, ?, ?)
+                 work_kind, requires_audit_approval, plan_revision, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, 0, ?, ?, ?, ?, ?)
             """,
             (
                 wid,
@@ -238,6 +438,9 @@ def create_work_item(
                 int(priority),
                 1 if requires_ceo else 0,
                 max(0, int(estimated_tokens or 0)),
+                wkind,
+                1 if req_audit else 0,
+                prev,
                 now,
                 now,
             ),
@@ -564,18 +767,24 @@ def submit_review(
             raise PermissionError(
                 f"PERMISSION_DENIED: inactive reviewer '{reviewer_agent_id}' ({rev_row['status']}) cannot submit reviews."
             )
+        is_plan_or_audit = _is_plan_or_audit_row(wrow)
         current_art_id = str(wrow["current_artifact_id"] or "") if "current_artifact_id" in wrow.keys() else ""
         latest_row = conn.execute(
-            "SELECT artifact_id, author_agent_id FROM artifacts WHERE session_id = ? AND work_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            "SELECT artifact_id, author_agent_id, revision FROM artifacts WHERE session_id = ? AND work_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (session_id, work_id),
         ).fetchone()
         effective_current_id = current_art_id or (str(latest_row["artifact_id"]) if latest_row else "")
 
-        resolved_artifact_id = artifact_id or None
+        resolved_artifact_id = (artifact_id or "").strip() or None
+        if is_plan_or_audit and not resolved_artifact_id:
+            raise ValueError(
+                f"ARTIFACT_ID_REQUIRED: explicit artifact_id is required when reviewing plan/audit item '{work_id}'."
+            )
         artifact_author = ""
+        artifact_revision = ""
         if resolved_artifact_id:
             arow = conn.execute(
-                "SELECT artifact_id, author_agent_id FROM artifacts WHERE artifact_id = ? AND session_id = ? AND work_id = ?",
+                "SELECT artifact_id, author_agent_id, revision FROM artifacts WHERE artifact_id = ? AND session_id = ? AND work_id = ?",
                 (resolved_artifact_id, session_id, work_id),
             ).fetchone()
             if not arow:
@@ -585,11 +794,12 @@ def submit_review(
                     f"STALE_ARTIFACT: cannot review '{resolved_artifact_id}' because current artifact for '{work_id}' is '{effective_current_id}'."
                 )
             artifact_author = str(arow["author_agent_id"] or "")
+            artifact_revision = str(arow["revision"] or "")
         else:
             current_art = None
             if effective_current_id:
                 current_art = conn.execute(
-                    "SELECT artifact_id, author_agent_id FROM artifacts WHERE artifact_id = ? AND session_id = ? AND work_id = ?",
+                    "SELECT artifact_id, author_agent_id, revision FROM artifacts WHERE artifact_id = ? AND session_id = ? AND work_id = ?",
                     (effective_current_id, session_id, work_id),
                 ).fetchone()
             if not current_art:
@@ -597,6 +807,7 @@ def submit_review(
             if current_art:
                 resolved_artifact_id = str(current_art["artifact_id"])
                 artifact_author = str(current_art["author_agent_id"] or "")
+                artifact_revision = str(current_art["revision"] or "")
             elif ver == "approved":
                 raise ValueError(f"Cannot approve work item {work_id} without a submitted artifact.")
 
@@ -606,6 +817,14 @@ def submit_review(
                 raise PermissionError(
                     f"PERMISSION_DENIED: self-approval forbidden for work item '{work_id}' ({reviewer_agent_id})."
                 )
+            if is_plan_or_audit:
+                _check_audit_approval_authority(conn, session_id, reviewer_agent_id, wrow)
+            else:
+                r_role, _, _ = _agent_effective_role_cluster(conn, session_id, reviewer_agent_id)
+                if r_role in CODING_ROLES:
+                    raise PermissionError(
+                        f"PERMISSION_DENIED: coding role '{r_role}' ('{reviewer_agent_id}') cannot approve work item '{work_id}'."
+                    )
 
         conn.execute(
             """
@@ -615,17 +834,41 @@ def submit_review(
             (rid, session_id, work_id, resolved_artifact_id, reviewer_agent_id, ver, notes, now),
         )
         promoted: list[str] = []
+        regated: list[str] = []
+        cleared_artifact_id = ""
         # Always release active leases consistently when review finishes (approved OR returned).
         conn.execute(
             "UPDATE task_leases SET status = 'released', released_at = ? WHERE session_id = ? AND work_id = ? AND status = 'active'",
             (now, session_id, work_id),
         )
         if ver == "approved":
-            conn.execute(
-                "UPDATE work_items SET status = 'done', updated_at = ? WHERE work_id = ? AND session_id = ?",
-                (now, work_id, session_id),
-            )
+            if is_plan_or_audit:
+                approved_rev = artifact_revision or str(_row_get(wrow, "plan_revision", "") or "r1")
+                conn.execute(
+                    "UPDATE work_items SET status = 'done', plan_revision = ?, updated_at = ? WHERE work_id = ? AND session_id = ?",
+                    (approved_rev, now, work_id, session_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE work_items SET status = 'done', updated_at = ? WHERE work_id = ? AND session_id = ?",
+                    (now, work_id, session_id),
+                )
             promoted = _promote_ready_downstream(conn, session_id, work_id)
+        elif ver == "rejected":
+            cleared_artifact_id = effective_current_id
+            if is_plan_or_audit:
+                conn.execute(
+                    "UPDATE work_items SET status = 'blocked', current_artifact_id = '', plan_revision = '', updated_at = ? "
+                    "WHERE work_id = ? AND session_id = ? AND status != 'done'",
+                    (now, work_id, session_id),
+                )
+                regated = _regate_downstream_items(conn, session_id, work_id)
+            else:
+                conn.execute(
+                    "UPDATE work_items SET status = 'blocked', current_artifact_id = '', updated_at = ? "
+                    "WHERE work_id = ? AND session_id = ? AND status != 'done'",
+                    (now, work_id, session_id),
+                )
         else:
             conn.execute(
                 "UPDATE work_items SET status = 'ready', updated_at = ? WHERE work_id = ? AND session_id = ? AND status != 'done'",
@@ -635,11 +878,193 @@ def submit_review(
             conn,
             session_id,
             "review_submitted",
-            {"review_id": rid, "work_id": work_id, "artifact_id": resolved_artifact_id or "", "reviewer_agent_id": reviewer_agent_id, "verdict": ver, "promoted_work_ids": promoted},
+            {
+                "review_id": rid,
+                "work_id": work_id,
+                "artifact_id": resolved_artifact_id or "",
+                "reviewer_agent_id": reviewer_agent_id,
+                "verdict": ver,
+                "promoted_work_ids": promoted,
+                "regated_work_ids": regated,
+                "cleared_artifact_id": cleared_artifact_id,
+            },
         )
         out = dict(conn.execute("SELECT * FROM reviews WHERE review_id = ?", (rid,)).fetchone())
         out["promoted_work_ids"] = promoted
+        if regated:
+            out["regated_work_ids"] = regated
+        if cleared_artifact_id:
+            out["cleared_artifact_id"] = cleared_artifact_id
+        if ver == "approved" and is_plan_or_audit:
+            out["plan_revision"] = artifact_revision or str(_row_get(wrow, "plan_revision", "") or "r1")
         return out
+
+
+def submit_plan(
+    conn: sqlite3.Connection,
+    session_id: str,
+    work_id: str,
+    title: str,
+    *,
+    author_agent_id: str,
+    revision: str = "r1",
+    ref_path: str = "",
+    summary: str = "",
+    supersede: bool = False,
+) -> dict[str, Any]:
+    """Submit a Management plan artifact (supports explicit supersede=True to re-gate downstream execution)."""
+    if not (title or "").strip():
+        raise ValueError("Plan title is required.")
+    if not (author_agent_id or "").strip():
+        raise ValueError("author_agent_id is required to submit a plan.")
+    rev_clean = (revision or "r1").strip() or "r1"
+    wrow = conn.execute(
+        "SELECT * FROM work_items WHERE work_id = ? AND session_id = ?",
+        (work_id, session_id),
+    ).fetchone()
+    if not wrow:
+        raise ValueError(f"Work item not found: {work_id}")
+    wkind = str(_row_get(wrow, "work_kind", "task") or "task").strip().lower()
+    if wkind != "plan":
+        raise ValueError(f"Work item '{work_id}' is work_kind='{wkind}', expected 'plan'.")
+    arow = conn.execute(
+        "SELECT status FROM agents WHERE agent_id = ? AND session_id = ?",
+        (author_agent_id, session_id),
+    ).fetchone()
+    if not arow:
+        raise ValueError(f"Author agent not found in session: {author_agent_id}")
+    if str(arow["status"]) in ("eliminated", "retired", "killed"):
+        raise PermissionError(f"PERMISSION_DENIED: inactive author '{author_agent_id}' ({arow['status']}) cannot submit plan.")
+    a_role, _, _ = _agent_effective_role_cluster(conn, session_id, author_agent_id)
+    if a_role in AUDIT_AUTHORITY_ROLES:
+        raise PermissionError(
+            f"PERMISSION_DENIED: audit role '{a_role}' ('{author_agent_id}') cannot author plans."
+        )
+    status = str(wrow["status"])
+    if status == "done":
+        if not supersede:
+            raise ValueError(f"PLAN_ALREADY_APPROVED: plan '{work_id}' is done; pass supersede=True to submit revision '{rev_clean}'.")
+        owner_id = str(wrow["owner_agent_id"] or "").strip()
+        if owner_id and owner_id != author_agent_id:
+            raise PermissionError(
+                f"PERMISSION_DENIED: plan '{work_id}' is owned by '{owner_id}' and cannot be superseded by '{author_agent_id}'."
+            )
+        now = utc_now()
+        aid = new_id("art")
+        with write_transaction(conn):
+            conn.execute(
+                "UPDATE task_leases SET status = 'released', released_at = ? WHERE session_id = ? AND work_id = ? AND status = 'active'",
+                (now, session_id, work_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO artifacts
+                    (artifact_id, session_id, work_id, cluster_id, author_agent_id, title,
+                     artifact_kind, ref_path, revision, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'plan', ?, ?, ?, ?)
+                """,
+                (aid, session_id, work_id, wrow["cluster_id"], author_agent_id, title.strip(), ref_path, rev_clean, summary, now),
+            )
+            conn.execute(
+                "UPDATE work_items SET status = 'in_review', current_artifact_id = ?, plan_revision = '', updated_at = ? "
+                "WHERE work_id = ? AND session_id = ?",
+                (aid, now, work_id, session_id),
+            )
+            regated = _regate_downstream_items(conn, session_id, work_id)
+            append_event(
+                conn,
+                session_id,
+                "plan_superseded",
+                {"artifact_id": aid, "work_id": work_id, "author_agent_id": author_agent_id, "revision": rev_clean, "regated_work_ids": regated},
+            )
+            out = dict(conn.execute("SELECT * FROM artifacts WHERE artifact_id = ?", (aid,)).fetchone())
+            out["regated_work_ids"] = regated
+            out["superseded"] = True
+            return out
+    return submit_artifact(
+        conn,
+        session_id,
+        work_id,
+        title,
+        author_agent_id=author_agent_id,
+        artifact_kind="plan",
+        ref_path=ref_path,
+        revision=rev_clean,
+        summary=summary,
+    )
+
+
+def review_plan(
+    conn: sqlite3.Connection,
+    session_id: str,
+    work_id: str,
+    reviewer_agent_id: str,
+    verdict: str,
+    *,
+    artifact_id: str,
+    notes: str = "",
+) -> dict[str, Any]:
+    """Audit review wrapper enforcing plan kind and explicit artifact_id."""
+    wrow = conn.execute(
+        "SELECT work_kind, requires_audit_approval FROM work_items WHERE work_id = ? AND session_id = ?",
+        (work_id, session_id),
+    ).fetchone()
+    if not wrow:
+        raise ValueError(f"Work item not found: {work_id}")
+    if not _is_plan_or_audit_row(wrow):
+        raise ValueError(f"Work item '{work_id}' is not a plan/audit item.")
+    if not (artifact_id or "").strip():
+        raise ValueError(f"ARTIFACT_ID_REQUIRED: explicit artifact_id is required to review plan '{work_id}'.")
+    return submit_review(
+        conn,
+        session_id,
+        work_id,
+        reviewer_agent_id,
+        verdict,
+        artifact_id=artifact_id,
+        notes=notes,
+    )
+
+
+def get_plan_approval_status(
+    conn: sqlite3.Connection, session_id: str, work_id: str = ""
+) -> dict[str, Any]:
+    """Read-only plan approval state summary for pure-orchestration gating."""
+    if work_id:
+        rows = conn.execute(
+            "SELECT * FROM work_items WHERE session_id = ? AND work_id = ?",
+            (session_id, work_id),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM work_items WHERE session_id = ? AND (work_kind IN ('plan', 'audit') OR requires_audit_approval = 1) "
+            "ORDER BY priority ASC, created_at ASC, work_id ASC",
+            (session_id,),
+        ).fetchall()
+    plans: list[dict[str, Any]] = []
+    unapproved: list[str] = []
+    for r in rows:
+        wid = str(r["work_id"])
+        approved = str(r["status"]) == "done" and bool(str(_row_get(r, "plan_revision", "") or "").strip())
+        if not approved:
+            unapproved.append(wid)
+        plans.append(
+            {
+                "work_id": wid,
+                "title": r["title"],
+                "work_kind": str(_row_get(r, "work_kind", "task") or "task"),
+                "status": str(r["status"]),
+                "current_artifact_id": str(_row_get(r, "current_artifact_id", "") or ""),
+                "approved_plan_revision": str(_row_get(r, "plan_revision", "") or ""),
+                "plan_approved": approved,
+            }
+        )
+    return {
+        "session_id": session_id,
+        "plan_approved": bool(plans) and not unapproved,
+        "unapproved_plans": unapproved,
+        "plans": plans,
+    }
 
 
 def escalate_decision(
@@ -930,11 +1355,55 @@ def compute_expert_dispatch_plan(conn: sqlite3.Connection, session_id: str) -> d
     pending_ceo_work_ids = {str(d["work_id"]) for d in decisions if d.get("work_id")}
 
     # Read-only effective status: natural TTL expiry frees in_progress work items without mutating the DB.
+    def _effective_blockers(w_obj: dict[str, Any]) -> list[str]:
+        wid_obj = str(w_obj["work_id"])
+        cur_rev = str(w_obj.get("plan_revision") or "").strip()
+        direct_deps = dep_map.get(wid_obj, [])
+        if not direct_deps:
+            return []
+        out_blk: list[str] = []
+        seen_blk: set[str] = set()
+
+        def _add_blk(tok: str) -> None:
+            if tok and tok not in seen_blk:
+                seen_blk.add(tok)
+                out_blk.append(tok)
+
+        for dep_id in direct_deps:
+            dep_w = item_by_id.get(dep_id)
+            if not dep_w or item_status.get(dep_id) != "done":
+                _add_blk(dep_id)
+                continue
+            rev_blk = _plan_revision_blocker(cur_rev, dep_w)
+            if rev_blk:
+                _add_blk(rev_blk)
+
+        seen_anc: set[str] = {wid_obj}
+        queue: list[str] = list(direct_deps)
+        direct_set = set(direct_deps)
+        idx = 0
+        while idx < len(queue):
+            anc_id = queue[idx]
+            idx += 1
+            if anc_id in seen_anc:
+                continue
+            seen_anc.add(anc_id)
+            anc = item_by_id.get(anc_id)
+            if anc and anc_id not in direct_set and _is_plan_or_audit_row(anc):
+                if item_status.get(anc_id) != "done":
+                    _add_blk(anc_id)
+                else:
+                    rev_blk = _plan_revision_blocker(cur_rev, anc)
+                    if rev_blk:
+                        _add_blk(rev_blk)
+            queue.extend(dep_map.get(anc_id, ()))
+        return out_blk
+
     effective_status: dict[str, str] = {}
     for w in items:
         wid = str(w["work_id"])
         st = str(w["status"])
-        blockers = [d for d in dep_map.get(wid, []) if item_status.get(d) != "done"]
+        blockers = _effective_blockers(w)
         if (
             st == "in_progress"
             and wid not in active_lease_work_ids
@@ -978,11 +1447,12 @@ def compute_expert_dispatch_plan(conn: sqlite3.Connection, session_id: str) -> d
     for w in items:
         wid = str(w["work_id"])
         st = effective_status[wid]
-        blockers = [d for d in dep_map.get(wid, []) if item_status.get(d) != "done"]
+        blockers = _effective_blockers(w)
+        wkind = str(w.get("work_kind") or "task").strip().lower()
         if st in ("queued", "blocked") or (st == "ready" and blockers):
-            blocked_items.append({"work_id": wid, "title": w["title"], "status": st, "blockers": blockers})
+            blocked_items.append({"work_id": wid, "title": w["title"], "status": st, "work_kind": wkind, "blockers": blockers})
         elif st == "ready":
-            ready_items.append({"work_id": wid, "title": w["title"], "cluster_id": w["cluster_id"], "team_id": w["team_id"], "priority": w["priority"]})
+            ready_items.append({"work_id": wid, "title": w["title"], "cluster_id": w["cluster_id"], "team_id": w["team_id"], "priority": w["priority"], "work_kind": wkind})
             if sess_over_tokens:
                 continue
             if sess_budget and int(sess_budget["max_concurrency"]) > 0 and sess_active_cnt >= int(sess_budget["max_concurrency"]):
@@ -1001,6 +1471,9 @@ def compute_expert_dispatch_plan(conn: sqlite3.Connection, session_id: str) -> d
             if tb and int(tb["max_concurrency"]) > 0 and team_active_cnt.get(tid, 0) >= int(tb["max_concurrency"]):
                 continue
             if tb and int(tb["token_limit"]) > 0 and team_tokens_used.get(tid, 0) >= int(tb["token_limit"]):
+                continue
+            # Pure-orchestration routing: never recommend coding workers for plan/audit governance items.
+            if wkind in ("plan", "audit"):
                 continue
             # Pick first idle eligible coding worker (or player-coach) in matching cluster/team.
             candidates = [
@@ -1033,6 +1506,12 @@ def compute_expert_dispatch_plan(conn: sqlite3.Connection, session_id: str) -> d
                 if tid:
                     team_active_cnt[tid] = team_active_cnt.get(tid, 0) + 1
 
+    plan_items = [w for w in items if _is_plan_or_audit_row(w)]
+    unapproved_plan_ids = [
+        str(w["work_id"])
+        for w in plan_items
+        if not (str(w["status"]) == "done" and bool(str(w.get("plan_revision") or "").strip()))
+    ]
     return {
         "session_id": session_id,
         "summary": {
@@ -1044,6 +1523,12 @@ def compute_expert_dispatch_plan(conn: sqlite3.Connection, session_id: str) -> d
             "blocked": len(blocked_items),
             "done": sum(1 for w in items if effective_status[str(w["work_id"])] == "done"),
             "pending_ceo_decisions": len(decisions),
+        },
+        "plan_governance": {
+            "orchestration_mode": "pure_orchestration",
+            "plan_count": len(plan_items),
+            "plan_approved": (bool(plan_items) and not unapproved_plan_ids) if plan_items else True,
+            "unapproved_plans": unapproved_plan_ids,
         },
         "ready_items": ready_items,
         "blocked_items": blocked_items,

@@ -43,6 +43,8 @@ def _opencodex_models_match(
 
 
 DEFAULT_OPENCODEX_BASE = "http://127.0.0.1:10100"
+LOOPBACK_PROBE_CONNECT_TIMEOUT_SEC = 0.35
+REMOTE_PROBE_CONNECT_TIMEOUT_SEC = 1.5
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_TOOL_TURNS = 6
 MAX_TOOL_TURNS_UPPER = 20
@@ -203,6 +205,7 @@ def _http_json(
     *,
     body: dict[str, Any] | None = None,
     timeout: float = 5.0,
+    connect_timeout: float | None = None,
 ) -> tuple[int, dict[str, Any]]:
     want_stream = bool(body.get("stream")) if isinstance(body, dict) else False
     cancel_event = getattr(_STREAM_CTX, "cancel_event", None)
@@ -221,7 +224,12 @@ def _http_json(
     if key:
         headers["Authorization"] = f"Bearer {key}"
     def _exec_http() -> tuple[int, dict[str, Any]]:
-        conn = client_cls(parsed.hostname, parsed.port, timeout=timeout)
+        eff_connect_timeout = (
+            min(float(timeout), max(0.05, float(connect_timeout)))
+            if connect_timeout is not None
+            else timeout
+        )
+        conn = client_cls(parsed.hostname, parsed.port, timeout=eff_connect_timeout)
         resp: http.client.HTTPResponse | None = None
         captured_sock: list[socket.socket | None] = [None]
         active_conn[0] = conn
@@ -232,6 +240,8 @@ def _http_json(
                 target = f"{target}?{parsed.query}"
             conn.connect()
             captured_sock[0] = conn.sock
+            if connect_timeout is not None and conn.sock is not None:
+                conn.sock.settimeout(timeout)
             if aborted_reason[0]:
                 return 0, {"_abort": aborted_reason[0]}
             conn.request(method, target, body=encoded, headers=headers)
@@ -862,8 +872,26 @@ class OpenCodexAdapter(ProviderAdapter):
                 capabilities=caps,
             )
 
+        parsed_base = urlsplit(base)
+        host = parsed_base.hostname or ""
         try:
-            status_code, data = _http_json("GET", f"{base}/v1/models", timeout=2.5)
+            is_loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = False
+        default_ct = LOOPBACK_PROBE_CONNECT_TIMEOUT_SEC if is_loopback else REMOTE_PROBE_CONNECT_TIMEOUT_SEC
+        try:
+            connect_timeout = float(os.environ.get("AGORA_OPENCODEX_PROBE_CONNECT_TIMEOUT_SEC") or default_ct)
+        except ValueError:
+            connect_timeout = default_ct
+        connect_timeout = max(0.1, min(2.5, connect_timeout))
+
+        try:
+            status_code, data = _http_json(
+                "GET",
+                f"{base}/v1/models",
+                timeout=2.5,
+                connect_timeout=connect_timeout,
+            )
         except Exception as exc:
             return ProviderStatus(
                 provider_id=self.provider_id,

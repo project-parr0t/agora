@@ -654,6 +654,9 @@
   .pane .hv-shield, .pane .hv-bracket,
   .pane .hv-org *, .pane .hv-org *::before, .pane .hv-org *::after,
   .pane .df-effects * { transition: none !important; animation: none !important; }
+  .pane .org-arc-live, .pane .org-dep-edge, .pane .org-rel-edge { stroke-dashoffset: 0 !important; opacity: 1 !important; }
+  .pane .org-comet-trail, .pane .org-target-ping, .pane .org-intra-ring { display: none !important; }
+  .pane .org-comet-dot, .pane .org-arc-head { opacity: 1 !important; }
   .pane .df-shot, .pane .df-guard, .pane .df-fx-pill { stroke-dashoffset: 0 !important; opacity: 1 !important; }
   .pane .df-live-dot { animation: none !important; }
   .pane .df-head { opacity: 1 !important; }
@@ -709,6 +712,114 @@
 .pane .org-lines path { fill: none; stroke: var(--org-line); stroke-width: 1.4; stroke-linejoin: round; }
 .pane .org-lines circle { fill: var(--o2-fg2); }
 .pane .org-content { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.pane .org-fx { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; overflow: visible; }
+.pane .org-mention-bar {
+  display: flex; align-items: center; gap: 6px; min-height: 24px;
+  padding: 4px 9px; margin-bottom: 6px; border-radius: 8px;
+  background: var(--o2-card); border: 1px solid var(--o2-border);
+  border-left: 3px solid var(--org-mention, #eab308);
+  font-size: 11.5px; color: var(--o2-fg2); min-width: 0;
+}
+.pane .org-mention-bar[hidden] { display: none; }
+.pane .org-mention-bar.internal { border-left-color: var(--o2-muted); }
+.pane .org-mb-dot {
+  width: 7px; height: 7px; border-radius: 999px; flex: none;
+  background: var(--org-mention, #eab308);
+  box-shadow: 0 0 0 2px var(--org-mention-glow, rgba(234, 179, 8, 0.34));
+}
+.pane .org-mention-bar.internal .org-mb-dot { background: var(--o2-muted); box-shadow: none; }
+.pane .org-mb-route { font-weight: 600; color: var(--o2-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pane .org-mb-ex { color: var(--o2-muted); flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane .org-mb-tag {
+  font-family: var(--sw-mono); font-size: 10px; font-weight: 600;
+  padding: 0 5px; border-radius: 999px; background: var(--sw-fill); color: var(--o2-muted); flex: none;
+}
+.pane .org-mb-jump {
+  all: unset; cursor: pointer; font-family: var(--sw-mono); font-size: 10.5px; font-weight: 600;
+  padding: 1px 6px; border-radius: 5px; background: var(--sw-fill); color: var(--o2-fg);
+  border: 1px solid var(--o2-border); flex: none; white-space: nowrap;
+}
+.pane .org-mb-jump:hover { background: var(--o2-hover); }
+.pane .org-mb-jump:focus-visible { outline: 2px solid var(--sw-ring); outline-offset: 1px; }
+
+/* Persistent toggle layers (Mentions history / Deps / Relations) */
+.pane .org-fx-layer path, .pane .org-fx-layer circle, .pane .org-fx-layer g { transition: opacity .16s ease; }
+.pane .org-hist-arc { fill: none; stroke: var(--org-mention, #eab308); stroke-opacity: .34; stroke-linecap: round; }
+.pane .org-hist-head { fill: var(--org-mention, #eab308); fill-opacity: .56; }
+.pane .org-hist-cnt-bg { fill: var(--o2-card); stroke: var(--org-mention, #eab308); stroke-width: 1; stroke-opacity: .55; }
+.pane .org-hist-cnt-tx { fill: var(--o2-fg); font-family: var(--sw-mono); font-size: 9px; font-weight: 700; text-anchor: middle; dominant-baseline: central; }
+.pane .org-dep-edge { fill: none; stroke: var(--o2-info); stroke-width: 1.45; stroke-dasharray: 4 3; opacity: .58; }
+.pane .org-dep-head { fill: var(--o2-info); opacity: .72; }
+.pane .org-rel-edge { fill: none; stroke-width: 1.35; opacity: .55; }
+.pane .org-rel-edge.allied, .pane .org-rel-edge.collaborative { stroke: var(--o2-ok); stroke-dasharray: 4 3; }
+.pane .org-rel-edge.rival { stroke: var(--o2-warn); stroke-dasharray: 3 3; }
+.pane .org-rel-edge.hostile { stroke: var(--o2-bad); stroke-dasharray: 6 3; }
+.pane .hv-org.has-hover .org-fx-history .org-edge-item:not(.is-hl),
+.pane .hv-org.has-hover .org-fx-deps .org-edge-item:not(.is-hl),
+.pane .hv-org.has-hover .org-fx-rels .org-edge-item:not(.is-hl) { opacity: .16; }
+.pane .org-edge-item.is-hl .org-hist-arc { stroke-opacity: .9; stroke-width: 2.2; }
+.pane .org-edge-item.is-hl .org-hist-head { fill-opacity: 1; }
+.pane .org-edge-item.is-hl .org-dep-edge,
+.pane .org-edge-item.is-hl .org-rel-edge { opacity: .95; stroke-width: 2.1; }
+
+/* Live & Replay directed yellow @mention comet */
+.pane .org-arc-live {
+  fill: none; stroke: var(--org-mention, #eab308); stroke-width: 2.2; stroke-linecap: round;
+  stroke-opacity: .88; stroke-dasharray: 1 1; stroke-dashoffset: 1;
+  animation: org-arc-draw 420ms cubic-bezier(.22, 1, .36, 1) var(--org-delay, 0ms) forwards;
+}
+.pane .org-arc-live.broadcast { stroke-dasharray: 6 4; stroke-opacity: .72; animation: org-arc-fade 360ms ease-out var(--org-delay, 0ms) forwards; }
+.pane .org-comet-trail {
+  fill: none; stroke: var(--org-mention-trail, rgba(234, 179, 8, 0.58)); stroke-width: 4.2; stroke-linecap: round;
+  stroke-dasharray: .14 1; stroke-dashoffset: .14; opacity: 0;
+  animation: org-comet-trail 760ms cubic-bezier(.25, .65, .25, 1) var(--org-delay, 0ms) forwards;
+}
+.pane .org-comet-dot {
+  fill: var(--org-mention, #eab308); stroke: var(--o2-card); stroke-width: 2;
+  filter: drop-shadow(0 0 4px var(--org-mention-glow, rgba(234, 179, 8, 0.34)));
+}
+.pane .org-arc-head {
+  fill: var(--org-mention, #eab308); stroke: var(--o2-card); stroke-width: 0.9;
+  opacity: 0; transform-box: fill-box; transform-origin: center;
+  animation: org-head-pop 160ms ease-out var(--org-head-delay, 620ms) forwards;
+}
+.pane .org-target-ping {
+  fill: none; stroke: var(--org-mention, #eab308); stroke-width: 2;
+  opacity: 0; transform-box: fill-box; transform-origin: center;
+  animation: org-target-ping 560ms ease-out var(--org-head-delay, 620ms) forwards;
+}
+.pane .org-intra-ring {
+  fill: none; stroke: var(--org-mention, #eab308); stroke-width: 2; stroke-dasharray: 4 3;
+  opacity: 0; animation: org-intra-pulse 860ms ease-out forwards;
+}
+.pane .org-node.org-flash-out {
+  border-color: var(--org-mention, #eab308);
+  box-shadow: 0 0 0 2px var(--org-mention-glow, rgba(234, 179, 8, 0.34));
+  animation: org-rim-out 650ms ease-out forwards;
+}
+.pane .org-node.org-flash-in {
+  border-color: var(--org-mention, #eab308);
+  box-shadow: 0 0 0 2px var(--org-mention-glow, rgba(234, 179, 8, 0.34));
+  animation: org-rim-in 760ms ease-out var(--org-head-delay, 520ms) forwards;
+}
+.pane .hv-key i.hv-kmention {
+  width: 8px; height: 8px; border: 0; border-radius: 999px;
+  background: var(--org-mention, #eab308);
+  box-shadow: 0 0 0 2px var(--org-mention-glow, rgba(234, 179, 8, 0.34));
+}
+@keyframes org-arc-draw { to { stroke-dashoffset: 0; } }
+@keyframes org-arc-fade { from { opacity: 0; } to { opacity: 0.72; } }
+@keyframes org-comet-trail {
+  0% { stroke-dashoffset: .14; opacity: 0; }
+  12% { opacity: .95; }
+  88% { stroke-dashoffset: -.88; opacity: .8; }
+  100% { stroke-dashoffset: -1; opacity: 0; }
+}
+@keyframes org-head-pop { 0% { opacity: 0; transform: scale(.45); } 100% { opacity: 1; transform: scale(1); } }
+@keyframes org-target-ping { 0% { opacity: .9; transform: scale(.7); } 100% { opacity: 0; transform: scale(2.4); } }
+@keyframes org-intra-pulse { 0% { opacity: 0; } 22% { opacity: .85; } 100% { opacity: 0; } }
+@keyframes org-rim-out { 0% { box-shadow: 0 0 0 0 var(--org-mention-glow, rgba(234, 179, 8, 0.34)); } 30% { box-shadow: 0 0 0 3px var(--org-mention-glow, rgba(234, 179, 8, 0.34)); } 100% { box-shadow: 0 0 0 0 transparent; } }
+@keyframes org-rim-in { 0% { box-shadow: 0 0 0 0 transparent; } 35% { box-shadow: 0 0 0 4px var(--org-mention-glow, rgba(234, 179, 8, 0.34)); } 100% { box-shadow: 0 0 0 0 transparent; } }
 .pane .org-top { display: flex; flex-direction: column; align-items: center; gap: 14px; }
 .pane .org-sec-lbl {
   font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
@@ -759,6 +870,7 @@
 .pane .hv-org.is-compact .org-node.exec { width: 100%; max-width: none; min-width: 0; }
 .pane .hv-org.is-compact .org-top { align-items: stretch; }
 .pane .hv-org.is-compact .org-node { min-height: 58px; padding: 8px 10px; }
+.pane .hv-org.is-compact .org-stage { padding-inline-end: 26px; }
 
 /* ================= L1/L2 Context Strip & Single-Team Focus ================= */
 .pane .hv-kpis {

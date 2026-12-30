@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import time
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -29,6 +30,24 @@ if str(_PLUGIN_ROOT) not in sys.path:
 
 from server.hive_db import compute_plugin_build_id, connect_db, get_default_data_dir, utc_now  # noqa: E402
 from server.mcp_server import AgoraService, session_belongs_to_conversation  # noqa: E402
+
+_BUILD_ID_CACHE: tuple[float, str] = (0.0, "")
+
+
+def _get_plugin_build_id(*, force: bool = False) -> str:
+    """TTL-cached plugin build id to avoid repeated tree stat walks on every poll."""
+    global _BUILD_ID_CACHE
+    try:
+        ttl_sec = max(0.0, float(os.environ.get("AGORA_SIDECAR_BUILD_CHECK_SEC", "1.0")))
+    except ValueError:
+        ttl_sec = 1.0
+    now = time.monotonic()
+    checked_at, cached_id = _BUILD_ID_CACHE
+    if not force and cached_id and (now - checked_at) < ttl_sec:
+        return cached_id
+    fresh = compute_plugin_build_id(_PLUGIN_ROOT)
+    _BUILD_ID_CACHE = (now, fresh)
+    return fresh
 
 
 def resolve_data_dir(explicit: str = "") -> Path:
@@ -89,7 +108,7 @@ def _compute_db_fingerprint(
             sid = str(row["session_id"]) if row else ""
 
     parts: list[Any] = [
-        compute_plugin_build_id(_PLUGIN_ROOT),
+        _get_plugin_build_id(),
         sid,
         conv,
         "conversation_mismatch" if mismatch else "",
@@ -365,7 +384,7 @@ def serve_loop(data_dir: str | Path = "") -> int:
                         {
                             "id": req_id,
                             "ok": True,
-                            "result": {"ok": True, "pid": my_pid, "build_id": compute_plugin_build_id(_PLUGIN_ROOT)},
+                            "result": {"ok": True, "pid": my_pid, "build_id": _get_plugin_build_id()},
                         },
                         newline=True,
                     )
@@ -385,7 +404,7 @@ def serve_loop(data_dir: str | Path = "") -> int:
                     cached = cache.get(ckey)
                     if not refresh and cached and cached[0] == fp:
                         cached_etag, cached_snap = cached[1], cached[2]
-                        b_id = (cached_snap.get("hive") or {}).get("build_id") or compute_plugin_build_id(_PLUGIN_ROOT)
+                        b_id = (cached_snap.get("hive") or {}).get("build_id") or _get_plugin_build_id()
                         if req_etag and req_etag == cached_etag:
                             _emit_json(
                                 {
@@ -413,7 +432,7 @@ def serve_loop(data_dir: str | Path = "") -> int:
                         view_as_agent_id=view_as,
                     )
                     etag = compute_etag(snap)
-                    b_id = (snap.get("hive") or {}).get("build_id") or compute_plugin_build_id(_PLUGIN_ROOT)
+                    b_id = (snap.get("hive") or {}).get("build_id") or _get_plugin_build_id()
                     full_snap = {"etag": etag, "build_id": b_id, **snap}
                     if len(cache) > 32:
                         cache.clear()

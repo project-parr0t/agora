@@ -35,15 +35,23 @@ Use this skill for large multi-department projects structured like a real compan
 
 ## Core Rules
 
-1. **Role-Based Permissions & Tool Gating**: Non-coding roles (`coordinator`, `cluster_lead`, `team_lead`, `reviewer`, `verifier`, `arbiter`, `researcher`, `monitor`) default to `workspace_write: false`. Set `is_player_coach: true` only when a lead explicitly writes code. Only authorized reviewer/verifier/lead roles receive `agora_expert_review_submit` and `agora_quality_gate_set` (also enforced server-side).
-2. **Work DAG & Ownership-Safe Atomic Leases**:
-   - Declare tasks in `agora_session_bootstrap(work_items=[...])` or add later with `agora_expert_work_create` (`depends_on` cycle-checked).
+1. **Pure Orchestration Separation (Plan -> Audit Approval -> Execution)**:
+   - Orchestrator routes lifecycle, DAG readiness, and wake delivery ONLY (never authors or approves plans).
+   - Management owns DAG plans (`work_kind: "plan"`, `requires_audit_approval: true`) and submits revisions via `agora_expert_plan_submit` (passing `supersede: true` to revise a previously approved plan and automatically re-gate downstream items).
+   - Independent Audit approves, requests changes (`ready`), or rejects (`blocked` + clears `current_artifact_id`) via `agora_expert_plan_review` / `agora_expert_review_submit` with an **explicit `artifact_id`** (non-audit roles, same-cluster reviewers, omitted/stale `artifact_id`, and mismatched `plan_revision` are rejected server-side).
+   - Never weaken `server/auth_gate.py` or `scripts/mcp_approval_gate.py`.
+2. **Role-Based Permissions & Tool Gating**: Non-coding roles (`coordinator`, `cluster_lead`, `team_lead`, `pm`, `manager`, `reviewer`, `verifier`, `arbiter`, `auditor`, `researcher`, `monitor`) default to `workspace_write: false`. Set `is_player_coach: true` only when a lead explicitly writes code. Only authorized reviewer/verifier/lead roles receive `agora_expert_review_submit` and `agora_quality_gate_set` (also enforced server-side).
+3. **Work DAG & Ownership-Safe Atomic Leases**:
+   - Declare tasks in `agora_session_bootstrap(work_items=[...])` or add later with `agora_expert_work_create` (`depends_on` cycle-checked; supports `work_kind`, `requires_audit_approval`, `plan_revision`).
    - `agora_expert_work_lease` enforces atomic single-owner claiming: an agent cannot hijack a `ready` item already assigned to another agent.
-3. **Deliverables & Independent Reviews**:
+4. **Deliverables & Independent Reviews**:
    - Submit work outputs via `agora_expert_artifact_submit` (`status: in_review`).
-   - Approve/reject via `agora_expert_review_submit`. Self-approval is rejected. `set_quality_gate` verifies independence against the stored DB `producer_agent_id` and blocks coding roles from marking gates `passed`.
-4. **Exception-Only CEO Escalation**:
+   - Approve/reject via `agora_expert_review_submit` (`rejected` transitions to `blocked` and clears `current_artifact_id`; `changes_requested` returns to `ready`). Self-approval is rejected. `set_quality_gate(status="passed")` requires a registered, active, authorized non-coding `verifier_agent_id` distinct from `producer_agent_id`.
+5. **Exception-Only CEO Escalation**:
    - Call `agora_expert_decision_escalate` only for genuine scope, budget, or policy decisions requiring the user.
-5. **Budgets & On-Demand Planner**:
+6. **Budgets & On-Demand Planner**:
    - Declare initial caps inside `agora_session_bootstrap(budgets=[...])`. Raising or uncapping an existing limit via `agora_expert_budget_set` requires explicit approval (`force_ask`).
-   - Inspect live DAG status with `agora_expert_dispatch_plan`.
+   - Inspect live DAG and `plan_governance` status with `agora_expert_dispatch_plan`.
+7. **Standalone Web Board Viewer (Optional, Loopback-Only)**:
+   - MCP entry points `agora_open` and `agora_session_bootstrap` accept `open_web_board: true` (default `false` for zero startup overhead) to start/reuse the pure-Python `127.0.0.1` Web Board (`server/web_board.py`) and return its URL. Listeners close cleanly on `agora_session_close` and MCP exit.
+   - Claude Code CLI supports `web-board start|status|stop` and `bootstrap --web`.

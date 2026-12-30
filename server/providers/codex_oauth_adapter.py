@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from .base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, models_match, write_receipt
+from .base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, cached_which, models_match, write_receipt
 
 sys.dont_write_bytecode = True
 
@@ -34,8 +34,8 @@ def _codex_home() -> Path:
 def _find_codex_bin() -> str | None:
     override = os.environ.get("AGORA_CODEX_BIN", "").strip()
     if override:
-        return shutil.which(override)
-    return shutil.which("codex")
+        return cached_which(override)
+    return cached_which("codex")
 
 
 def _read_config_models(codex_home: Path) -> list[str]:
@@ -143,13 +143,18 @@ class CodexOAuthAdapter(ProviderAdapter):
             )
 
         codex_home = _codex_home()
+        try:
+            probe_timeout = float(os.environ.get("AGORA_CODEX_PROBE_TIMEOUT_SEC", "5.0"))
+        except ValueError:
+            probe_timeout = 5.0
+        probe_timeout = max(0.5, min(10.0, probe_timeout))
         with _CODEX_AUTH_LOCK:
             try:
                 proc = subprocess.run(
                     [binary, "login", "status"],
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=probe_timeout,
                     shell=False,
                     check=False,
                 )

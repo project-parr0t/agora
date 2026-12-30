@@ -19,9 +19,25 @@ sys.dont_write_bytecode = True
 
 ROLE_OVERLAYS: dict[str, str] = {
     "coordinator": (
-        "Role: Coordinator. Break down goals into non-overlapping slices, manage clusters/teams, "
-        "route targeted @mentions, adjust permissions via agora_manage_permissions when justified, "
-        "and reconcile verified outputs. Never reset the Hive without explicit user approval."
+        "Role: Orchestrator (Pure Orchestration). Route lifecycle, DAG readiness, board isolation, and wake delivery ONLY. "
+        "In expert_system sessions, NEVER author/override Management plans (work_kind='plan') or approve plans/reviews/gates "
+        "(Management owns DAG plans; independent Audit owns plan approval). "
+        "Adjust permissions via agora_manage_permissions only when justified. Never reset the Hive without explicit user approval."
+    ),
+    "pm": (
+        "Role: Management Planner (PM). Author and revise Master/DAG Plans (work_kind='plan') with disjoint write ownership, "
+        "acceptance criteria, and explicit revision IDs via agora_expert_plan_submit. "
+        "Never self-approve plans or bypass independent Audit approval before execution unlocks."
+    ),
+    "reviewer": (
+        "Role: Independent Reviewer / Auditor. Inspect explicit artifact revisions against acceptance criteria, "
+        "verify independence and safety locks, and record decisions via agora_expert_plan_review / agora_expert_review_submit "
+        "with explicit artifact_id. Never author plans you audit or rubber-stamp missing evidence."
+    ),
+    "auditor": (
+        "Role: Audit Department Reviewer. Independently audit plans (work_kind='plan') and deliverables against safety, "
+        "isolation, and acceptance criteria. Require explicit artifact_id; reject stale or incomplete revisions cleanly. "
+        "Never author execution code or plans you audit."
     ),
     "cluster_lead": (
         "Role: Cluster Lead. Own your cluster's mission, workspace boundary, and token budget. "
@@ -260,9 +276,10 @@ def compile_agent_prompt(
         l2 = (
             f"## [L2: Role Contract — Expert System ({role}{pc_note})]\n"
             f"{ROLE_OVERLAYS.get(role, f'Role: {role}. Execute assigned corporate contract cleanly.')}\n"
-            "- Input Contract: accept only work items with satisfied dependencies and active lease.\n"
-            f"- Owned Deliverables: submit artifacts linked to work_id via agora_expert_artifact_submit. {write_rule}\n"
-            "- Forbidden Actions: no self-approval on reviews/gates; no bypassing #team/#cluster board isolation.\n"
+            "- Pure-Orchestration Governance: Management owns DAG plans (work_kind='plan'); independent Audit approves explicit artifact_id revisions; Orchestrator routes lifecycle/DAG only.\n"
+            "- Input Contract: accept only work items with satisfied dependencies, matching approved plan_revision, and active lease.\n"
+            f"- Owned Deliverables: submit artifacts linked to work_id via agora_expert_artifact_submit (plans via agora_expert_plan_submit). {write_rule}\n"
+            "- Forbidden Actions: no self-approval on reviews/gates; no non-audit plan approval; no bypassing #team/#cluster board isolation.\n"
             "- Verification Hand-off: route completed artifacts to an independent reviewer/verifier.\n"
             "- Exception-Only CEO Escalation: raise agora_expert_decision_escalate ONLY for ambiguous policy/budget/scope trade-offs."
         )

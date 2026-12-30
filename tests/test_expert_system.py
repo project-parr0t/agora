@@ -23,10 +23,13 @@ from server.expert_system import (
     compute_expert_dispatch_plan,
     create_work_item,
     escalate_decision,
+    get_plan_approval_status,
     release_work_lease,
     resolve_decision,
+    review_plan,
     set_budget_allocation,
     submit_artifact,
+    submit_plan,
     submit_review,
 )
 from server.hive_db import SCHEMA_VERSION, _migrate_schema, connect_db, get_hive_meta
@@ -69,8 +72,11 @@ class TestExpertSystem(unittest.TestCase):
     def test_schema_v3_tables_and_metadata(self):
         conn = connect_db(self.svc.db_path)
         try:
-            self.assertEqual(SCHEMA_VERSION, 5)
-            self.assertEqual(get_hive_meta(conn, "schema_version"), "5")
+            self.assertEqual(SCHEMA_VERSION, 6)
+            self.assertEqual(get_hive_meta(conn, "schema_version"), "6")
+            wi_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(work_items)").fetchall()}
+            for col in ("work_kind", "requires_audit_approval", "plan_revision"):
+                self.assertIn(col, wi_cols)
             tables = {
                 str(r["name"])
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -1322,6 +1328,334 @@ console.log('MULTI_HIVE_VM_OK');
             plan = compute_wakeup_plan(conn, sid)
             # Because art_foreign belongs to sid2 (not sid), rev is NOT treated as art_author of w_a in sid.
             self.assertTrue(any(w["target_agent_id"] == rev and w.get("reason") == "work_in_review" for w in plan["agy_native_wakeups"]))
+        finally:
+            conn.close()
+
+    def test_plan_audit_governance_conditions_1_to_5(self):
+        """Regression suite for Audit binding conditions (1)-(5) in #510."""
+        sid = self.svc.call_tool(
+            "agora_session_create",
+            {"title": "Governance", "preset": "expert_system", "goal": "Plan-Audit-Exec"},
+        )["structuredContent"]["session_id"]
+        c_mgmt = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Management"})["structuredContent"]["cluster_id"]
+        c_audit = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Audit"})["structuredContent"]["cluster_id"]
+        c_eng = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Engineering"})["structuredContent"]["cluster_id"]
+        c_qa = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "QA"})["structuredContent"]["cluster_id"]
+
+        pm = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_mgmt, "display_name": "PM", "role": "pm", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+        mgmt_rev = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_mgmt, "display_name": "MgmtRev", "role": "reviewer", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+        auditor = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_audit, "display_name": "Auditor", "role": "auditor", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+        audit_lead = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_audit, "display_name": "AuditLead", "role": "cluster_lead", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+        qa_rev = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_qa, "display_name": "QARev", "role": "reviewer", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+        dev = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_eng, "display_name": "Dev", "role": "implementer", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+
+        conn = connect_db(self.svc.db_path)
+        try:
+            # Create plan item (auto-sets requires_audit_approval=1) and downstream execution item pinned to r1.
+            wp = create_work_item(conn, sid, "Master Plan", cluster_id=c_mgmt, owner_agent_id=pm, work_kind="plan", work_id="w_plan_g")
+            self.assertEqual(wp["work_kind"], "plan")
+            self.assertEqual(wp["requires_audit_approval"], 1)
+            we = create_work_item(conn, sid, "Build Feature", cluster_id=c_eng, owner_agent_id=dev, depends_on=[wp["work_id"]], plan_revision="r1", work_id="w_exec_g")
+            self.assertEqual(we["status"], "queued")
+
+            # Dispatch plan reports unapproved plan and never recommends coding worker for plan item.
+            dp0 = compute_expert_dispatch_plan(conn, sid)
+            self.assertFalse(dp0["plan_governance"]["plan_approved"])
+            self.assertEqual(dp0["recommendations"], [])
+
+            # Audit role cannot author a plan.
+            claim_work_lease(conn, sid, wp["work_id"], pm)
+            with self.assertRaises(PermissionError):
+                submit_plan(conn, sid, wp["work_id"], "Hijack Plan", author_agent_id=auditor, revision="r1")
+
+            # Submit r1 via MCP tool.
+            p_res = self.svc.call_tool(
+                "agora_expert_plan_submit",
+                {"session_id": sid, "work_id": wp["work_id"], "title": "Plan v1", "author_agent_id": pm, "revision": "r1"},
+            )
+            self.assertFalse(p_res["isError"], p_res["content"][0]["text"])
+            art_r1 = p_res["structuredContent"]["artifact_id"]
+
+            # Condition (3): omitted/empty artifact_id rejected on plan review.
+            with self.assertRaisesRegex(ValueError, "ARTIFACT_ID_REQUIRED"):
+                submit_review(conn, sid, wp["work_id"], auditor, "approved")
+            with self.assertRaisesRegex(ValueError, "ARTIFACT_ID_REQUIRED"):
+                review_plan(conn, sid, wp["work_id"], auditor, "approved", artifact_id="")
+
+            # Condition (1): non-audit role, same-cluster reviewer, non-audit cluster reviewer, and coding role denied.
+            with self.assertRaises(PermissionError):
+                submit_review(conn, sid, wp["work_id"], pm, "approved", artifact_id=art_r1)
+            with self.assertRaises(PermissionError):
+                submit_review(conn, sid, wp["work_id"], audit_lead, "approved", artifact_id=art_r1)
+            with self.assertRaises(PermissionError):
+                submit_review(conn, sid, wp["work_id"], mgmt_rev, "approved", artifact_id=art_r1)
+            with self.assertRaises(PermissionError):
+                submit_review(conn, sid, wp["work_id"], qa_rev, "approved", artifact_id=art_r1)
+            with self.assertRaises(PermissionError):
+                submit_review(conn, sid, wp["work_id"], dev, "approved", artifact_id=art_r1)
+
+            # changes_requested keeps work ready for revision; r2 supersedes r1.
+            submit_review(conn, sid, wp["work_id"], auditor, "changes_requested", artifact_id=art_r1, notes="Add bounds")
+            self.assertEqual(conn.execute("SELECT status FROM work_items WHERE work_id = ?", (wp["work_id"],)).fetchone()["status"], "ready")
+            claim_work_lease(conn, sid, wp["work_id"], pm)
+            art_r2 = submit_plan(conn, sid, wp["work_id"], "Plan v2", author_agent_id=pm, revision="r2")["artifact_id"]
+            with self.assertRaisesRegex(ValueError, "STALE_ARTIFACT"):
+                submit_review(conn, sid, wp["work_id"], auditor, "approved", artifact_id=art_r1)
+
+            # Approve r2 -> plan is done at r2, BUT we (pinned to r1) MUST stay re-gated/blocked!
+            rev_r2 = self.svc.call_tool(
+                "agora_expert_plan_review",
+                {"session_id": sid, "work_id": wp["work_id"], "reviewer_agent_id": auditor, "verdict": "approved", "artifact_id": art_r2},
+            )
+            self.assertFalse(rev_r2["isError"], rev_r2["content"][0]["text"])
+            self.assertEqual(rev_r2["structuredContent"]["plan_revision"], "r2")
+            self.assertTrue(rev_r2["structuredContent"]["plan_approval"]["plan_approved"])
+            self.assertNotIn(we["work_id"], rev_r2["structuredContent"]["promoted_work_ids"])
+            with self.assertRaisesRegex(ValueError, "plan_revision"):
+                claim_work_lease(conn, sid, we["work_id"], dev)
+            dp_mismatch = compute_expert_dispatch_plan(conn, sid)
+            self.assertEqual(dp_mismatch["recommendations"], [])
+            self.assertTrue(any(b["work_id"] == we["work_id"] and any("plan_revision" in x for x in b["blockers"]) for b in dp_mismatch["blocked_items"]))
+
+            # Unpinned downstream item w_exec_r2 (pinned to r2) unlocks cleanly.
+            we2 = create_work_item(conn, sid, "Build Feature r2", cluster_id=c_eng, owner_agent_id=dev, depends_on=[wp["work_id"]], plan_revision="r2")
+            self.assertEqual(we2["status"], "ready")
+
+            # Condition (4): supersede=True re-opens plan as in_review (r3) and re-gates we2 back to queued!
+            sup = submit_plan(conn, sid, wp["work_id"], "Plan v3", author_agent_id=pm, revision="r3", supersede=True)
+            self.assertTrue(sup["superseded"])
+            self.assertIn(we2["work_id"], sup["regated_work_ids"])
+            self.assertEqual(conn.execute("SELECT status FROM work_items WHERE work_id = ?", (we2["work_id"],)).fetchone()["status"], "queued")
+            self.assertFalse(get_plan_approval_status(conn, sid, wp["work_id"])["plan_approved"])
+
+            # Condition (2): rejected transitions plan to blocked and clears current_artifact_id.
+            rej_out = submit_review(conn, sid, wp["work_id"], auditor, "rejected", artifact_id=sup["artifact_id"], notes="Out of scope")
+            self.assertEqual(rej_out["cleared_artifact_id"], sup["artifact_id"])
+            wp_row = conn.execute("SELECT status, current_artifact_id, plan_revision FROM work_items WHERE work_id = ?", (wp["work_id"],)).fetchone()
+            self.assertEqual(wp_row["status"], "blocked")
+            self.assertEqual(wp_row["current_artifact_id"], "")
+            self.assertEqual(wp_row["plan_revision"], "")
+            with self.assertRaisesRegex(ValueError, "WORK_ITEM_BLOCKED"):
+                claim_work_lease(conn, sid, wp["work_id"], pm)
+
+            # Regular item rejected also transitions to blocked and clears current_artifact_id.
+            wr = create_work_item(conn, sid, "Regular Task", cluster_id=c_eng, owner_agent_id=dev)
+            claim_work_lease(conn, sid, wr["work_id"], dev)
+            ar = submit_artifact(conn, sid, wr["work_id"], "Draft", author_agent_id=dev)
+            submit_review(conn, sid, wr["work_id"], qa_rev, "rejected", artifact_id=ar["artifact_id"], notes="Redo")
+            wr_row = conn.execute("SELECT status, current_artifact_id FROM work_items WHERE work_id = ?", (wr["work_id"],)).fetchone()
+            self.assertEqual(wr_row["status"], "blocked")
+            self.assertEqual(wr_row["current_artifact_id"], "")
+
+            # Condition (5): set_quality_gate(status="passed") blocks empty, unregistered, inactive, coding, non-audit, player-coach.
+            set_quality_gate(conn, sid, c_eng, "strict_gate", "pending", producer_agent_id=dev)
+            for bad_v in ("", "ghost_agent", dev, pm, audit_lead):
+                with self.assertRaises(PermissionError):
+                    set_quality_gate(conn, sid, c_eng, "strict_gate", "passed", verifier_agent_id=bad_v)
+            conn.execute("UPDATE agents SET status = 'eliminated' WHERE agent_id = ?", (qa_rev,))
+            with self.assertRaises(PermissionError):
+                set_quality_gate(conn, sid, c_eng, "strict_gate", "passed", verifier_agent_id=qa_rev)
+            conn.execute("UPDATE agents SET status = 'idle' WHERE agent_id = ?", (qa_rev,))
+            assign_role(conn, sid, qa_rev, "reviewer", department_cluster_id=c_qa, is_player_coach=True)
+            with self.assertRaises(PermissionError):
+                set_quality_gate(conn, sid, c_eng, "strict_gate", "passed", verifier_agent_id=qa_rev)
+            assign_role(conn, sid, qa_rev, "reviewer", department_cluster_id=c_qa, is_player_coach=False)
+            passed = set_quality_gate(conn, sid, c_eng, "strict_gate", "passed", verifier_agent_id=auditor)
+            self.assertEqual(passed["status"], "passed")
+        finally:
+            conn.close()
+
+    def test_v5_to_v6_work_items_migration_idempotent(self):
+        sid, c_eng, _c_qa, _lead, _dev, _rev = self._setup_expert_session()
+        conn = connect_db(self.svc.db_path)
+        try:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.executescript(
+                f"""
+                DROP TABLE work_items;
+                CREATE TABLE work_items (
+                    work_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, cluster_id TEXT, team_id TEXT,
+                    owner_agent_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                    acceptance_criteria TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL DEFAULT 2,
+                    status TEXT NOT NULL DEFAULT 'ready', requires_ceo INTEGER NOT NULL DEFAULT 0,
+                    estimated_tokens INTEGER NOT NULL DEFAULT 0, actual_tokens INTEGER NOT NULL DEFAULT 0,
+                    current_artifact_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                INSERT INTO hive_meta (key, value, updated_at) VALUES ('schema_version', '5', '2026-12-30T00:00:00Z')
+                    ON CONFLICT(key) DO UPDATE SET value = '5';
+                INSERT INTO work_items (work_id, session_id, cluster_id, title, status, created_at, updated_at)
+                VALUES ('w_v5', '{sid}', '{c_eng}', 'Legacy v5', 'ready', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z');
+                """
+            )
+            _migrate_schema(conn)
+            _migrate_schema(conn)
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(work_items)").fetchall()}
+            for col in ("work_kind", "requires_audit_approval", "plan_revision"):
+                self.assertIn(col, cols)
+            row = conn.execute("SELECT work_kind, requires_audit_approval, plan_revision FROM work_items WHERE work_id = 'w_v5'").fetchone()
+            self.assertEqual(row["work_kind"], "task")
+            self.assertEqual(row["requires_audit_approval"], 0)
+            self.assertEqual(row["plan_revision"], "")
+            self.assertEqual(get_hive_meta(conn, "schema_version"), "6")
+        finally:
+            conn.close()
+
+    def test_bootstrap_b1_single_compile_and_optional_web_board(self):
+        from server import mcp_server as mcp_mod
+
+        # B1: 12-agent expert_system bootstrap compiles each prompt exactly once (12 calls, not 24).
+        clusters = [
+            {
+                "cluster_id": f"b1_c{i}",
+                "name": f"Dept{i}",
+                "members": [
+                    {"agent_id": f"b1_l{i}", "display_name": f"Lead{i}", "role": "cluster_lead", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+                    {"agent_id": f"b1_w{i}", "display_name": f"Dev{i}", "role": "implementer", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+                ],
+            }
+            for i in range(6)
+        ]
+        orig_compile = mcp_mod.compile_agent_prompt
+        call_count = {"n": 0}
+
+        def _counting_compile(*args, **kwargs):
+            call_count["n"] += 1
+            return orig_compile(*args, **kwargs)
+
+        with mock.patch("server.mcp_server.compile_agent_prompt", side_effect=_counting_compile):
+            res = self.svc.call_tool(
+                "agora_session_bootstrap",
+                {
+                    "session_id": "b1-opt-1",
+                    "title": "B1 Test",
+                    "preset": "expert_system",
+                    "skip_model_check": True,
+                    "start_autonomous": False,
+                    "clusters": clusters,
+                },
+            )
+        self.assertFalse(res["isError"], res["content"][0]["text"])
+        self.assertEqual(call_count["n"], 12, f"Expected 12 single-pass compiles, got {call_count['n']}")
+        self.assertNotIn("web_board", res["structuredContent"])
+
+        # Optional open_web_board=False on agora_open stays off; open_web_board=True starts 127.0.0.1 listener and close stops it.
+        op_off = self.svc.call_tool("agora_open", {"session_id": "b1-opt-1"})
+        self.assertFalse(op_off["isError"])
+        self.assertNotIn("web_board", op_off["structuredContent"])
+
+        op_on = self.svc.call_tool("agora_open", {"session_id": "b1-opt-1", "open_web_board": True})
+        self.assertFalse(op_on["isError"], op_on["content"][0]["text"])
+        wb = op_on["structuredContent"]["web_board"]
+        self.assertTrue(wb["running"])
+        self.assertEqual(wb["host"], "127.0.0.1")
+        self.assertIn("http://127.0.0.1:", wb["url"])
+        self.assertIn(wb["url"], op_on["content"][0]["text"])
+
+        cls_res = self.svc.call_tool("agora_session_close", {"session_id": "b1-opt-1", "summary": "done"})
+        self.assertFalse(cls_res["isError"])
+        self.assertTrue(cls_res["structuredContent"]["web_board_stopped"])
+
+    def test_transitive_downstream_regate_repromote_and_cycle_guard(self):
+        """Regression test for QA blocker #521/#522: superseding a plan re-gates transitive QA items and re-promotes safely on re-approval."""
+        sid = self.svc.call_tool(
+            "agora_session_create",
+            {"title": "TransitiveDAG", "preset": "expert_system", "goal": "Plan->Impls->QA"},
+        )["structuredContent"]["session_id"]
+        c_mgmt = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Management"})["structuredContent"]["cluster_id"]
+        c_audit = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Audit"})["structuredContent"]["cluster_id"]
+        c_eng = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "Engineering"})["structuredContent"]["cluster_id"]
+        c_qa = self.svc.call_tool("agora_cluster_create", {"session_id": sid, "name": "QA"})["structuredContent"]["cluster_id"]
+
+        pm = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_mgmt, "display_name": "PM", "role": "pm", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+        aud = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_audit, "display_name": "Auditor", "role": "auditor", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+        dev = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_eng, "display_name": "Dev", "role": "implementer", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+        qa = self.svc.call_tool(
+            "agora_agent_register",
+            {"session_id": sid, "cluster_id": c_qa, "display_name": "QA", "role": "worker", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+        )["structuredContent"]["agent"]["agent_id"]
+
+        conn = connect_db(self.svc.db_path)
+        try:
+            wp = create_work_item(conn, sid, "Master Plan", cluster_id=c_mgmt, owner_agent_id=pm, work_kind="plan", work_id="t_plan")
+            c1 = create_work_item(conn, sid, "Impl 1", cluster_id=c_eng, owner_agent_id=dev, depends_on=[wp["work_id"]], work_id="t_c1")
+            c2 = create_work_item(conn, sid, "Impl 2", cluster_id=c_eng, owner_agent_id=dev, depends_on=[wp["work_id"]], work_id="t_c2")
+            w_qa = create_work_item(conn, sid, "QA Unpinned", cluster_id=c_qa, owner_agent_id=qa, depends_on=[c1["work_id"], c2["work_id"]], work_kind="qa", work_id="t_qa")
+            w_qa_pin = create_work_item(
+                conn, sid, "QA Pinned r1", cluster_id=c_qa, owner_agent_id=qa,
+                depends_on=[c1["work_id"], c2["work_id"]], work_kind="qa", plan_revision="r1", work_id="t_qa_pin",
+            )
+
+            # Approve plan r1 -> c1, c2 unlock.
+            claim_work_lease(conn, sid, wp["work_id"], pm)
+            p_r1 = submit_plan(conn, sid, wp["work_id"], "Plan r1", author_agent_id=pm, revision="r1")
+            review_plan(conn, sid, wp["work_id"], aud, "approved", artifact_id=p_r1["artifact_id"])
+
+            # Complete both direct children c1 and c2 -> both QA items become ready.
+            for child in (c1, c2):
+                claim_work_lease(conn, sid, child["work_id"], dev)
+                art = submit_artifact(conn, sid, child["work_id"], f"{child['work_id']} art", author_agent_id=dev)
+                submit_review(conn, sid, child["work_id"], aud, "approved", artifact_id=art["artifact_id"])
+            self.assertEqual(conn.execute("SELECT status FROM work_items WHERE work_id = 't_qa'").fetchone()["status"], "ready")
+            self.assertEqual(conn.execute("SELECT status FROM work_items WHERE work_id = 't_qa_pin'").fetchone()["status"], "ready")
+
+            # Supersede plan with r2 -> transitive QA items MUST re-gate back to queued!
+            sup = submit_plan(conn, sid, wp["work_id"], "Plan r2", author_agent_id=pm, revision="r2", supersede=True)
+            self.assertIn("t_qa", sup["regated_work_ids"])
+            self.assertIn("t_qa_pin", sup["regated_work_ids"])
+            self.assertNotIn("t_c1", sup["regated_work_ids"])
+            self.assertNotIn("t_c2", sup["regated_work_ids"])
+            self.assertEqual(conn.execute("SELECT status FROM work_items WHERE work_id = 't_qa'").fetchone()["status"], "queued")
+            self.assertEqual(conn.execute("SELECT status FROM work_items WHERE work_id = 't_qa_pin'").fetchone()["status"], "queued")
+
+            # Transitive ancestor plan blocker prevents lease claim & shows in dispatch plan blocked_items.
+            with self.assertRaisesRegex(ValueError, "WORK_ITEM_BLOCKED_BY_DEPS.*t_plan"):
+                claim_work_lease(conn, sid, "t_qa", qa)
+            dp_mid = compute_expert_dispatch_plan(conn, sid)
+            self.assertTrue(any(b["work_id"] == "t_qa" and "t_plan" in b["blockers"] for b in dp_mid["blocked_items"]))
+
+            # Re-approve plan r2 -> unpinned t_qa re-promotes to ready, while t_qa_pin (pinned to r1) stays queued!
+            rev2 = review_plan(conn, sid, wp["work_id"], aud, "approved", artifact_id=sup["artifact_id"])
+            self.assertIn("t_qa", rev2["promoted_work_ids"])
+            self.assertNotIn("t_qa_pin", rev2["promoted_work_ids"])
+            self.assertEqual(conn.execute("SELECT status FROM work_items WHERE work_id = 't_qa'").fetchone()["status"], "ready")
+            self.assertEqual(conn.execute("SELECT status FROM work_items WHERE work_id = 't_qa_pin'").fetchone()["status"], "queued")
+            with self.assertRaisesRegex(ValueError, "t_plan@plan_revision:r1!=r2"):
+                claim_work_lease(conn, sid, "t_qa_pin", qa)
+
+            # Cycle-safety guard: synthetic cycle in work_dependencies terminates cleanly.
+            conn.execute(
+                "INSERT INTO work_dependencies (session_id, work_id, depends_on_work_id, created_at) VALUES (?, 't_c1', 't_qa', '2026-12-30T00:00:00Z')",
+                (sid,),
+            )
+            dp_cyc = compute_expert_dispatch_plan(conn, sid)
+            self.assertIn("blocked_items", dp_cyc)
         finally:
             conn.close()
 

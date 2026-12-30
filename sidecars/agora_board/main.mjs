@@ -6,9 +6,9 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 
@@ -42,6 +42,43 @@ function resolveSidecarApiPath() {
 }
 
 let cachedPythonBin = '';
+function _isUsablePythonFile(filePath) {
+  if (!filePath) return false;
+  if (process.platform === 'win32' && /\\microsoft\\windowsapps\\/i.test(filePath)) return false;
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size === 0) return false;
+    if (process.platform !== 'win32') accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function _findPythonOnPath(cand) {
+  if (isAbsolute(cand) || cand.includes('/') || cand.includes('\\')) {
+    return _isUsablePythonFile(cand) ? cand : '';
+  }
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  if (!pathEnv) return '';
+  const dirs = pathEnv.split(delimiter).filter(Boolean);
+  const hasExt = process.platform === 'win32' && /\.[A-Za-z0-9]+$/.test(cand);
+  const exts = process.platform === 'win32'
+    ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
+    : [''];
+  for (const rawDir of dirs) {
+    const dirClean = rawDir.replace(/^"+|"+$/g, '');
+    if (!dirClean) continue;
+    if (process.platform === 'win32' && /\\microsoft\\windowsapps(?:\\|$)/i.test(dirClean)) continue;
+    const names = hasExt ? [cand] : exts.map((ext) => cand + ext);
+    for (const name of names) {
+      const full = join(dirClean, name);
+      if (_isUsablePythonFile(full)) return full;
+    }
+  }
+  return '';
+}
+
 function resolvePythonBin() {
   if (cachedPythonBin) return cachedPythonBin;
   const candidates = [
@@ -51,6 +88,14 @@ function resolvePythonBin() {
       ? ['python', 'py', 'python3']
       : ['python3', 'python']),
   ].filter(Boolean);
+  // Fast non-spawning PATH scan first (avoids ~80ms blocking execFileSync('--version')).
+  for (const cand of candidates) {
+    const found = _findPythonOnPath(cand);
+    if (found) {
+      cachedPythonBin = found;
+      return found;
+    }
+  }
   for (const cand of candidates) {
     try {
       execFileSync(cand, ['--version'], { stdio: 'ignore', timeout: 3000, windowsHide: true });

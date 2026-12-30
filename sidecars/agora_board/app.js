@@ -1385,13 +1385,16 @@
     replay.idx += 1;
     renderGraph();
     const stepPost = all[replay.idx - 1];
-    if (String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight') {
+    const stepPreset = String(state.snap?.session?.preset || '').toLowerCase();
+    if (stepPreset === 'dogfight') {
       if (stepPost && dfInfo(stepPost)) {
         window.AgoraHive?.triggerCombatPost?.(stepPost, { inspect: false });
       } else {
         state.dfActiveSeq = stepPost ? Number(stepPost.seq) : null;
         window.AgoraHive?.syncDogfightReplay?.(stepPost);
       }
+    } else if (stepPreset === 'expert_system') {
+      window.AgoraHive?.syncOrgReplay?.(stepPost);
     }
     if (replay.idx >= all.length) { replayStop(); renderGraph(); return; }
     replay.timer = setTimeout(replayTick, replayDelay(all, replay.idx));
@@ -1402,12 +1405,15 @@
     const max = all.length;
     replay.idx = Math.max(0, Math.min(idx, max));
     const stepPost = replay.idx > 0 ? all[replay.idx - 1] : null;
-    if (String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight') {
+    const stepPreset = String(state.snap?.session?.preset || '').toLowerCase();
+    if (stepPreset === 'dogfight') {
       state.dfActiveSeq = stepPost ? Number(stepPost.seq) : null;
       window.AgoraHive?.syncDogfightReplay?.(stepPost);
+    } else if (stepPreset === 'expert_system') {
+      window.AgoraHive?.syncOrgReplay?.(stepPost);
     }
     renderGraph();
-    if (String(state.snap?.session?.preset || '').toLowerCase() === 'dogfight') renderSideFeed();
+    if (stepPreset === 'dogfight') renderSideFeed();
   }
   function replayToggle() {
     if (replay.playing) { replayStop(); renderGraph(); return; }
@@ -1424,6 +1430,7 @@
     state.dfActiveSeq = null;
     if (redraw && state.snap && state.tab === 'graph') {
       window.AgoraHive?.resetDogfightLive?.();
+      window.AgoraHive?.resetOrgLive?.();
       renderGraph();
       renderSideFeed();
     }

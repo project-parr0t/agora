@@ -634,6 +634,55 @@ class TestUiAndSidecar(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"Node regression check failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
 
+    def test_mcp_launcher_buffered_tools_list_and_sidecar_build_id_cache(self):
+        from unittest import mock
+        from server import mcp_launcher, sidecar_api
+
+        # 1. Buffered mcp_launcher handles full tools/list JSON payload cleanly.
+        wh = mcp_launcher._WorkerHandle(["--data-dir", self.tmp.name])
+        init_msg = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+        }
+        try:
+            wh._spawn(None)
+            init_resp = wh._roundtrip(init_msg)
+            self.assertIn("result", init_resp)
+            tools_resp = wh.forward({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, init_msg)
+            self.assertIn("result", tools_resp)
+            self.assertGreaterEqual(len(tools_resp["result"]["tools"]), 50)
+        finally:
+            wh.close()
+
+        # 2. sidecar_api._get_plugin_build_id caches within TTL window.
+        with mock.patch.object(sidecar_api, "compute_plugin_build_id", return_value="abc123def456") as m_bid:
+            sidecar_api._BUILD_ID_CACHE = (0.0, "")
+            self.assertEqual(sidecar_api._get_plugin_build_id(force=True), "abc123def456")
+            self.assertEqual(sidecar_api._get_plugin_build_id(), "abc123def456")
+            self.assertEqual(m_bid.call_count, 1)
+            sidecar_api._BUILD_ID_CACHE = (0.0, "")
+
+        # 3. main.mjs resolvePythonBin resolves real Python without blocking execFileSync when present on PATH.
+        src = (SIDECAR_DIR / "main.mjs").read_text(encoding="utf-8")
+        fn_code = src[src.index("let cachedPythonBin"):src.index("function resolveDataDir")]
+        node_script = (
+            "const assert = require('node:assert/strict');\n"
+            "const { accessSync, constants, statSync } = require('node:fs');\n"
+            "const { delimiter, isAbsolute, join } = require('node:path');\n"
+            "let execCalls = 0;\n"
+            "const execFileSync = () => { execCalls++; throw new Error('must not spawn on fast PATH hit'); };\n"
+            + fn_code
+            + "\nconst resolved = resolvePythonBin();\n"
+            "assert.ok(resolved && resolved.length > 0);\n"
+            "assert.equal(execCalls, 0, 'expected fast non-spawning PATH resolution');\n"
+            "if (process.platform === 'win32') assert.equal(/\\\\microsoft\\\\windowsapps\\\\/i.test(resolved), false);\n"
+            "console.log('FAST_PY_OK:' + resolved);\n"
+        )
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, f"resolvePythonBin check failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

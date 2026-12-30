@@ -67,7 +67,7 @@ class _WorkerHandle:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
-            bufsize=0,
+            bufsize=-1,
         )
         self.build_id = self.current_build_id(force=True)
         if init_msg is not None:

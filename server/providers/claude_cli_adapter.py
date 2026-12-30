@@ -12,7 +12,7 @@ import tempfile
 import time
 from typing import Any
 
-from .base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, models_match, write_receipt
+from .base import ModelInfo, ProviderAdapter, ProviderStatus, ProviderTurnResult, cached_which, models_match, write_receipt
 
 sys.dont_write_bytecode = True
 
@@ -43,8 +43,8 @@ def _reserve_isolated_dir(parent_dir: Path | None = None) -> Path:
 def _find_claude_bin() -> str | None:
     override = os.environ.get("AGORA_CLAUDE_BIN", "").strip()
     if override:
-        return shutil.which(override)
-    return shutil.which("claude")
+        return cached_which(override)
+    return cached_which("claude")
 
 
 def _collect_models(config: dict[str, Any]) -> list[ModelInfo]:
@@ -111,11 +111,16 @@ class ClaudeCliAdapter(ProviderAdapter):
             )
 
         try:
+            probe_timeout = float(os.environ.get("AGORA_CLAUDE_PROBE_TIMEOUT_SEC", "5.0"))
+        except ValueError:
+            probe_timeout = 5.0
+        probe_timeout = max(0.5, min(10.0, probe_timeout))
+        try:
             proc = subprocess.run(
                 [binary, "auth", "status"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=probe_timeout,
                 shell=False,
                 check=False,
             )

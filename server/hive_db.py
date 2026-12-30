@@ -14,7 +14,7 @@ from typing import Any, Iterator
 
 sys.dont_write_bytecode = True
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS hive_meta (
@@ -355,6 +355,9 @@ CREATE TABLE IF NOT EXISTS work_items (
     estimated_tokens INTEGER NOT NULL DEFAULT 0,
     actual_tokens INTEGER NOT NULL DEFAULT 0,
     current_artifact_id TEXT NOT NULL DEFAULT '',
+    work_kind TEXT NOT NULL DEFAULT 'task',
+    requires_audit_approval INTEGER NOT NULL DEFAULT 0,
+    plan_revision TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
@@ -845,6 +848,15 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             WHERE current_artifact_id = ''
             """
         )
+    if "work_kind" not in wi_cols:
+        conn.execute("ALTER TABLE work_items ADD COLUMN work_kind TEXT NOT NULL DEFAULT 'task'")
+    if "requires_audit_approval" not in wi_cols:
+        conn.execute("ALTER TABLE work_items ADD COLUMN requires_audit_approval INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "UPDATE work_items SET requires_audit_approval = 1 WHERE work_kind IN ('plan', 'audit')"
+        )
+    if "plan_revision" not in wi_cols:
+        conn.execute("ALTER TABLE work_items ADD COLUMN plan_revision TEXT NOT NULL DEFAULT ''")
 
     conn.execute(
         """

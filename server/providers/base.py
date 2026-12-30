@@ -4,13 +4,51 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sys
+import threading
+import time
 from typing import Any
 
 sys.dont_write_bytecode = True
+
+
+_WHICH_CACHE_LOCK = threading.Lock()
+_WHICH_CACHE: dict[tuple[str, str, str], tuple[float, str | None]] = {}
+
+
+def clear_which_cache() -> None:
+    """Clear the cached PATH lookup table (useful for tests or env changes)."""
+    with _WHICH_CACHE_LOCK:
+        _WHICH_CACHE.clear()
+
+
+def cached_which(name: str, *, ttl_sec: float = 30.0) -> str | None:
+    """TTL-cached shutil.which keyed on (name, PATH, PATHEXT) to avoid repeated Windows PATH scans."""
+    key_name = (name or "").strip()
+    if not key_name:
+        return None
+    path_env = os.environ.get("PATH", "")
+    pathext_env = os.environ.get("PATHEXT", "")
+    cache_key = (key_name, path_env, pathext_env)
+    now = time.monotonic()
+    with _WHICH_CACHE_LOCK:
+        cached = _WHICH_CACHE.get(cache_key)
+        if cached is not None:
+            expires_at, hit = cached
+            if now < expires_at:
+                if hit is None or os.path.isfile(hit):
+                    return hit
+    found = shutil.which(key_name)
+    with _WHICH_CACHE_LOCK:
+        if len(_WHICH_CACHE) > 64:
+            _WHICH_CACHE.clear()
+        _WHICH_CACHE[cache_key] = (now + max(0.0, float(ttl_sec)), found)
+    return found
 
 
 class ProviderUnavailableError(RuntimeError):
