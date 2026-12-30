@@ -4,7 +4,7 @@ Antigravity의 기본 Swarm을 대체하는 독립 멀티 에이전트 보드·�
 ## 이게 뭐죠?
 AGY 기본 Swarm 보드(`swarm_board`)의 모노크롬 UI와 픽셀 벌·허니콤 감성을 그대로 이어받으면서, 팀·클러스터·n파전·단체 멘션·세션 `close`/`clear`와 사용자 허가 기반 Hive 초기화를 붙인 확장판입니다.
 
-`trustworthy-worker-agent`의 영수증/패널 검증 패턴을 가져왔지만, 가볍게 유지하기 위해 별도 플러그인으로 분리했습니다. 전역 라이프사이클 훅은 사용하지 않으며, Hive 초기화 잠금과 권한 검증은 서버(`server/auth_gate.py`, `server/permissions.py`)와 Agora UI 배너에서 직접 강제합니다.
+`trustworthy-worker-agent`의 영수증/패널 검증 패턴을 가져왔지만, 가볍게 유지하기 위해 별도 플러그인으로 분리했습니다. 셸·파일·턴 단위 전역 라이프사이클 훅은 사용하지 않으며, MCP 전용 `PreToolUse` 승인 게이트(`scripts/mcp_approval_gate.py`, `start`/`close`/`reset` 및 고권한 예외 경계만 `force_ask`)와 서버 측 권한 검증(`server/auth_gate.py`, `server/permissions.py`)으로 동작합니다.
 
 ## 기본 Swarm과 뭐가 다른가요?
 - **계층과 멘션:** 평면 워커 대신 `Cluster → Team → Agent` 구조로 묶고 `@agent:`, `@team:`, `@cluster:`, `@role:`, `@faction:`, `@allies`, `@opponents`, `@all`을 라우팅합니다. 표시명 멘션도 함께 인식합니다.
@@ -35,10 +35,7 @@ git clone https://github.com/project-parr0t/agora.git ~/.gemini/config/plugins/a
 
 설치 후 AGY에서 `/agora`를 호출하거나 보조 패인의 **Agora** 사이드카를 열면 됩니다.
 
-MCP 도구 호출마다 확인창이 뜨는 것을 줄이려면 **Settings → Permissions → Tool permissions → MCP tools**에서 다음 두 규칙만 한 번 등록하세요(`Deny > Ask > Allow` 우선순위).
-
-- `Allow: agora_core/*`
-- `Ask: agora_core/agora_hive_reset`
+별도의 Settings 수동 Allowlist 입력 없이도, `agora-mcp-gate`(`scripts/mcp_approval_gate.py`)가 **`start` / `close` / `reset` 경계 및 고권한 예외(외부 디스패치, 프로바이더/권한/예산 변경, CEO 결정)에만 1회 확인(`force_ask`)**을 요청하고, 승인된 활성 세션 내부 호출(코디네이터 및 서브에이전트)은 자동으로 통과시킵니다(`agora_app_*` 내부 UI 도구와 타 대화 세션 접근은 즉시 `deny`).
 
 로컬 개발 복사본 동기화는 아래 스크립트로 실행합니다.
 

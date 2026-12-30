@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -80,6 +81,85 @@ def _api_key() -> str:
     )
 
 
+_STREAM_CTX = threading.local()
+
+
+class _AbortWatchdog:
+    """Interrupts an active HTTP socket cleanly on cancel_event or deadline without SocketIO timeout corruption."""
+
+    def __init__(
+        self,
+        conn: http.client.HTTPConnection,
+        *,
+        cancel_event: threading.Event | None = None,
+        deadline_monotonic: float | None = None,
+    ) -> None:
+        self._conn = conn
+        self._cancel_event = cancel_event
+        self._deadline = deadline_monotonic
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self.abort_reason = ""
+        self._thread: threading.Thread | None = None
+
+    def capture_sock(self, sock: socket.socket | None) -> None:
+        if sock is None:
+            return
+        with self._lock:
+            self._sock = sock
+
+    def start(self) -> None:
+        if self._cancel_event is None and self._deadline is None:
+            return
+        self._thread = threading.Thread(target=self._run, name="agora-ocx-watchdog", daemon=True)
+        self._thread.start()
+
+    def _trip(self, reason: str) -> None:
+        self.abort_reason = reason
+        with self._lock:
+            s = self._sock or self._conn.sock
+        if s is not None:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+    def _run(self) -> None:
+        while not self._done.is_set():
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                self._trip("CANCELLED: autonomous runner stopped.")
+                return
+            if self._deadline is not None:
+                rem = self._deadline - time.monotonic()
+                if rem <= 0:
+                    self._trip("DEADLINE_EXCEEDED: max_runtime_sec reached.")
+                    return
+                wait_s = min(0.15, rem)
+            else:
+                wait_s = 0.15
+            if self._cancel_event is not None:
+                if self._cancel_event.wait(wait_s):
+                    self._trip("CANCELLED: autonomous runner stopped.")
+                    return
+            else:
+                if self._done.wait(wait_s):
+                    return
+
+    def stop(self) -> None:
+        self._done.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+
+
 def _http_json(
     method: str,
     full_url: str,
@@ -87,9 +167,15 @@ def _http_json(
     body: dict[str, Any] | None = None,
     timeout: float = 5.0,
 ) -> tuple[int, dict[str, Any]]:
+    want_stream = bool(body.get("stream")) if isinstance(body, dict) else False
+    cancel_event = getattr(_STREAM_CTX, "cancel_event", None)
+    deadline_monotonic = getattr(_STREAM_CTX, "deadline_monotonic", None)
     parsed = urlsplit(full_url)
     client_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-    headers = {"Accept": "application/json"}
+    headers = {
+        "Accept": "text/event-stream, application/json" if want_stream else "application/json",
+        "Connection": "close",
+    }
     encoded: bytes | None = None
     if body is not None:
         encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -97,24 +183,362 @@ def _http_json(
     key = _api_key()
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    conn = client_cls(parsed.hostname, parsed.port, timeout=timeout)
-    try:
-        target = parsed.path or "/"
-        if parsed.query:
-            target = f"{target}?{parsed.query}"
-        conn.request(method, target, body=encoded, headers=headers)
-        resp = conn.getresponse()
-        raw = resp.read(MAX_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise ValueError("OpenCodex response exceeded size cap.")
-        text = raw.decode("utf-8", errors="replace")
+    def _exec_http() -> tuple[int, dict[str, Any]]:
+        conn = client_cls(parsed.hostname, parsed.port, timeout=timeout)
+        resp: http.client.HTTPResponse | None = None
+        captured_sock: list[socket.socket | None] = [None]
+        active_conn[0] = conn
+        active_sock_ref[0] = captured_sock
         try:
-            data = json.loads(text) if text.strip() else {}
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+            conn.connect()
+            captured_sock[0] = conn.sock
+            if aborted_reason[0]:
+                return 0, {"_abort": aborted_reason[0]}
+            conn.request(method, target, body=encoded, headers=headers)
+            resp = conn.getresponse()
+            rsock = getattr(getattr(resp, "fp", None), "raw", None)
+            if rsock is not None and getattr(rsock, "_sock", None) is not None:
+                captured_sock[0] = rsock._sock
+            if aborted_reason[0]:
+                return 0, {"_abort": aborted_reason[0]}
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            if want_stream and resp.status < 400 and "text/event-stream" in ctype:
+                if api_kind == "chat":
+                    rebuilt = _reconstruct_chat_sse(resp, fallback_model, watchdog=wd_proxy)
+                else:
+                    rebuilt = _reconstruct_responses_sse(resp, fallback_model, watchdog=wd_proxy)
+                if aborted_reason[0]:
+                    return 0, {"_abort": aborted_reason[0]}
+                if isinstance(rebuilt.get("_abort"), str):
+                    return 0, rebuilt
+                if rebuilt.get("status") == "failed" and isinstance(rebuilt.get("error"), dict):
+                    return 502, rebuilt
+                return resp.status, rebuilt
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+            if aborted_reason[0]:
+                return 0, {"_abort": aborted_reason[0]}
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise ValueError("OpenCodex response exceeded size cap.")
+            text = raw.decode("utf-8", errors="replace")
+            try:
+                data = json.loads(text) if text.strip() else {}
+            except ValueError:
+                data = {"raw_text": text[:500]}
+            return resp.status, data if isinstance(data, dict) else {"data": data}
+        except (OSError, ValueError, http.client.HTTPException):
+            if aborted_reason[0]:
+                return 0, {"_abort": aborted_reason[0]}
+            raise
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    api_kind = getattr(_STREAM_CTX, "api_kind", "chat" if parsed.path.rstrip("/").endswith("/chat/completions") else "responses")
+    fallback_model = getattr(_STREAM_CTX, "fallback_model", str((body or {}).get("model") or ""))
+    aborted_reason: list[str] = [""]
+    active_conn: list[http.client.HTTPConnection | None] = [None]
+    active_sock_ref: list[list[socket.socket | None]] = [[None]]
+
+    class _ReasonProxy:
+        @property
+        def abort_reason(self) -> str:
+            return aborted_reason[0]
+
+    wd_proxy = _ReasonProxy()
+
+    def _force_close() -> None:
+        s = active_sock_ref[0][0]
+        c = active_conn[0]
+        if s is not None:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    if cancel_event is None and deadline_monotonic is None:
+        return _exec_http()
+
+    done = threading.Event()
+    box: dict[str, Any] = {}
+
+    def _runner() -> None:
+        try:
+            box["result"] = _exec_http()
+        except BaseException as exc:
+            box["exc"] = exc
+        finally:
+            done.set()
+
+    th = threading.Thread(target=_runner, name="agora-ocx-http", daemon=True)
+    th.start()
+    while not done.is_set():
+        if cancel_event is not None and cancel_event.is_set():
+            aborted_reason[0] = "CANCELLED: autonomous runner stopped."
+            _force_close()
+            return 0, {"_abort": aborted_reason[0]}
+        if deadline_monotonic is not None:
+            rem = deadline_monotonic - time.monotonic()
+            if rem <= 0:
+                aborted_reason[0] = "DEADLINE_EXCEEDED: max_runtime_sec reached."
+                _force_close()
+                return 0, {"_abort": aborted_reason[0]}
+            wait_s = min(0.1, rem)
+        else:
+            wait_s = 0.1
+        if cancel_event is not None:
+            if cancel_event.wait(wait_s):
+                aborted_reason[0] = "CANCELLED: autonomous runner stopped."
+                _force_close()
+                return 0, {"_abort": aborted_reason[0]}
+        else:
+            done.wait(wait_s)
+    if "exc" in box:
+        if aborted_reason[0]:
+            return 0, {"_abort": aborted_reason[0]}
+        raise box["exc"]
+    return box["result"]
+
+
+def _iter_sse_events_checked(
+    resp: http.client.HTTPResponse,
+    *,
+    watchdog: _AbortWatchdog | None = None,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+):
+    """Yield (event_name, data_str) using chunk-decoded resp.readline() without mutating socket timeouts."""
+    cur_event = ""
+    data_lines: list[str] = []
+    bytes_seen = 0
+    while True:
+        if watchdog is not None and watchdog.abort_reason:
+            yield "_abort", watchdog.abort_reason
+            return
+        rem_bytes = max_bytes - bytes_seen
+        if rem_bytes < 0:
+            raise ValueError("OpenCodex SSE stream exceeded size cap.")
+        raw_line = resp.readline(rem_bytes + 1)
+        if watchdog is not None and watchdog.abort_reason:
+            yield "_abort", watchdog.abort_reason
+            return
+        if not raw_line:
+            if data_lines:
+                yield cur_event, "\n".join(data_lines)
+            return
+        bytes_seen += len(raw_line)
+        if bytes_seen > max_bytes:
+            raise ValueError("OpenCodex SSE stream exceeded size cap.")
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if not line:
+            if data_lines:
+                yield cur_event, "\n".join(data_lines)
+                cur_event = ""
+                data_lines = []
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            cur_event = line[6:].strip()
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+            continue
+
+
+def _reconstruct_responses_sse(
+    resp: http.client.HTTPResponse,
+    fallback_model: str,
+    *,
+    watchdog: _AbortWatchdog | None = None,
+) -> dict[str, Any]:
+    content_parts: list[str] = []
+    done_items: dict[str, dict[str, Any]] = {}
+    item_order: list[str] = []
+    completed_resp: dict[str, Any] | None = None
+    incomplete_resp: dict[str, Any] | None = None
+    model_name = fallback_model
+    usage: dict[str, Any] = {}
+    for sse_event, data_str in _iter_sse_events_checked(resp, watchdog=watchdog):
+        if sse_event == "_abort":
+            return {"_abort": data_str}
+        if data_str.strip() == "[DONE]":
+            break
+        if sse_event in ("response.failed", "error"):
+            try:
+                err_parsed = json.loads(data_str)
+            except ValueError:
+                err_parsed = {"message": data_str[:500]}
+            err_obj = (
+                err_parsed.get("error")
+                if isinstance(err_parsed, dict) and isinstance(err_parsed.get("error"), dict)
+                else (err_parsed if isinstance(err_parsed, dict) else {"message": str(err_parsed)[:500]})
+            )
+            return {"error": err_obj, "status": "failed"}
+        try:
+            evt = json.loads(data_str)
         except ValueError:
-            data = {"raw_text": text[:500]}
-        return resp.status, data if isinstance(data, dict) else {"data": data}
-    finally:
-        conn.close()
+            continue
+        if not isinstance(evt, dict):
+            continue
+        etype = str(evt.get("type") or sse_event or "")
+        if etype in ("response.failed", "error"):
+            err_obj = evt.get("error") or (evt.get("response") or {}).get("error") or evt
+            return {"error": err_obj if isinstance(err_obj, dict) else {"message": str(err_obj)}, "status": "failed"}
+        if etype == "response.incomplete":
+            robj = evt.get("response")
+            incomplete_resp = robj if isinstance(robj, dict) else evt
+            if isinstance(robj, dict) and isinstance(robj.get("usage"), dict):
+                usage = robj["usage"]
+            break
+        if etype == "response.output_text.delta":
+            piece = str(evt.get("delta") or "")
+            if piece:
+                content_parts.append(piece)
+        elif etype == "response.output_item.done":
+            item = evt.get("item")
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                iid = str(item.get("id") or item.get("call_id") or f"idx_{evt.get('output_index', len(item_order))}")
+                if iid not in done_items:
+                    item_order.append(iid)
+                done_items[iid] = dict(item)
+        elif etype == "response.created":
+            robj = evt.get("response")
+            if isinstance(robj, dict) and robj.get("model"):
+                model_name = str(robj["model"])
+        elif etype == "response.completed":
+            robj = evt.get("response")
+            if isinstance(robj, dict):
+                completed_resp = robj
+                if robj.get("model"):
+                    model_name = str(robj["model"])
+                if isinstance(robj.get("usage"), dict):
+                    usage = robj["usage"]
+                break
+
+    if incomplete_resp is not None:
+        details = incomplete_resp.get("incomplete_details") or {}
+        return {
+            "status": "failed",
+            "error": {"type": "response_incomplete", "reason": details.get("reason", "unknown")},
+            "usage": usage,
+        }
+
+    if completed_resp is None:
+        return {
+            "status": "failed",
+            "error": {"type": "stream_truncated", "message": "Responses SSE ended before response.completed."},
+            "usage": usage,
+        }
+
+    out_obj = dict(completed_resp)
+    if model_name and not out_obj.get("model"):
+        out_obj["model"] = model_name
+    if content_parts and not _extract_responses_text(out_obj):
+        out_obj["output_text"] = "".join(content_parts)
+    if not out_obj.get("output") and item_order:
+        out_obj["output"] = [done_items[iid] for iid in item_order if iid in done_items]
+    return out_obj
+
+
+def _reconstruct_chat_sse(
+    resp: http.client.HTTPResponse,
+    fallback_model: str,
+    *,
+    watchdog: _AbortWatchdog | None = None,
+) -> dict[str, Any]:
+    content_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    model_name = fallback_model
+    usage: dict[str, Any] = {}
+    finish_reason = None
+    saw_done = False
+    for sse_event, data_str in _iter_sse_events_checked(resp, watchdog=watchdog):
+        if sse_event == "_abort":
+            return {"_abort": data_str}
+        if data_str.strip() == "[DONE]":
+            saw_done = True
+            break
+        if sse_event in ("error", "response.failed"):
+            try:
+                err_parsed = json.loads(data_str)
+            except ValueError:
+                err_parsed = {"message": data_str[:500]}
+            err_obj = (
+                err_parsed.get("error")
+                if isinstance(err_parsed, dict) and isinstance(err_parsed.get("error"), dict)
+                else (err_parsed if isinstance(err_parsed, dict) else {"message": str(err_parsed)[:500]})
+            )
+            return {"status": "failed", "error": err_obj, "usage": usage}
+        try:
+            evt = json.loads(data_str)
+        except ValueError:
+            continue
+        if not isinstance(evt, dict):
+            continue
+        if sse_event in ("error", "response.failed") or evt.get("type") in ("error", "response.failed") or isinstance(evt.get("error"), dict):
+            err_obj = evt.get("error") if isinstance(evt.get("error"), dict) else {"message": str(evt)}
+            return {"status": "failed", "error": err_obj, "usage": usage}
+        if evt.get("model"):
+            model_name = str(evt["model"])
+        if isinstance(evt.get("usage"), dict):
+            usage = evt["usage"]
+        choices = evt.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            ch0 = choices[0]
+            if ch0.get("finish_reason") is not None:
+                finish_reason = ch0.get("finish_reason")
+            delta = ch0.get("delta") or {}
+            if delta.get("content"):
+                content_parts.append(str(delta["content"]))
+            for tcd in delta.get("tool_calls") or []:
+                if not isinstance(tcd, dict):
+                    continue
+                idx = int(tcd.get("index", 0))
+                entry = tool_calls_by_idx.setdefault(
+                    idx,
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if tcd.get("id"):
+                    entry["id"] = str(tcd["id"])
+                if tcd.get("type"):
+                    entry["type"] = str(tcd["type"])
+                fn = tcd.get("function") or {}
+                if fn.get("name"):
+                    entry["function"]["name"] += str(fn["name"])
+                if fn.get("arguments"):
+                    entry["function"]["arguments"] += str(fn["arguments"])
+    if finish_reason is None and not saw_done:
+        return {
+            "status": "failed",
+            "error": {"type": "stream_truncated", "message": "Chat SSE ended prematurely without finish_reason or [DONE]."},
+            "usage": usage,
+        }
+    msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+    if tool_calls_by_idx:
+        msg["tool_calls"] = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
+    return {
+        "model": model_name,
+        "choices": [{"message": msg, "finish_reason": finish_reason}],
+        "usage": usage,
+    }
 
 
 def _extract_responses_text(data: dict[str, Any]) -> str:
@@ -364,6 +788,7 @@ class OpenCodexAdapter(ProviderAdapter):
 
         timeout = float(config.get("timeout_sec") or 180)
         api_mode = str(config.get("api_mode") or "auto").lower()
+        use_stream = bool(config.get("stream", True))
         root = Path(workspace_root).resolve() if workspace_root else Path.cwd()
         use_responses = api_mode in ("auto", "responses")
         cache_key = session_handle or f"agora-{model_id}"
@@ -376,7 +801,12 @@ class OpenCodexAdapter(ProviderAdapter):
                 return "DEADLINE_EXCEEDED: max_runtime_sec reached."
             return ""
 
-        def _http_checked(method: str, full_url: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        def _http_checked(
+            method: str,
+            full_url: str,
+            body: dict[str, Any] | None = None,
+            api_kind: str = "responses",
+        ) -> tuple[int, dict[str, Any]]:
             if cancel_event is not None and cancel_event.is_set():
                 return 0, {"_abort": "CANCELLED: autonomous runner stopped."}
             eff_t = timeout
@@ -385,7 +815,20 @@ class OpenCodexAdapter(ProviderAdapter):
                 if rem <= 0:
                     return 0, {"_abort": "DEADLINE_EXCEEDED: max_runtime_sec reached."}
                 eff_t = min(timeout, rem)
-            return _http_json(method, full_url, body=body, timeout=eff_t)
+            prev_ctx = (
+                getattr(_STREAM_CTX, "api_kind", None),
+                getattr(_STREAM_CTX, "fallback_model", None),
+                getattr(_STREAM_CTX, "cancel_event", None),
+                getattr(_STREAM_CTX, "deadline_monotonic", None),
+            )
+            _STREAM_CTX.api_kind = api_kind
+            _STREAM_CTX.fallback_model = model_id
+            _STREAM_CTX.cancel_event = cancel_event
+            _STREAM_CTX.deadline_monotonic = deadline_monotonic
+            try:
+                return _http_json(method, full_url, body=body, timeout=eff_t)
+            finally:
+                _STREAM_CTX.api_kind, _STREAM_CTX.fallback_model, _STREAM_CTX.cancel_event, _STREAM_CTX.deadline_monotonic = prev_ctx
 
         tools_spec: list[dict[str, Any]] = []
         if permissions.get("workspace_read", True):
@@ -462,25 +905,27 @@ class OpenCodexAdapter(ProviderAdapter):
                 "instructions": system_prompt,
                 "input": [{"role": "user", "content": user_prompt}],
                 "prompt_cache_key": cache_key,
-                "stream": False,
+                "stream": use_stream,
             }
             if effort:
                 payload["reasoning"] = {"effort": effort}
             if tools_spec:
                 payload["tools"] = tools_spec
-            return _http_checked("POST", f"{base}/v1/responses", body=payload)
+            return _http_checked("POST", f"{base}/v1/responses", body=payload, api_kind="responses")
 
         def _call_chat(messages: list[dict[str, Any]]) -> tuple[int, dict[str, Any]]:
             payload: dict[str, Any] = {
                 "model": model_id,
-                "stream": False,
+                "stream": use_stream,
                 "messages": messages,
             }
+            if use_stream:
+                payload["stream_options"] = {"include_usage": True}
             if effort:
                 payload["reasoning_effort"] = effort
             if chat_tools_spec:
                 payload["tools"] = chat_tools_spec
-            return _http_checked("POST", f"{base}/v1/chat/completions", body=payload)
+            return _http_checked("POST", f"{base}/v1/chat/completions", body=payload, api_kind="chat")
 
         try:
             text = ""
@@ -692,7 +1137,7 @@ class OpenCodexAdapter(ProviderAdapter):
                             "instructions": system_prompt,
                             "input": resp_input,
                             "prompt_cache_key": cache_key,
-                            "stream": False,
+                            "stream": use_stream,
                         }
                         if effort:
                             follow_payload["reasoning"] = {"effort": effort}
@@ -703,7 +1148,7 @@ class OpenCodexAdapter(ProviderAdapter):
                             loop_err = abort_err
                             cur_data = {}
                             break
-                        sc2, cur_data = _http_checked("POST", f"{base}/v1/responses", body=follow_payload)
+                        sc2, cur_data = _http_checked("POST", f"{base}/v1/responses", body=follow_payload, api_kind="responses")
                         if sc2 == 0 and isinstance(cur_data.get("_abort"), str):
                             loop_err = str(cur_data["_abort"])
                             cur_data = {}

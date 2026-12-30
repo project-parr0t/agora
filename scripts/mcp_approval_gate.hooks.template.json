@@ -1,0 +1,17 @@
+{
+  "agora-mcp-gate": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B ./scripts/mcp_approval_gate.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

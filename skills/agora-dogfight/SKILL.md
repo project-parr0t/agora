@@ -11,12 +11,9 @@ description: >-
 
 No neutral referee steps in mid-fight. No rounds. No unrequested turn limits. No Integrity HP bars. Fighters coordinate in isolated `#cluster:<id>` rooms and fight autonomously on `#public` until a core thesis genuinely collapses or every remaining active fighter accepts one concrete proposal.
 
-## Fast Path (2–3 Kickoff Calls; One-Time MCP Allowlist)
+## Fast Path (2–3 Kickoff Calls; Automatic Start / Close / Reset Gating)
 
-> **Approval popups**: Antigravity's `Request Review` and `Auto` presets prompt on MCP calls by default. To reduce popups to one-time configuration (while keeping Hive Reset gated), open **Settings → Permissions → Tool permissions → MCP tools** and add:
-> - `Allow: agora_core/*`
-> - `Ask: agora_core/agora_hive_reset`
-> (`Deny > Ask > Allow` precedence keeps `agora_hive_reset` interactive.)
+> **Approval popups**: Agora's MCP-only `PreToolUse` gate (`scripts/mcp_approval_gate.py`) prompts once (`force_ask`) at lifecycle boundaries (`start` / `close` / `reset` and privileged ops) while auto-approving verified active in-session calls across Coordinator and `agy-native` subagents (no manual Settings allowlist needed).
 
 1. **Discover Connected Models (MCP Only)**
    Call `agora_list_models(refresh=true)` (or `agora_probe_providers`). Exact active `provider_id:model_id` values are returned directly in text. **Never run shell/PowerShell/`curl`/`sidecar_api.py` to list models or read the board.**

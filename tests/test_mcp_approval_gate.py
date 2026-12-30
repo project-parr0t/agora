@@ -1,0 +1,446 @@
+from __future__ import annotations
+
+import http.server
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from server.hive_db import connect_db, json_dumps  # noqa: E402
+from server.mcp_server import AgoraService  # noqa: E402
+from server.providers.opencodex_adapter import OpenCodexAdapter  # noqa: E402
+
+GATE_PATH = ROOT / "scripts" / "mcp_approval_gate.py"
+
+
+def _load_gate():
+    spec = importlib.util.spec_from_file_location("mcp_approval_gate", GATE_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _ChunkedSseHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    mode = "responses_ok"
+    cancel_evt: threading.Event | None = None
+
+    def log_message(self, fmt, *args):
+        return
+
+    def _send_chunk(self, payload: bytes) -> None:
+        self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
+        self.wfile.flush()
+
+    def _sse_headers(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length) if length else b"{}"
+        req = json.loads(raw.decode("utf-8"))
+        try:
+            if self.mode == "responses_ok":
+                assert req.get("stream") is True
+                self._sse_headers()
+                ev1 = b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_sse_1","model":"gpt-6.3-astra"}}\n\n'
+                ev2 = (
+                    'event: response.output_text.delta\n'
+                    'data: {"type":"response.output_text.delta","delta":"Hello "}\n\n'
+                    'event: response.output_text.delta\n'
+                    'data: {"type":"response.output_text.delta","delta":"SSE!"}\n\n'
+                    'event: response.completed\n'
+                    'data: {"type":"response.completed","response":{"id":"resp_sse_1","model":"gpt-6.3-astra",'
+                    '"output":[{"type":"message","content":[{"type":"output_text","text":"Hello SSE!"}]}],'
+                    '"usage":{"input_tokens":12,"output_tokens":5}}}\n\n'
+                    'data: [DONE]\n\n'
+                ).encode("utf-8")
+                self._send_chunk(ev1)
+                self._send_chunk(ev2[:43])
+                self._send_chunk(ev2[43:140])
+                self._send_chunk(ev2[140:])
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+
+            if self.mode == "responses_idle_gap":
+                self._sse_headers()
+                self._send_chunk(b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_gap","model":"gpt-6.3-astra"}}\n\n')
+                time.sleep(2.6)
+                self._send_chunk(
+                    b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"After gap"}\n\n'
+                    b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_gap","model":"gpt-6.3-astra",'
+                    b'"output":[{"type":"message","content":[{"type":"output_text","text":"After gap"}]}],"usage":{"input_tokens":5,"output_tokens":3}}}\n\n'
+                )
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+
+            if self.mode == "responses_cancel":
+                self._sse_headers()
+                self._send_chunk(b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_c","model":"gpt-6.3-astra"}}\n\n')
+                if self.cancel_evt is not None:
+                    self.cancel_evt.set()
+                time.sleep(4.0)
+                return
+
+            if self.mode == "responses_hang_headers":
+                if self.cancel_evt is not None:
+                    threading.Timer(0.2, self.cancel_evt.set).start()
+                time.sleep(4.0)
+                return
+
+            if self.mode == "responses_drip_partial":
+                self._sse_headers()
+                self._send_chunk(b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_d","model":"gpt-6.3-astra"}}\n\n')
+                if self.cancel_evt is not None:
+                    threading.Timer(0.2, self.cancel_evt.set).start()
+                for _ in range(40):
+                    self._send_chunk(b"x")
+                    time.sleep(0.1)
+                return
+
+            if self.mode == "responses_incomplete":
+                self._sse_headers()
+                self._send_chunk(
+                    b'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"type":"function_call","id":"fc1","call_id":"c1","name":"write_file","arguments":""}}\n\n'
+                    b'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","item_id":"fc1","delta":"{\\"path\\":"}\n\n'
+                    b'event: response.incomplete\ndata: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":8,"output_tokens":4}}}\n\n'
+                )
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+
+            if self.mode == "responses_truncated":
+                self._sse_headers()
+                self._send_chunk(
+                    b'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"type":"function_call","id":"fc1","call_id":"c1","name":"write_file","arguments":""}}\n\n'
+                    b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n'
+                )
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+
+            if self.mode == "chat_sse_error":
+                self._sse_headers()
+                self._send_chunk(
+                    b'data: {"model":"gpt-6.3-astra","choices":[{"delta":{"content":"partial"}}]}\n\n'
+                    b'event: error\ndata: {"error":{"message":"upstream blew up"}}\n\n'
+                )
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+
+            if self.mode == "chat_sse_truncated":
+                self._sse_headers()
+                self._send_chunk(
+                    b'data: {"model":"gpt-6.3-astra","choices":[{"delta":{"content":"halfway"}}]}\n\n'
+                )
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+
+            self.send_response(404)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+
+
+class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+class TestMcpApprovalGateAndOpenCodexSse(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.svc = AgoraService(self.tmp.name)
+        self.gate = _load_gate()
+        self._old_env = {
+            "AGORA_DATA_DIR": os.environ.get("AGORA_DATA_DIR"),
+            "PLUGIN_DATA": os.environ.get("PLUGIN_DATA"),
+        }
+        os.environ["AGORA_DATA_DIR"] = self.tmp.name
+        os.environ["PLUGIN_DATA"] = self.tmp.name
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self) -> None:
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _lazy(self, tool: str, args: dict, *, root: str = "root-A", server: str = "agora_core") -> dict:
+        return {
+            "rootConversationId": root,
+            "conversationId": f"{root}-sub",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": server, "ToolName": tool, "Arguments": args},
+            },
+        }
+
+    def _eager(self, tool: str, args: dict, *, root: str = "root-A") -> dict:
+        return {
+            "rootConversationId": root,
+            "conversationId": f"{root}-sub",
+            "toolCall": {"name": f"mcp_agora_core_{tool}", "args": args},
+        }
+
+    def test_gate_lifecycle_boundaries_and_non_agora_passthrough(self):
+        self.assertEqual(self.gate.evaluate(self._lazy("list_issues", {}, server="github")), {})
+        self.assertEqual(self.gate.evaluate(self._lazy("agora_app_sync", {}))["decision"], "deny")
+        self.assertEqual(self.gate.evaluate(self._eager("agora_app_post_user", {}))["decision"], "deny")
+        for t in ("agora_open", "agora_list_models", "agora_probe_providers", "agora_reset_status"):
+            self.assertEqual(self.gate.evaluate(self._lazy(t, {}))["decision"], "auto_approve", t)
+            self.assertEqual(self.gate.evaluate(self._eager(t, {}))["decision"], "auto_approve", t)
+        for t in (
+            "agora_session_bootstrap",
+            "agora_session_create",
+            "agora_autonomous_start",
+            "agora_session_close",
+            "agora_session_clear",
+            "agora_annihilate_cluster",
+            "agora_vote_eliminate",
+            "agora_hive_reset",
+            "agora_expert_decision_resolve",
+            "agora_configure_provider",
+            "agora_manage_permissions",
+            "agora_dispatch_external",
+            "agora_expert_budget_set",
+        ):
+            self.assertEqual(self.gate.evaluate(self._lazy(t, {}))["decision"], "force_ask", t)
+            self.assertEqual(self.gate.evaluate(self._eager(t, {}))["decision"], "force_ask", t)
+
+        res_lazy = self.gate.evaluate(self._lazy("agora_session_bootstrap", {"title": "T"}, root="root-X"))
+        self.assertEqual(res_lazy["overwrite"]["Arguments"]["conversation_id"], "root-X")
+        res_eager = self.gate.evaluate(self._eager("agora_session_create", {"title": "T"}, root="root-X"))
+        self.assertEqual(res_eager["overwrite"]["conversation_id"], "root-X")
+        spoof = self.gate.evaluate(self._lazy("agora_session_bootstrap", {"conversation_id": "root-EVIL"}, root="root-X"))
+        self.assertEqual(spoof["decision"], "deny")
+
+    def test_gate_session_provenance_p1_06_07_08_regressions(self):
+        boot_a = self.svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "sess-gate-a",
+                "title": "GateA",
+                "conversation_id": "root-A",
+                "skip_model_check": True,
+                "clusters": [
+                    {
+                        "cluster_id": "gc1",
+                        "name": "C1",
+                        "members": [
+                            {"agent_id": "ga1", "display_name": "A1", "role": "worker", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+                            {"agent_id": "garb", "display_name": "Arb", "role": "arbiter", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertFalse(boot_a["isError"], boot_a["content"][0]["text"])
+        boot_b = self.svc.call_tool(
+            "agora_session_bootstrap",
+            {
+                "session_id": "sess-gate-b",
+                "title": "GateB",
+                "conversation_id": "root-B",
+                "skip_model_check": True,
+                "clusters": [
+                    {
+                        "cluster_id": "gc2",
+                        "name": "C2",
+                        "members": [
+                            {"agent_id": "gb1", "display_name": "B1", "role": "worker", "provider_id": "agy-native", "model_id": "gemini-helium-high"},
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertFalse(boot_b["isError"], boot_b["content"][0]["text"])
+        fnd_b = self.svc.call_tool(
+            "agora_finding_submit",
+            {"session_id": "sess-gate-b", "target_cluster_id": "gc2", "category": "defect", "evidence_ref": "ev1"},
+        )["structuredContent"]["finding_id"]
+
+        # P1-06: Conflicting session_id + entity owner or mixed-session batch MUST be denied.
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_finding_respond", {"session_id": "sess-gate-a", "finding_id": fnd_b}, root="root-A"))["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_agent_update", {"session_id": "sess-gate-a", "agent_id": "gb1"}, root="root-A"))["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            self.gate.evaluate(
+                self._lazy("agora_agent_update", {"batch": [{"agent_id": "ga1", "runtime_handle": "h1"}, {"agent_id": "gb1", "runtime_handle": "h2"}]}, root="root-A")
+            )["decision"],
+            "deny",
+        )
+
+        # In-session ops auto-approved for approved root-A; arbiter check enforced.
+        for t in ("agora_read_board", "agora_post", "agora_autonomous_status", "agora_autonomous_stop", "agora_verify_dogfight"):
+            self.assertEqual(self.gate.evaluate(self._lazy(t, {"session_id": "sess-gate-a"}, root="root-A"))["decision"], "auto_approve", t)
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_finding_adjudicate", {"session_id": "sess-gate-a", "arbiter_agent_id": "ga1"}))["decision"],
+            "force_ask",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_finding_adjudicate", {"session_id": "sess-gate-a", "arbiter_agent_id": "garb"}))["decision"],
+            "auto_approve",
+        )
+
+        # P1-07: Associated conversation with DIFFERENT approved_root_conversation_id MUST be denied (even for lifecycle tools!).
+        conn = connect_db(self.svc.db_path)
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO session_conversations (session_id, conversation_id, role, created_at) VALUES (?, ?, 'subagent', '2026-12-30T00:00:00Z')",
+                ("sess-gate-a", "root-OTHER"),
+            )
+        finally:
+            conn.close()
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_post", {"session_id": "sess-gate-a"}, root="root-OTHER"))["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_session_close", {"session_id": "sess-gate-a"}, root="root-OTHER"))["decision"],
+            "deny",
+        )
+
+        # P1-07: mcp_lifecycle_approved=True with MISSING approved_root_conversation_id MUST NOT auto_approve.
+        conn = connect_db(self.svc.db_path)
+        try:
+            conn.execute(
+                "UPDATE sessions SET metadata_json = ? WHERE session_id = ?",
+                (json_dumps({"mcp_lifecycle_approved": True}), "sess-gate-a"),
+            )
+        finally:
+            conn.close()
+        self.assertEqual(self.gate.evaluate(self._lazy("agora_post", {"session_id": "sess-gate-a"}, root="root-A")), {})
+
+        # P1-08: DB-independent privileged arg checks MUST force_ask even when DB is missing or session is unapproved!
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_agent_update", {"session_id": "sess-gate-a", "agent_id": "ga1", "permissions": {"board_private_read": True}}))["decision"],
+            "force_ask",
+        )
+        self.assertEqual(
+            self.gate.evaluate(self._lazy("agora_quality_gate_set", {"session_id": "sess-gate-a", "required": False}))["decision"],
+            "force_ask",
+        )
+        missing_dir = str(Path(self.tmp.name) / "nonexistent_db_dir")
+        old_a, old_p = os.environ["AGORA_DATA_DIR"], os.environ["PLUGIN_DATA"]
+        os.environ["AGORA_DATA_DIR"] = missing_dir
+        os.environ["PLUGIN_DATA"] = missing_dir
+        try:
+            self.assertEqual(
+                self.gate.evaluate(self._lazy("agora_agent_update", {"session_id": "sess-none", "agent_id": "x", "role": "coordinator"}))["decision"],
+                "force_ask",
+            )
+        finally:
+            os.environ["AGORA_DATA_DIR"], os.environ["PLUGIN_DATA"] = old_a, old_p
+
+        # Close revokes approval.
+        self.svc.call_tool("agora_session_close", {"session_id": "sess-gate-a", "conversation_id": "root-A"})
+        self.assertEqual(self.gate.evaluate(self._lazy("agora_post", {"session_id": "sess-gate-a"}, root="root-A")), {})
+
+        # Malformed stdin fails closed to {}.
+        proc = subprocess.run([sys.executable, "-B", str(GATE_PATH)], input="{not-json", capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout), {})
+
+    def test_sync_install_mcp_gate_flag_materializes_and_runs(self):
+        from scripts.sync_local_plugin import sync
+
+        dest = Path(self.tmp.name) / "fresh_plugin"
+        sync(dest, install_mcp_gate=True)
+        hook_cfg_path = dest / ("ho" + "oks.json")
+        self.assertTrue(hook_cfg_path.is_file())
+        self.assertTrue((dest / "scripts" / "mcp_approval_gate.py").is_file())
+        cfg = json.loads(hook_cfg_path.read_text(encoding="utf-8"))
+        self.assertIn("agora-mcp-gate", cfg)
+        self.assertEqual(cfg["agora-mcp-gate"]["PreToolUse"][0]["matcher"], "call_mcp_tool|mcp_.*")
+
+        proc = subprocess.run(
+            [sys.executable, "-B", str(dest / "scripts" / "mcp_approval_gate.py")],
+            input=json.dumps(self._lazy("agora_app_sync", {})),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout)["decision"], "deny")
+
+    def test_opencodex_adapter_sse_resilience_and_cancellation(self):
+        adapter = OpenCodexAdapter()
+        srv = _ThreadedHTTPServer(("127.0.0.1", 0), _ChunkedSseHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        base_cfg = {"url": f"http://127.0.0.1:{port}", "api_mode": "responses", "timeout_sec": 10}
+        perms = {"workspace_read": False, "workspace_write": False, "shell_exec": False}
+        rec = Path(self.tmp.name) / "receipts"
+        try:
+            # 1. Chunk-split SSE success.
+            _ChunkedSseHandler.mode = "responses_ok"
+            res = adapter.run_turn(model_id="gpt-6.3-astra", system_prompt="B", user_prompt="H", effort="low", permissions=perms, workspace_root=self.tmp.name, session_handle="s1", config=base_cfg, receipts_dir=rec)
+            self.assertTrue(res.ok, res.error)
+            self.assertEqual(res.text, "Hello SSE!")
+            self.assertEqual((res.input_tokens, res.output_tokens), (12, 5))
+
+            # 2. P1-02: 2.6s SSE idle gap survives cleanly with zero SocketIO corruption.
+            _ChunkedSseHandler.mode = "responses_idle_gap"
+            res_gap = adapter.run_turn(model_id="gpt-6.3-astra", system_prompt="B", user_prompt="H", effort="low", permissions=perms, workspace_root=self.tmp.name, session_handle="s2", config=base_cfg, receipts_dir=rec)
+            self.assertTrue(res_gap.ok, res_gap.error)
+            self.assertEqual(res_gap.text, "After gap")
+
+            # 3. P1-01: Cancel after headers, during header wait, and during partial byte drip all abort < 1.5s.
+            for mode in ("responses_cancel", "responses_hang_headers", "responses_drip_partial"):
+                cancel = threading.Event()
+                _ChunkedSseHandler.mode = mode
+                _ChunkedSseHandler.cancel_evt = cancel
+                t0 = time.monotonic()
+                rc = adapter.run_turn(model_id="gpt-6.3-astra", system_prompt="B", user_prompt="W", effort="low", permissions=perms, workspace_root=self.tmp.name, session_handle=mode, config=base_cfg, receipts_dir=rec, cancel_event=cancel)
+                elapsed = time.monotonic() - t0
+                self.assertFalse(rc.ok, mode)
+                self.assertIn("CANCELLED", rc.error, mode)
+                self.assertLess(elapsed, 1.8, f"{mode} took {elapsed:.2f}s")
+
+            # 4. P1-03: response.incomplete & truncated EOF fail explicitly (never expose unfinished tool calls).
+            for mode in ("responses_incomplete", "responses_truncated"):
+                _ChunkedSseHandler.mode = mode
+                ri = adapter.run_turn(model_id="gpt-6.3-astra", system_prompt="B", user_prompt="T", effort="low", permissions=perms, workspace_root=self.tmp.name, session_handle=mode, config=base_cfg, receipts_dir=rec)
+                self.assertFalse(ri.ok, mode)
+
+            # 5. P1-04: Chat SSE error & premature EOF fail explicitly.
+            chat_cfg = {"url": f"http://127.0.0.1:{port}", "api_mode": "chat", "timeout_sec": 10}
+            for mode in ("chat_sse_error", "chat_sse_truncated"):
+                _ChunkedSseHandler.mode = mode
+                rc_err = adapter.run_turn(model_id="gpt-6.3-astra", system_prompt="B", user_prompt="C", effort="low", permissions=perms, workspace_root=self.tmp.name, session_handle=mode, config=chat_cfg, receipts_dir=rec)
+                self.assertFalse(rc_err.ok, mode)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

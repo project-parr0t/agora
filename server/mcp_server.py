@@ -1604,6 +1604,11 @@ class AgoraService:
                 created_agents: list[dict[str, Any]] = []
                 opening_post_seq: int | None = None
 
+                meta_init = (
+                    {"mcp_lifecycle_approved": True, "approved_root_conversation_id": conv_id}
+                    if conv_id
+                    else {}
+                )
                 with write_transaction(conn):
                     conn.execute(
                         """
@@ -1611,15 +1616,15 @@ class AgoraService:
                             (session_id, title, goal, preset, status, revision, workspace_root, conversation_id,
                              max_concurrent_active, max_mentions_per_post, allow_adversarial,
                              verification_mode, elimination_mode, defense_window_turns, vote_quorum_ratio, read_only,
-                             token_budget, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             token_budget, metadata_json, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             sid, str(p["title"]), str(p.get("goal") or ""), preset, ws_root_default, conv_id,
                             int(p.get("max_concurrent_active") or 6), int(p.get("max_mentions_per_post") or 6),
                             allow_adv, ver_mode, elim_mode, int(p.get("defense_window_turns") or 2),
                             float(p.get("vote_quorum_ratio") or 0.66), 1 if p.get("read_only") else 0,
-                            int(p.get("token_budget") or 0), now, now,
+                            int(p.get("token_budget") or 0), json_dumps(meta_init), now, now,
                         ),
                     )
                     if conv_id:
@@ -1837,14 +1842,19 @@ class AgoraService:
                     str(p.get("elimination_mode") or ("voluntary_surrender" if is_df else "manual_approval"))
                 )
                 ver_mode = str(p.get("verification_mode") or ("claims_findings" if preset == "nway_competition" else "findings_gates"))
+                meta_init = (
+                    {"mcp_lifecycle_approved": True, "approved_root_conversation_id": conv_id}
+                    if conv_id
+                    else {}
+                )
                 conn.execute(
                     """
                     INSERT INTO sessions
                         (session_id, title, goal, preset, status, revision, workspace_root, conversation_id,
                          max_concurrent_active, max_mentions_per_post, allow_adversarial,
                          verification_mode, elimination_mode, defense_window_turns, vote_quorum_ratio, read_only,
-                         token_budget, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         token_budget, metadata_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'active', 'r1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         sid,
@@ -1862,6 +1872,7 @@ class AgoraService:
                         float(p.get("vote_quorum_ratio") or 0.66),
                         1 if p.get("read_only") else 0,
                         int(p.get("token_budget") or 0),
+                        json_dumps(meta_init),
                         now,
                         now,
                     ),
@@ -1895,9 +1906,12 @@ class AgoraService:
                     elif act == "resume":
                         conn.execute("UPDATE sessions SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
                     elif act == "archive":
+                        arow = conn.execute("SELECT metadata_json FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                        ameta = json_loads(arow["metadata_json"], {}) if arow else {}
+                        ameta["mcp_lifecycle_approved"] = False
                         conn.execute(
-                            "UPDATE sessions SET status = 'archived', execution_generation = execution_generation + 1, updated_at = ? WHERE session_id = ?",
-                            (now, sid),
+                            "UPDATE sessions SET status = 'archived', metadata_json = ?, execution_generation = execution_generation + 1, updated_at = ? WHERE session_id = ?",
+                            (json_dumps(ameta), now, sid),
                         )
                     elif act == "update":
                         upd = p.get("updates") or {}
@@ -1963,9 +1977,11 @@ class AgoraService:
                         conn, session_id=sid, channel="#public", author_agent_id="",
                         author_kind="system", body=f"[SESSION CLOSED] {summary}", post_type="system",
                     )
+                    cmeta = json_loads(srow["metadata_json"], {})
+                    cmeta["mcp_lifecycle_approved"] = False
                     conn.execute(
-                        "UPDATE sessions SET status = 'closed', summary = ?, closed_at = ?, execution_generation = execution_generation + 1, updated_at = ? WHERE session_id = ?",
-                        (summary, now, now, sid),
+                        "UPDATE sessions SET status = 'closed', summary = ?, closed_at = ?, metadata_json = ?, execution_generation = execution_generation + 1, updated_at = ? WHERE session_id = ?",
+                        (summary, now, json_dumps(cmeta), now, sid),
                     )
                     mark_dogfight_stopped(conn, sid)
                     conv = self._default_conversation_id(str(p.get("conversation_id") or ""))
@@ -2051,9 +2067,11 @@ class AgoraService:
                         conn.execute("UPDATE clusters SET status = 'active', verification_status = 'unverified', updated_at = ? WHERE session_id = ?", (now, sid))
                         conn.execute("UPDATE teams SET status = 'active', updated_at = ? WHERE session_id = ?", (now, sid))
                         conn.execute("UPDATE agents SET status = 'idle', lease_id = '', tokens_used = 0, updated_at = ? WHERE session_id = ?", (now, sid))
+                        clmeta = json_loads(srow["metadata_json"], {})
+                        clmeta["mcp_lifecycle_approved"] = False
                         conn.execute(
-                            "UPDATE sessions SET tokens_used = 0, status = 'active', execution_generation = execution_generation + 1, updated_at = ? WHERE session_id = ?",
-                            (now, sid),
+                            "UPDATE sessions SET tokens_used = 0, status = 'active', metadata_json = ?, execution_generation = execution_generation + 1, updated_at = ? WHERE session_id = ?",
+                            (json_dumps(clmeta), now, sid),
                         )
                         reset_dogfight_state(conn, sid)
                     else:
